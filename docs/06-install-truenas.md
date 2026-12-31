@@ -1,6 +1,6 @@
 # Installing Boss Man on TrueNAS SCALE
 
-**To install from the ready-made images,** follow [docs/35](35-install-from-images.md) by hand in System → Shell, with the folder on a dataset (sections 1 to 3). A one-command route is there too, as a preview: [docs/35, "TrueNAS SCALE"](35-install-from-images.md#truenas-scale), run from inside a pool's folder with `--dir "$PWD/boss-man"` (BOS-3691; not yet confirmed on a real TrueNAS machine, so it is not the lead). The rest of this page is for the build-from-source install and for what is different on TrueNAS afterwards (snapshots, blue/green, the host deployer).
+**To install from the ready-made images,** follow [docs/35, "TrueNAS SCALE"](35-install-from-images.md#truenas-scale): Boss Man goes in as an app from the Apps screen (Apps → Discover Apps → Custom App's menu → Install via YAML), the way TrueNAS's own guidelines put a self-made app (owner decision, 13 Dec 2026, BOS-3735). No shell is needed to install (BOS-4545, 22 Dec 2026): each release carries one file, `docker-compose.truenas.yml`, with every setting and the one-off key step written into it; you copy it from the release page and paste it into the Apps screen. Not yet confirmed on a real TrueNAS machine: the screen steps come from TrueNAS's documentation and source code. The one command, run from a pool's folder, is only a preview there (BOS-3691). The rest of this page is for the build-from-source install and for what is different on TrueNAS afterwards (snapshots, blue/green, the host deployer).
 
 The install itself is the same as on any Linux host: follow [docs/00-first-time-install.md](00-first-time-install.md). This page holds only what is different on TrueNAS SCALE: the dataset, the extra settings, backups and restore, and the optional extras (host deployer, blue/green, phone notifications, HTTPS and the feedback portal).
 
@@ -8,14 +8,25 @@ The section numbers (9, 9a, 9d, 10, 10b, 11) are kept from older versions of thi
 
 Checked against TrueNAS SCALE 25.10 "Goldeye" on 16 Oct 2026. Where TrueNAS doesn't document something, the guide says so.
 
-## How it runs, and why not "Install via YAML"
+## The ready-made images install: an app on the Apps screen
 
-TrueNAS has run apps on Docker since 24.10 "Electric Eel". Its own apps are Compose projects named `ix-<app>`. The supported way to add your own is Apps > Discover > Install via YAML ([docs](https://www.truenas.com/docs/scale/25.10/scaleuireference/apps/installcustomappscreens/)). That route doesn't suit the Boss Man server:
-- **It turns on no profiles.** It runs `docker compose up` without `--profile`, so the launcher, which starts the runners, never starts.
+TrueNAS has run apps on Docker since 24.10 "Electric Eel". Its own apps are Compose projects named `ix-<app>`. The supported way to add your own is Apps > Discover > Install via YAML ([docs](https://www.truenas.com/docs/scale/25.10/scaleuireference/apps/installcustomappscreens/)). The ready-made images install ([docs/35](35-install-from-images.md#truenas-scale)) uses it. What was checked, on 13 Dec 2026, from TrueNAS's documentation and its source code (stable branches 24.10, 25.04 and 25.10), with the release's compose file resolved by `docker compose config` here (Compose 5.7); nothing was started on a real TrueNAS machine or any Docker daemon, so all of it is **not yet confirmed**:
+
+- **The file must be resolved first.** Before it runs an app, TrueNAS 25.10 checks the pasted file with `docker compose config` and no settings file (the 24.10 and 25.04 sources have no such check, but run the file the same way, with no settings file). The release's `docker-compose.images.yml` fails that check ("required variable BOSSMAN_REGISTRY is missing a value"). The release's `docker-compose.truenas.yml` is that file already resolved (made by `scripts/render-truenas-compose.sh` from the signed `release.json`, the same text `docker compose --env-file images.env -f docker-compose.images.yml config` prints, plus the key step below), so it passes with no shell step, and it names the project `ix-boss-man`.
+- **The project name is `ix-` plus the app's name.** TrueNAS always runs `docker compose -p ix-<name>`, which beats the file's own `name:`. Boss Man builds every volume, network and container name, and the label the updater finds its containers by, from `COMPOSE_PROJECT_NAME`. So the file sets `COMPOSE_PROJECT_NAME=ix-boss-man` and the guide tells you to name the app `boss-man`: a different name would leave the updater looking for volumes and networks that do not exist.
+- **No profiles, no relative paths.** The file runs every service with no profile, including the one-off `setup` (it makes the master key and the database password; `deploy/truenas-apps.yml` takes its profile off, and the database and updater wait for it with `depends_on: condition: service_completed_successfully`). It runs at every start and at every Redeploy of the app card, never replaces a key that exists, and then stays as an exited container with code 0. Not yet confirmed: how the Apps screen shows that exited container. The file has no relative paths: its data is in named Docker volumes, and the Docker socket is the only host path. TrueNAS's checks of host paths look only at paths under `/mnt`, so the socket is not touched.
+- **Updates.** Settings → Server and runner → Updates → Install works through the Docker API and the install label, not Compose, so it is the same as on any host. Its server, launcher, runners and guards carry no Compose project label, so TrueNAS's "remove orphans" leaves them alone.
+- **The app's own buttons (BOS-4280, BOS-4820).** TrueNAS's Start, Redeploy and Edit run `down` and then `up --force-recreate --remove-orphans`; Stop and Delete run `down --remove-orphans`. Stop and Delete leave the server and launcher running without their database, so do not use them. The `down` and `up` pair was run after an in-app update on plain Docker with the TrueNAS file and project name (x86 Debian 12, Docker 29.10.2, 29 Dec 2026): with the BOS-4820 fix it finished with one updater, and without the fix `up` failed because the updater's name was already in use. BOS-4280 tries the buttons on a real machine. Remove an install with "TrueNAS: remove Boss Man completely" in docs/35. Backup copy-off and restore on this route are in the two sections above it.
+- **If port 3100 is in use** (the app fails with "port is already allocated"), change the `published: "3100"` line in the pasted file to a free port (for example 3102) before you press Save, and use that port in the browser. Leave `target: 3100` alone.
+
+## How the build-from-source install runs, and why not "Install via YAML"
+
+The source-built install (the rest of this page) does not use Install via YAML, because the source compose file doesn't suit it:
+- **It turns on no profiles.** The route runs `docker compose up` without `--profile`, so the launcher, which starts the runners, never starts.
 - **Relative paths break.** It rewrites the file into `/mnt/.ix-apps/app_configs/...`, so relative paths such as `./secrets/master.key` stop pointing at your files.
-- **Its Update button fails.** The button pulls images, and Boss Man's images are built locally, so there's nothing to pull.
+- **Its Update button fails.** The button pulls images, and that install's images are built locally, so there's nothing to pull.
 
-Instead, this guide runs Boss Man with the `docker compose` command over SSH, as its own project, `boss-man`.
+So the source-built install runs Boss Man with the `docker compose` command over SSH, as its own project, `boss-man`.
 - **What TrueNAS documents.** The `docker` and `docker compose` commands are on the host; the TrueNAS middleware itself calls them. TrueNAS doesn't document running your own stack from the shell, so it is neither supported nor forbidden.
 - **Why it doesn't clash.** The project name is different from TrueNAS's `ix-*` apps, so TrueNAS's app actions (which remove orphans only within their own project) leave it alone.
 - **Where Docker keeps its data.** Docker's data lives on the apps pool (`/mnt/.ix-apps/docker`), so OS updates don't remove images or containers.
@@ -250,8 +261,9 @@ docker compose up -d --no-deps --force-recreate server-blue
 ```
    **If the live colour is green**, also tell it to take charge. Green starts as a standby (`BOSSMAN_ROLE: standby`) and only contests the leader lock after SIGUSR2, which the deployer normally sends; without it no server is in charge, writes answer "standby" and the runner can't connect:
 ```sh
-docker compose kill -s SIGUSR2 server-green
+docker compose exec -T server-green sh -c 'kill -USR2 1'
 ```
+   Give it a few seconds after step 3 first; if the check below still says `standby`, run the same line again.
 4. Check. Blue's start command should be `node dist/main.js`, and `/api/ready` should show `"role":"leader"` with the new commit:
 ```sh
 docker compose exec -T server-blue cat /proc/1/cmdline | tr '\0' ' '; echo; curl -s http://192.168.1.50:3101/api/ready; echo

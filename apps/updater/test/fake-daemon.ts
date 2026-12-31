@@ -1,6 +1,6 @@
 // A small stateful fake of the Docker daemon, for the swap tests: containers with labels, networks and aliases, signals that
 // change a colour's role, exec, and a recording of every call. It also answers the updater's /api/ready probe from the same state.
-import { dockerClient, type Raw, type Transport } from "../src/docker.js";
+import { dockerClient, type ContainerStats, type Raw, type Transport } from "../src/docker.js";
 import type { Probe, Clock } from "../src/swap.js";
 import { framed, testConfig, tmpDir, type Call } from "./helpers.js";
 import { stateStore } from "../src/state.js";
@@ -14,6 +14,8 @@ export type Fc = {
   running: boolean;
   exitCode: number;
   role: "leader" | "standby";
+  /** Set on a moved-away copy (BOS-4041): it stays on standby on purpose. */
+  standbyReason?: string | null;
   commit: string;
   healthy: boolean;
   networks: Record<string, string[]>;
@@ -24,6 +26,10 @@ export type Fc = {
   logs?: string;
   oomKilled?: boolean;
   restartCount?: number;
+  startedAt?: string;
+  logConfig?: { Type?: string; Config?: Record<string, string> | null } | null;
+  memoryLimit?: number;
+  memoryStats?: ContainerStats;
 };
 
 export const PACK_HASH = "0123456789abcdef01234567";
@@ -56,13 +62,23 @@ export const HELPER_CFG = {
   UPDATER_FIRST_NETGUARD_DIGEST: `sha256:${"d".repeat(64)}`,
 };
 
+/** `"<container> SIGUSRn"` when the call prepares a signal sent from inside a container (BOS-4814), otherwise null. */
+export function signalOf(c: Call): string | null {
+  const m = /^\/containers\/([^/]+)\/exec$/.exec(c.path);
+  const kill = m && /^sh -c kill -(USR[12]) 1$/.exec((c.body as { Cmd: string[] }).Cmd.join(" "));
+  return kill ? `${m[1]} SIG${kill[1]}` : null;
+}
+
 export class FakeDaemon {
+  private execs = new Map<string, { container: string; cmd: string[] }>();
   containers = new Map<string, Fc>();
   images = new Set<string>();
   /** Image pulls whose reference contains one of these answer "manifest unknown" (BOS-2935: the add-ons image cannot be pulled). */
   pullFails: string[] = [];
   calls: Call[] = [];
   signals: string[] = [];
+  /** Signals are sent and recorded, but the server does nothing with them. */
+  deafSignals = false;
   nextId = 1;
   /** Test hooks. */
   execExit = 0;
@@ -140,7 +156,17 @@ export class FakeDaemon {
       Image: c.image,
       RestartCount: c.restartCount ?? 0,
       Config: { Labels: c.labels, Image: c.image, Env: c.env },
-      State: { Running: c.running, Status: c.running ? "running" : "exited", ExitCode: c.exitCode, OOMKilled: c.oomKilled ?? false, ...health },
+      ...(c.logConfig !== undefined || c.memoryLimit !== undefined
+        ? { HostConfig: { ...(c.memoryLimit !== undefined ? { Memory: c.memoryLimit } : {}), ...(c.logConfig !== undefined ? { LogConfig: c.logConfig } : {}) } }
+        : {}),
+      State: {
+        Running: c.running,
+        Status: c.running ? "running" : "exited",
+        ExitCode: c.exitCode,
+        OOMKilled: c.oomKilled ?? false,
+        ...(c.startedAt ? { StartedAt: c.startedAt } : {}),
+        ...health,
+      },
       NetworkSettings: { Networks: Object.fromEntries(Object.entries(c.networks).map(([n, a]) => [n, { Aliases: a }])) },
     };
   }
@@ -149,7 +175,7 @@ export class FakeDaemon {
     const c = this.holder(host);
     if (!c) return null;
     if (!c.healthy) return { ok: false, role: c.role, commit: c.commit };
-    return { ok: true, role: c.role, commit: c.commit };
+    return { ok: true, role: c.role, commit: c.commit, standbyReason: c.standbyReason };
   };
 
   clock: Clock = { now: () => this.time, sleep: async (ms) => void (this.time += ms) };
@@ -174,10 +200,19 @@ export class FakeDaemon {
       const c = this.find(m[1]!);
       return c ? j(200, this.info(c)) : j(404, { message: "no such container" });
     }
+    if (method === "GET" && (m = /^\/containers\/([^/]+)\/stats\?stream=false&one-shot=true$/.exec(path))) {
+      const c = this.find(m[1]!);
+      return c ? j(200, c.memoryStats ?? {}) : j(404, { message: "no such container" });
+    }
     if (method === "POST" && (m = /^\/containers\/create\?name=(.+)$/.exec(path))) {
       const name = decodeURIComponent(m[1]!);
       if (this.containers.has(name)) return j(409, { message: "name in use" });
-      const b = body as { Image: string; Labels: Record<string, string>; Env?: string[]; HostConfig: { NetworkMode: string; RestartPolicy?: { Name: string } } };
+      const b = body as {
+        Image: string;
+        Labels: Record<string, string>;
+        Env?: string[];
+        HostConfig: { NetworkMode: string; RestartPolicy?: { Name: string }; LogConfig?: { Type?: string; Config?: Record<string, string> | null } | null };
+      };
       const colour = b.Labels["com.bossman.colour"];
       const c: Fc = {
         id: `id${this.nextId++}`.padEnd(12, "0"),
@@ -193,6 +228,7 @@ export class FakeDaemon {
         networks: { [b.HostConfig.NetworkMode]: [] },
         restart: b.HostConfig.RestartPolicy?.Name ?? "",
         created: this.nextId,
+        ...(b.HostConfig.LogConfig !== undefined ? { logConfig: b.HostConfig.LogConfig } : {}),
       };
       void colour;
       this.containers.set(name, c);
@@ -202,6 +238,7 @@ export class FakeDaemon {
       const c = this.find(m[1]!);
       if (!c) return j(404, { message: "no such container" });
       c.running = true;
+      c.startedAt = new Date(this.time).toISOString();
       if (c.name.endsWith("-migrate")) {
         c.running = false;
         c.exitCode = this.migrateExit;
@@ -218,13 +255,6 @@ export class FakeDaemon {
       const c = this.find(m[1]!);
       if (!c) return j(404, { message: "no such container" });
       c.running = false;
-      return empty(204);
-    }
-    if (method === "POST" && (m = /^\/containers\/([^/]+)\/kill\?signal=(SIGUSR[12])$/.exec(path))) {
-      const c = this.find(m[1]!);
-      if (!c || !c.running) return j(409, { message: "not running" });
-      this.signals.push(`${c.name} ${m[2]}`);
-      c.role = m[2] === "SIGUSR1" ? "standby" : "leader";
       return empty(204);
     }
     if (method === "POST" && (m = /^\/containers\/([^/]+)\/rename\?name=(.+)$/.exec(path))) {
@@ -260,17 +290,29 @@ export class FakeDaemon {
       }
       return j(200, {});
     }
-    if (method === "POST" && /^\/containers\/[^/]+\/exec$/.test(path)) return j(201, { Id: "e".repeat(64) });
-    if (method === "POST" && /^\/exec\/[0-9a-f]{64}\/start$/.test(path)) {
-      const cmd = this.calls.filter((c) => c.path.endsWith("/exec")).at(-1)!.body as { Cmd: string[] };
-      const file = /(bossman-[0-9]{8}-[0-9]{6}\.sql\.gz)/.exec(cmd.Cmd.join(" "))?.[1];
+    if (method === "POST" && (m = /^\/containers\/([^/]+)\/exec$/.exec(path))) {
+      const id = (this.execs.size + 1).toString(16).padStart(64, "0");
+      this.execs.set(id, { container: m[1]!, cmd: (body as { Cmd: string[] }).Cmd });
+      return j(201, { Id: id });
+    }
+    if (method === "POST" && (m = /^\/exec\/([0-9a-f]{64})\/start$/.exec(path))) {
+      const { container, cmd } = this.execs.get(m[1]!)!;
+      const signal = signalOf({ method, path: `/containers/${container}/exec`, body: { Cmd: cmd } })?.split(" ")[1];
+      if (signal) {
+        const c = this.find(container);
+        if (!c || !c.running) return j(409, { message: "not running" });
+        this.signals.push(`${c.name} ${signal}`);
+        if (!this.deafSignals) c.role = signal === "SIGUSR1" ? "standby" : "leader";
+        return { status: 200, body: Buffer.alloc(0) };
+      }
+      const file = /(bossman-[0-9]{8}-[0-9]{6}\.sql\.gz)/.exec(cmd.join(" "))?.[1];
       const out = Buffer.from(this.execExit === 0 ? `saved ${file}\n` : "pg_dump: error\n");
       const head = Buffer.alloc(8);
       head[0] = 1;
       head.writeUInt32BE(out.length, 4);
       return { status: 200, body: Buffer.concat([head, out]) };
     }
-    if (method === "GET" && /^\/exec\/[0-9a-f]{64}\/json$/.test(path)) return j(200, { ExitCode: this.execExit });
+    if (method === "GET" && (m = /^\/exec\/([0-9a-f]{64})\/json$/.exec(path))) return j(200, { ExitCode: this.execs.get(m[1]!)!.cmd[0] === "sh" && this.execs.get(m[1]!)!.cmd[2]!.startsWith("kill ") ? 0 : this.execExit });
     if (method === "POST" && path.startsWith("/images/create")) {
       const want = decodeURIComponent(path.split("fromImage=")[1]!);
       if (this.pullFails.some((f) => want.includes(f))) return j(404, { message: "manifest unknown" });

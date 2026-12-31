@@ -33,7 +33,7 @@ From: [Install Boss Man](/guides/install-boss-man).
 
 Run `ss -tlnp | grep -E ':3100\b'`. If it prints nothing, the port is free. If it prints a line, pick a free port, such as 3200, and use it in your browser from then on.
 
-- **Image install:** add the port to the end of `images.env` with `printf '\nBOSSMAN_HOST_PORT=3200\n' >> images.env`, then run the start command, `docker compose --env-file images.env -f docker-compose.images.yml up -d`. Not yet confirmed on a real image install.
+- **Image install:** add the port to the end of `images.env` with `printf '\nBOSSMAN_HOST_PORT=3200\n' >> images.env`, then run the start command, `docker compose --env-file images.env -f docker-compose.images.yml up -d`. If it says the updater's name is already in use, see "The start command says the updater's name is already in use" further down this page. Confirmed on an x86 Debian 12 host (Docker 29.10.2), 29 December 2026, on a test install that had already taken an update and had the fix for that fault.
 - **Build-from-source install:** change `BOSSMAN_HOST_PORT` in `$B/src/.env` to the free port and run `docker compose up -d`.
 
 From: [Install Boss Man](/guides/install-boss-man).
@@ -57,6 +57,44 @@ On plain `http://`, Boss Man needs the setting `BOSSMAN_INSECURE_COOKIES=1`.
 - **Build-from-source install:** check with `grep BOSSMAN_INSECURE_COOKIES $B/src/.env`. Add the line to `.env` if it is missing, then run `docker compose up -d`.
 
 On both, open the page with the same address every time, because the login only works on the address you logged in with.
+
+From: [Install Boss Man](/guides/install-boss-man).
+
+### It asks for a setup code and I do not have it.
+
+A new install needs a one-time setup code to create the owner account. To see the code again:
+
+- **Image install:** in the folder with `images.env`, run `docker compose --env-file images.env -f docker-compose.images.yml run --rm setup`. It prints the same code again and replaces nothing.
+- **TrueNAS app:** on the Apps screen, open the `boss-man` app, press **View Logs** on the `setup` row of its **Workloads** card, then **Connect**. The code is on the line that starts `One-time setup code:`. Not yet confirmed on a real TrueNAS screen.
+- **Build-from-source install:** in `$B/src`, run `docker compose logs server | grep "One-time setup code"`. If it prints nothing, see [Make the owner account](/guides/install-boss-man#6-make-the-owner-account).
+
+From: [Install Boss Man](/guides/install-boss-man).
+
+### I forgot my owner password.
+
+There is no reset email. You can set a new password from a terminal on the machine Boss Man runs on. Your companies, tickets, wiki pages, secrets and settings stay as they are. Every browser that was signed in is signed out. If wrong guesses had locked the sign-in, it is unlocked.
+
+The command shows your owner username, then asks for the new password twice. Use at least 12 characters. Nothing shows on the screen as you type.
+
+- **Image install (Linux or Proxmox):** run this on the machine, from any folder. On Proxmox, that means inside the VM. If you set your own `COMPOSE_PROJECT_NAME`, change `boss-man` to that name. Not yet confirmed on a real host:
+
+  ```sh Run on the machine Boss Man runs on
+  C=$(docker ps -q --filter label=com.bossman.install=boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server was found. If a line above says permission denied, type sudo -i and run this again. If not, check that Boss Man is started and that this is the machine it runs on. If your install has its own project name, use that name in the command in place of boss-man."; false; fi
+  ```
+
+- **TrueNAS app:** open **System → Shell**. If Docker answers "permission denied", type `sudo -i` first. Then run this. Not yet confirmed on a real TrueNAS machine:
+
+  ```sh Run in the TrueNAS shell
+  C=$(docker ps -q --filter label=com.bossman.install=ix-boss-man --filter label=com.bossman.colour | head -n 1); if [ -n "$C" ]; then docker exec -it "$C" node dist/reset-password.js; else echo "No running Boss Man server was found. If a line above says permission denied, type sudo -i and run this again. If not, check that Boss Man is started and that this is the machine it runs on. If your install has its own project name, use that name in the command in place of boss-man."; false; fi
+  ```
+
+- **Build-from-source install:** run this in `$B/src`. Not yet confirmed on a real host:
+
+  ```sh Run in the boss-man source folder
+  S=$(docker compose ps --services --status running | { f=""; while IFS= read -r s; do case "$s" in server|server-blue|server-green) if docker compose exec -T "$s" test -f dist/reset-password.js 2>/dev/null </dev/null; then echo "$s"; exit 0; fi; [ -n "$f" ] || f="$s" ;; esac; done; [ -z "$f" ] || echo "$f"; }); if [ -n "$S" ]; then docker compose exec "$S" node dist/reset-password.js; else echo "No running Boss Man server was found. Run this in the folder that holds the Boss Man code. If a line above says permission denied, type sudo -i, go back to that folder and run this again. If not, check that Boss Man is started."; false; fi
+  ```
+
+**If it stops with `Cannot find module`,** your release is older than this command. Releases `0.1.0-beta.8` and earlier don't have it. You can update without signing in. Follow the steps under "Reset a forgotten owner password" in the guide for your machine: [Linux](/guides/install-on-linux#reset-a-forgotten-owner-password), [Proxmox](/guides/install-on-proxmox#reset-a-forgotten-owner-password), [TrueNAS](/guides/install-on-truenas#reset-a-forgotten-owner-password) or [build from source](/guides/install-boss-man#reset-a-forgotten-owner-password). On TrueNAS this means restoring a backup, so read the warning there first.
 
 From: [Install Boss Man](/guides/install-boss-man).
 
@@ -141,9 +179,23 @@ Open its ticket and choose the red **Stop** button, or open the run from **Runs*
 
 From: [Stopping work](/guides/stopping-work#example-one-agent-is-doing-the-wrong-thing).
 
+### A run failed and I want to know why.
+
+Open the run from **Activity → Runs**. Its reason starts with a plain sentence that says what happened, and often what to do. The technical text follows after "Details:". Include that part if you ask for help. If a reason has only technical text, your runner may be older than this change: see [How updates work](/guides/how-updates-work).
+
+From: [How updates work](/guides/how-updates-work).
+
+### Google agents are waiting, and signing in again doesn't help.
+
+Boss Man stopped them because it couldn't confirm that Google's tool keeps other programs away from your sign-in. The Google card on **Settings → Funding** gives the reason. Your other agents carry on. The work starts again by itself once the check passes. If you can't wait, move the agents to another model.
+
+From: [Agents and models](/guides/agents-and-models#google-ai-subscription-antigravity).
+
 ### An agent didn't answer my chat message.
 
 You do not need to resend it. If an agent's chat run ends without a reply, the chat says so and why it stopped, and the agent is asked again once, straight away. If that run also ends without a reply, the chat says your message is kept, and you get a notification. The agent's next chat run answers it; sending another message starts one.
+
+If you write while the agent is replying, Boss Man passes your message into that reply. An agent on OpenCode reads it when its current turn ends.
 
 From: [Your first company and task](/guides/first-company-and-ticket).
 
@@ -184,6 +236,12 @@ From: [The board and Decisions](/guides/board-and-decisions) and [Reviews and th
 The ticket went round in circles: the same review finding came back three times, it had more than three review rounds, or the same failure happened three times in two hours. Boss Man first asks the CEO or the Scrum Master. If they do not settle it, a card comes to you. Read the card on **Decisions** and choose an option, such as **Send it back anyway** or **Stop work on it**.
 
 From: [Reviews and the merge queue](/guides/reviews-and-merge-queue).
+
+### A finished ticket sits in In review marked "Held".
+
+The ticket changes the same files as approved work in the merge queue, so it waits for that work to merge. The tag names the other ticket. Its reviews open by themselves when that work merges. You do not need to do anything.
+
+From: [The board and Decisions](/guides/board-and-decisions#held-in-review).
 
 ## Notifications
 
@@ -227,7 +285,25 @@ From: [Phone notifications](/guides/phone-notifications).
 
 ### An update on an image install did not go in.
 
-The line at the top of **Settings → Server and runner → Updates** says what happened: updated, or went back and why. A failed update goes back to the version you had by itself, and your data stays as it was. The entries below that name `scripts/` or the host deployer are for a build-from-source install. See [How updates work](/guides/how-updates-work#if-an-update-fails).
+The line at the top of **Settings → Server and runner → Updates** says what happened: updated, or went back and why. A failed update goes back to the version you had by itself, and your data stays as it was.
+
+If **Install** stops within a minute or so, before anything changed, and your install was made from 0.1.0-beta.5 or any later release made before the updater was fixed, its updater needs one step by hand first. The line then says "no answer in time", that the updater can't reach GitHub, that its list of trusted signers is out of date, or that it couldn't write a temporary file. Follow [Updating when the Install button fails](/guides/updates-and-backups#updating-when-the-install-button-fails). You do it once.
+
+The entries below that name `scripts/` or the host deployer are for a build-from-source install. See [How updates work](/guides/how-updates-work#if-an-update-fails).
+
+From: [Updating and backups](/guides/updates-and-backups#on-an-image-install).
+
+### The start command says the updater's name is already in use.
+
+On an image install, the start command stops with a message that contains `The container name "/boss-man-updater" is already in use`. Your data is not affected. It happens when the updater, the helper that installs new versions, has updated itself: 0.1.0-beta.8 and older releases have this fault.
+
+1. Check that no update is running: **Settings → Server and runner → Updates** shows no steps and no 15-minute watch.
+2. Run `docker rm -f boss-man-updater`. On an older install the message may say `/updater` instead: then run `docker rm -f updater`. This removes only that helper, no data. If the message names any other container, do not remove it.
+3. Run the start command again: `docker compose --env-file images.env -f docker-compose.images.yml up -d`. If you added a file called `update-fix.yml`, run `docker compose --env-file images.env -f docker-compose.images.yml -f update-fix.yml up -d` instead.
+
+**Success:** the command finishes without that message, and Boss Man opens in your browser as before.
+
+The start command makes the updater named in your `images.env`, which can be older than the Boss Man you run. It moves itself forward to your version within a few minutes, once it can reach GitHub. On these releases the message can come back after that: do the same steps again. If **Install** stops later, follow [Updating when the Install button fails](/guides/updates-and-backups#updating-when-the-install-button-fails).
 
 From: [Updating and backups](/guides/updates-and-backups#on-an-image-install).
 
@@ -243,7 +319,7 @@ On an image install there is no separate runner update: a working runner moves t
 
 Boss Man waits for the current runs and checks to finish, then swaps each company's runner when it is idle. Follow it under **Settings → Server and runner → Updates**.
 
-1. If work is still going after 30 minutes, you get a card that lists it. Choose **Swap as soon as these finish** to let the update finish by itself with nothing more to press. If you do not answer, new work starts again 90 minutes after the update began, and the swap waits for each company to go quiet.
+1. If work is still going after 30 minutes, you get a card that lists it. Choose **Swap as soon as these finish** to let the update finish by itself with nothing more to press. If you do not answer, the update goes ahead by itself 60 minutes after it began. It stops any agents and checks still going, and anything a stopped agent has not saved is lost. Its task starts again after the update, and so do the checks.
 2. To get agents to stop sooner, choose **Ask agents to wrap up** (see [Stopping work](/guides/stopping-work#ask-agents-to-wrap-up)). To stop the update, choose **Cancel the runner update**.
 3. If you ran `scripts/update-runner.sh` yourself, nothing moves until you choose **Update runners (finish runs first)** there. With the host deployer set up, that button is under **For a hand-built runner image**. To undo a finished update, run `scripts/update-runner.sh --rollback`.
 
@@ -257,7 +333,7 @@ From: [Updating and backups](/guides/updates-and-backups).
 
 ### An update damaged my data.
 
-On an image install, a failed update goes back by itself and keeps your data. Tested steps to restore a backup on an image install are not written yet, so do not delete any volume; keep a copy of the backups as [Backups made before each update](/guides/updates-and-backups#backups-made-before-each-update) shows.
+On an image install, a failed update goes back by itself and keeps your data. Tested steps to restore a backup on an image install are in [`docs/35-install-from-images.md`](@repo/blob/main/docs/35-install-from-images.md), under "Daily database backup, copy-off and restore"; they were confirmed on a Debian 12 machine with Docker on 20 December 2026. A restore loses everything Boss Man recorded after the backup, and the backup holds only the database, not agents' working files or work not yet merged or pushed to your git host. To go back to an earlier version, see [Go back to an earlier version](/guides/updates-and-backups#go-back-to-an-earlier-version). Going back to an older release was confirmed on 28 December 2026, but only inside a throwaway Debian 12 container, not on a second real machine. Restoring a 0.1.0-beta.8 backup from an x86 Debian 12 machine onto a Raspberry Pi running the same release was confirmed on 29 December 2026, and signing in there through a browser with the old owner password worked. Proxmox and TrueNAS are not yet confirmed for either.
 
 On a build-from-source install: if only the code is wrong, run `scripts/deploy.sh --rollback`, which keeps your data. If the data itself is damaged, follow "Restore the live database" in [Updating and backups](/guides/updates-and-backups#restore-the-live-database). Test the backup first with `scripts/restore-test.sh <backup file>`. The last line must start with `OK:`.
 
@@ -280,21 +356,21 @@ From: [Updating and backups](/guides/updates-and-backups).
 - **Volumes**
 - **Containers**
 
-Above them, **Where the … used goes** adds the runner's folders on the disk outside Docker (**Runner workspaces**, **Runner working data**, **OpenCode run history**, **Claude run history**) and **Daily database backups**. Whatever it cannot measure shows as **Not itemised**: the host's own files and other apps on the same disk. The runner's folders are measured every few hours, so they show nothing until the runner has reported them once after an update.
+Above them, **Where the … used goes** adds the runner's folders on the disk outside Docker (**Runner workspaces**, **Runner working data**, **OpenCode run history**, **Claude run history**) and the database backups. These show as **Database backups** (every kind) when the host deployer reports them, and as **Daily database backups** when it does not. A folder's line can also say what is inside it. Agents' own OpenCode histories count under **Runner working data**. Whatever it cannot measure shows as **Not itemised**: the host's own files and other apps on the same disk. The runner's folders are measured every few hours, so they show nothing until the runner has reported them once after an update.
 
 **When the disk fills fast.** The daily warning on **Decisions** names the part that grew most, for example "Rebuild leftovers +40.0 GB this week; 68.0 GB in all can be freed". The last figure is for the whole part, not only this week's growth.
 
 **What Boss Man does about runner workspaces.** **Settings → Server and runner → Runner** shows the size of the runner's **Workspaces**. Each company has a disk limit, 20 GB by default. Boss Man tells you at most once a day while a company is over it. This is only a warning: nothing is stopped. To raise the limit, open **Settings → Server and runner → Runner**, and under **Workspace disk** set **Most disk to use (GB)** higher.
 
-Boss Man also clears the workspaces of tickets that finished more than 7 days ago. Before it clears one, it saves any unsaved work as a file you can apply later, and the ticket's branch stays.
+Boss Man also clears workspaces by itself. A merged ticket's workspace goes after about 6 hours with no activity, and any other finished ticket's after 7 days. Before it clears one, it saves any unsaved work as a file you can apply later, and the ticket's branch stays.
 
 From: [`docs/29-tune-and-troubleshoot.md`](@repo/blob/main/docs/29-tune-and-troubleshoot.md), Troubleshooting.
 
 ### I cannot find my backups.
 
-On an image install they are in the Docker volume `boss-man_backups`, which keeps the newest 3 (see [Backups made before each update](/guides/updates-and-backups#backups-made-before-each-update)).
+On an image install they are in the Docker volume `boss-man_backups`, which keeps the newest 3 made before updates and the newest 14 daily ones (see [Backups made before each update](/guides/updates-and-backups#backups-made-before-each-update)).
 
-On a build-from-source install they are in the install folder, `$B`, next to `src`, unless you set `BOSSMAN_BACKUP_DIR` in `.env`. The start of each file name says which script made it: `bossman-` (before each update), `rebuild-`, `restore-test-` or `penpot-`.
+On a build-from-source install they are in the install folder, `$B`, next to `src`, unless you set `BOSSMAN_BACKUP_DIR` in `.env`. The start of each file name says which script made it: `bossman-` (before each update), `rebuild-`, `restore-test-` or `penpot-`. Daily backups start with `daily-` and are in the `daily` folder. Old ones are cleared: see [Updating and backups](/guides/updates-and-backups).
 
 From: [Updating and backups](/guides/updates-and-backups).
 
@@ -311,6 +387,12 @@ Lock them down by running the same command with `-exec chmod 600 {} +` in place 
 From: [`docs/29-tune-and-troubleshoot.md`](@repo/blob/main/docs/29-tune-and-troubleshoot.md), Troubleshooting.
 
 ## Add-ons
+
+### Penpot says "stopped on purpose".
+
+This is for a build-from-source install. Someone took Penpot down by hand with `docker compose down`, so Boss Man shows no warning and sends no alert. Your designs are kept, unless `-v` was added to that command. To start Penpot again, run the start command shown under **Settings → Server and runner → This server**, in **This host**. If Penpot crashes, Boss Man still warns you.
+
+From: [Add-ons](/guides/add-ons#penpot-a-design-tool-for-your-designer-agents).
 
 ### I cannot make a Penpot account.
 

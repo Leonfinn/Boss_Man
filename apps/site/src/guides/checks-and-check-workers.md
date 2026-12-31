@@ -37,7 +37,7 @@ The time limit counts from the moment the check starts, not while it waits in li
 
 1. An agent finishes a task and moves it to review. The board shows it as **Being checked** while its quick check waits or runs.
 2. **The quick check passes:** the reviews open. **It fails:** the task goes back to **In progress**, and its agent is woken with the failing step and the end of the log. The agent fixes it and hands it in again.
-3. Once the reviews approve the task, it joins the merge line, and Boss Man runs the merge check on the work as it will look once merged.
+3. Once the reviews approve the task, it joins the merge queue, and Boss Man runs the merge check on the work as it will look once merged.
 4. **The merge check passes:** Boss Man merges the work, or opens a pull request if your project is set to. **It fails:** the task goes back to its agent with the failing step, as in step 2.
 
 A pass is remembered. If the same code is checked again, Boss Man reuses the pass and runs nothing.
@@ -45,7 +45,7 @@ A pass is remembered. If the same code is checked again, Boss Man reuses the pas
 ### Where to see results
 
 - **On the task's page:** the **Checks** list shows every quick, full and merge check the task has had, newest first: **When**, **What**, **Result**, **How long**, **Where it ran** and **First failing line**. Look here first when a task keeps coming back.
-- **On the Merge queue page:** the **Quick checks** tab lists the checks running or waiting now. The line at the top says how many check slots are busy, for example "1 of 2 check slots busy, shared with merge checks". The **Merges** tab shows the merge line and its merge checks. See [Reviews and the merge queue](/guides/reviews-and-merge-queue#the-merge-queue).
+- **On the Merge queue page:** the **Quick checks** tab lists the checks running or waiting now. The line at the top says how many check slots are busy, for example "1 of 2 check slots busy, shared with merge checks". The **Merges** tab shows the merge queue and its merge checks. See [Reviews and the merge queue](/guides/reviews-and-merge-queue#the-merge-queue).
 - **In Settings → Server and runner → Limits and checks:** in the **Checks** section, **Check line, last 7 days** shows how long checks waited and ran. Each machine also has a line such as "7 days: 120 checks · 101 passed · 17 failed · 2 stuck · median 11 min".
 
 ## Setting up checks
@@ -80,7 +80,7 @@ How much your checks need depends on your project: a small website's tests may n
 
 **Memory** is the working space a program uses while it runs. When it runs out, programs are stopped.
 
-- **What Boss Man plans for:** when it sizes the [runner](/guides/the-runner) (the container where your agents and checks run), Boss Man allows 2 GB for the runner itself, 1 GB for each agent and 5 GB for each check at once (the real peak below, rounded up). This is a ceiling the runner may use, not memory set aside. The memory line in **Settings → Server and runner → Limits and checks** works it out for you, for example "This machine can run 8 agents at once, or 3 agents plus 1 check."
+- **What Boss Man plans for:** when it sizes the [runner](/guides/the-runner) (the container where your agents and checks run), Boss Man allows 2 GB for the runner itself, 1 GB for each agent and 5 GB for each check at once (the real peak below, rounded up). This is a ceiling the runner may use, not memory set aside. **Settings → Server and runner → Limits and checks** says how much memory the runner can use, and tells you if your settings need more than that.
 - **Real example:** a full check of Boss Man's own project peaks at 3.8 to 4.7 GB, measured on a real machine. One such check needs about as much memory as four agents.
 - **A safety stop, for Boss Man's own check script only:** the **Checks** section names a per-check limit, for example "each single check is stopped with a clear message if it uses more than 6.8 GB". That stop is built into the check script Boss Man uses for its own project. A check command you choose for your project is not stopped at that figure: it can keep using memory until the runner's whole memory ceiling is reached. If your tests are memory-hungry, keep **Checks at once** low, or give them their own machine with a [check worker](#check-workers-another-machine-for-checks), where **Memory limit per check** caps each check.
 
@@ -121,7 +121,7 @@ With no other check running beside it, a quick check took a median of about 7 mi
 Pick whichever suits you. Each one works on its own:
 
 1. **Fewer checks at once.** Lower **Checks at once**. Checks wait a little longer in line, but each one runs faster.
-2. **Fewer agents at once.** If the memory line suggests lowering **Agents at once**, do it, so agents and checks fit together.
+2. **Fewer agents at once.** If **Limits and checks** suggests lowering **Agents at once**, do it, so agents and checks fit together.
 3. **A lighter check command.** Run only the fast tests in **Before merging, Boss Man will**, and move the slow ones to **For high-risk work, also**.
 4. **More machine.** Give the machine or virtual machine more memory or cores.
 5. **A check worker.** Run checks on a second machine, so they do not compete with your agents. See below.
@@ -133,7 +133,7 @@ A check worker is a second machine that runs checks for you, so they do not wait
 **When it helps:**
 
 - checks often wait in line on the **Merge queue** page
-- the memory line says there is "no room for a check" beside your agents
+- **Limits and checks** says the runner needs more memory than it can use
 - you have a spare computer, such as a NAS (a network storage box), with memory to share
 
 **What it needs:**

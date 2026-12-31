@@ -32,36 +32,46 @@ reads:
   - /api/agents/:id/record
   - /api/companies/:id/agent-records
   - /api/companies/:id/agents
+  - /api/companies/:id/funding-sources
   - /api/companies/:id/models
   - /api/companies/:id/review-policy
   - /api/funding-sources
 
 ## #/board
 sections: 
+  - Approve your starter team
   - Being checked
   - Cap
-  - Costliest tasks
   - Filter tasks
+  - Funding sources
   - Month by month
   - On your subscriptions
   - Parked until
   - Passed, held
   - Pay-as-you-go spend
+  - Pick what this company is for
   - Project brief
-  - Tokens
   - Watching
+  - What pays for the CEO
   - Your review
+  - Your starter team
 reads: 
   - /api/companies/:id/features
+  - /api/companies/:id/funding-sources
   - /api/companies/:id/merge-queue
   - /api/companies/:id/objectives
   - /api/companies/:id/projects
   - /api/companies/:id/review-policy
+  - /api/companies/:id/start-block
+  - /api/companies/:id/starter-team
   - /api/companies/:id/watchdog
+  - /api/funding-sources
+  - /api/funding-sources/:id/status
   - /api/projects/:id/board
   - /api/projects/:id/brief
   - /api/projects/:id/spend
   - /api/risk-tiers
+  - /api/secrets
 
 ## #/chat
 sections: 
@@ -73,6 +83,7 @@ reads:
 ## #/decisions
 sections: 
   - Agents
+  - Company-wide lessons
   - Dashboard
   - Decisions
   - Finish moving in: …
@@ -84,7 +95,9 @@ sections:
   - Right now …
   - Weekly summary
 reads: 
+  - /api/companies/:id/company-lessons
   - /api/companies/:id/dashboard
+  - /api/companies/:id/funding-sources
   - /api/companies/:id/import-checklist
   - /api/companies/:id/merge-queue
   - /api/companies/:id/models
@@ -95,7 +108,6 @@ reads:
   - /api/decisions/answered
   - /api/decisions/can-take-back
   - /api/decisions/tally
-  - /api/funding-sources
   - /api/runs/:id/transcript
   - /api/setup-progress
   - /api/tickets/:id
@@ -240,6 +252,14 @@ sections:
 reads: 
   - /api/companies/:id/recommended-setup
 
+## #/settings/<company>/delete
+sections: 
+  - Delete a company
+  - Deleting … didn't finish
+  - Deleting ……
+reads: 
+  - /api/company-deletes
+
 ## #/settings/<company>/devices
 sections: 
   - Private details to block
@@ -261,16 +281,20 @@ sections:
   - Cap
   - Caps for companies
   - Caps per project
-  - Costliest tasks
+  - Checks and chasers on tickets, last 14 days
   - Funding sources
   - Month by month
+  - Not covered by a share
   - On your subscriptions
   - Pay-as-you-go spend
-  - Tokens
+  - Shares between companies …
+  - Work outside tickets, last 14 days
 reads: 
   - /api/budgets
   - /api/companies/:id/projects
+  - /api/companies/:id/work-kinds
   - /api/funding-sources
+  - /api/funding-sources/:id/chatgpt
   - /api/funding-sources/:id/status
   - /api/projects/:id/spend
   - /api/secrets
@@ -280,7 +304,7 @@ sections:
   - Agents at once
   - Check workers
   - Checks
-  - Tickets in progress
+  - Work in hand and in progress
 reads: 
   - /api/companies
   - /api/host-facts
@@ -289,8 +313,8 @@ reads:
   - /api/settings/check-workers/line
   - /api/settings/check-workers/stats
   - /api/settings/merge-carry
-  - /api/settings/wait-for-ci
   - /api/wip-limits
+  - /api/work-in-hand-limits
 
 ## #/settings/<company>/notifications
 sections: 
@@ -376,6 +400,7 @@ reads:
 
 ## #/settings/<company>/team
 sections: 
+  - A cheaper model for look-only wakes
   - Asking the CEO for advice
   - CEO chapters
   - Nudges
@@ -391,6 +416,7 @@ reads:
   - /api/companies/:id/retro-settings
   - /api/companies/:id/standing-rules
   - /api/companies/:id/standing-rules/history
+  - /api/companies/:id/wake-models
 
 ## #/settings/<company>/tools
 sections: 
@@ -420,11 +446,13 @@ sections:
   - Server health
   - Stop all work
   - Updates
+  - Updates and held starts
 reads: 
   - /api/data-health
   - /api/kill-switch
   - /api/maintenance
   - /api/maintenance/history
+  - /api/maintenance/update-impact
   - /api/release-watch
   - /api/runner-report
   - /api/self-deploy
@@ -438,6 +466,13 @@ reads:
   - /api/companies/:id/watchdog
   - /api/companies/:id/watchdog/backtest
 
+## #/settings/<company>/work-outside
+sections: 
+  - Always kept, whatever you set here
+reads: 
+  - /api/companies/:id/work-kind-positions
+  - /api/companies/:id/work-kinds
+
 ## #/setup
 sections: 
   - Funding sources
@@ -448,6 +483,7 @@ sections:
   - When an agent needs your OK
   - Your starter team
 reads: 
+  - /api/companies/:id/funding-sources
   - /api/companies/:id/grants
   - /api/companies/:id/projects
   - /api/companies/:id/review-policy
@@ -456,6 +492,7 @@ reads:
   - /api/companies/:id/start-block
   - /api/companies/:id/starter-team
   - /api/funding-sources
+  - /api/funding-sources/:id/status
   - /api/secrets
   - /api/setup-progress
 
@@ -523,10 +560,12 @@ reads:
 ## #/wiki
 sections: 
   - Agents' briefing
+  - Company-wide lessons
   - Links
   - Wiki
 reads: 
   - /api/companies/:id/brief
+  - /api/companies/:id/company-lessons
   - /api/companies/:id/wiki
   - /api/companies/:id/wiki-deleted
   - /api/companies/:id/wiki-link-health
@@ -546,6 +585,7 @@ sections:
   - Week by week
   - What this shows
   - Where tickets wait
+  - Work in hand
   - Workflow report
 reads: 
   - /api/companies/:id/retros/latest

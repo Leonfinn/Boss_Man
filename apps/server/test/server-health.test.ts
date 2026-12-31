@@ -21,6 +21,8 @@ function fake(o: { limit?: MemoryLimit | null; updateCard?: { id: string; questi
   let freezes = 0;
   const raised: AlertInput[] = [];
   const open = new Set<string>();
+  /** True while an answered card's quiet time still holds its key. */
+  let held = false;
   const svc = serverHealthService({
     now: () => t,
     rssMb: () => rss,
@@ -30,6 +32,7 @@ function fake(o: { limit?: MemoryLimit | null; updateCard?: { id: string; questi
     openUpdateCard: async () => o.updateCard ?? null,
     isOpen: async (key) => open.has(key),
     raise: async (input) => {
+      if (held) return null;
       raised.push(input);
       open.add(input.dedupeKey!);
       return { id: `card-${raised.length}` };
@@ -39,6 +42,7 @@ function fake(o: { limit?: MemoryLimit | null; updateCard?: { id: string; questi
     svc,
     raised,
     open,
+    hold: (v: boolean) => (held = v),
     set: (v: { rss?: number; freezes?: number }) => ((rss = v.rss ?? rss), (freezes = v.freezes ?? freezes)),
     /** Checks once a minute for `minutes` minutes. */
     async run(minutes: number, each?: (i: number) => void) {
@@ -104,6 +108,17 @@ describe("freeze rule: more than 10 freezes in 10 minutes reaches the owner (BOS
     expect(g.raised).toHaveLength(2);
   });
 
+  it("raises the card once a refused raise is allowed, within the same episode (BOS-4788)", async () => {
+    const f = fake();
+    f.hold(true);
+    f.set({ freezes: 15 });
+    await f.run(3);
+    expect(f.raised).toHaveLength(0);
+    f.hold(false);
+    await f.run(3);
+    expect(f.raised).toHaveLength(1);
+  });
+
   it("never calls a rule calm when nothing is being measured", async () => {
     const f = fake();
     expect(f.svc.calmReason("freezes")).toBeNull();
@@ -129,6 +144,23 @@ describe("memory rule: 60% of the memory the server may use, or 1 GiB an hour fo
     expect(f.raised[0]).toMatchObject({ kind: "server_memory", from: "ceo", dedupeKey: "alert:server-memory", clearWhen: [{ kind: "serverCalm", rule: "memory" }] });
     expect(f.raised[0]!.question).toContain("61% of the 9.8 GB it may use (container limit)");
     expect(f.raised[0]!.question).toMatch(/closes itself once memory has stayed under 60%.*for 30 minutes/);
+  });
+
+  // BOS-4103: the compose files give the server a 3 GiB limit. The warning is measured against whatever limit the container has, so it
+  // now fires at 60% of that, 1.8 GiB, well before the cap: the highest reading is 0.55 GB, and the JS heap is capped at 1.5 GiB.
+  it("warns the CEO at 60% of the server's default 3 GiB limit (1.8 GiB), long before the limit", async () => {
+    const f = fake({ limit: { mb: 3 * GiB, source: "container limit" } });
+    f.set({ rss: Math.round(0.55 * GiB) });
+    await f.run(5);
+    expect(f.raised).toHaveLength(0);
+    f.set({ rss: Math.round(1.7 * GiB) });
+    await f.run(5);
+    expect(f.raised).toHaveLength(0);
+    f.set({ rss: Math.round(1.9 * GiB) });
+    await f.run(3);
+    expect(f.raised).toHaveLength(1);
+    expect(f.raised[0]!.question).toContain("of the 3.0 GB it may use (container limit)");
+    expect(f.raised[0]!.question).toContain("The alert level is 60%");
   });
 
   it("raises on more than 1 GiB an hour for 2 hours, not on 1 hour or a slower climb", async () => {

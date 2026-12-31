@@ -1,7 +1,9 @@
 import { useState } from "react";
+import { stateWords, ticketStage, type WorkInHandReport } from "@boss-man/shared";
 import { AddToShortcuts } from "../pinned-pages";
 import { api, type Company, type PricedCoverage } from "../api";
 import { MoneyFigure } from "../components/MoneyFigure";
+import { WorkInHandBar } from "../components/WorkInHandBar";
 import { usePoll } from "../hooks";
 import { away } from "../server-watch";
 import { Loader } from "../components/Loader";
@@ -100,8 +102,17 @@ type StateWaits = {
   timed: number;
   leftOut: number;
 };
-const WAIT_LABEL: Record<WaitState, string> = { in_progress: "In progress", checking: "Being checked", in_review: "In review", blocked: "Blocked", merging: "Merging" };
-type Scorecard = { days: number; stateWaits?: StateWaits; trend?: TrendWeek[]; overall?: Stats; previous?: { overall: Stats; handoffs: Handoff[] } | null; costBasis: "estimate" | "billed" | "mixed" | null; byRole: Role[]; byAgent: AgentRow[]; handoffs: Handoff[]; features: Feature[]; sizes: SizeRow[]; sizeNotes: SizeNote[]; /** BOS-3381: how much of the cost behind these figures has a price; missing from an older server. */ pricedCoverage?: PricedCoverage };
+// The "Where tickets wait" table's phases. "in progress", "blocked" and "in review" are the stored states, so they read
+// the one shared word (BOS-3711); "being checked" and "merging" are this table's own time buckets (when a ticket is being
+// checked, or approved and merging), which the stage function also names, so they are taken from it where they overlap.
+const WAIT_LABEL: Record<WaitState, string> = {
+  in_progress: stateWords("in_progress"),
+  checking: ticketStage({ systemState: "review", reviewStage: "checking" }).words,
+  in_review: stateWords("review"),
+  blocked: stateWords("blocked"),
+  merging: "Merging",
+};
+type Scorecard = { days: number; stateWaits?: StateWaits; trend?: TrendWeek[]; overall?: Stats; previous?: { overall: Stats; handoffs: Handoff[] } | null; costBasis: "estimate" | "billed" | "mixed" | null; byRole: Role[]; byAgent: AgentRow[]; handoffs: Handoff[]; features: Feature[]; sizes: SizeRow[]; sizeNotes: SizeNote[]; /** BOS-3381: how much of the cost behind these figures has a price; missing from an older server. */ pricedCoverage?: PricedCoverage; /** BOS-4468: live work-in-hand count, limit, 7-day merge rate and daily record. */ workInHand?: WorkInHandReport };
 
 /** "45m", "3.5h", "2d"; a dash for no number. */
 export function span(ms: number | null) {
@@ -141,7 +152,7 @@ function StateWaitsSection({ w }: { w: StateWaits }) {
       <details>
         <summary>What the rows mean</summary>
         <p className="muted" style={{ fontSize: 14 }}>
-          <strong>Being checked</strong> is time in Review before its reviews opened (waiting for or running the quick check, or a check that failed). <strong>In review</strong> runs until the last reviewer approved. <strong>Merging</strong> is from then until the ticket was done (the merge line and its checks). <strong>Middle</strong> and <strong>slow (1 in 10)</strong> times count only the tickets that spent time in that state. <strong>Share</strong> is that state's part of all the time. Time parked in Ready or Backlog after the start is not counted.
+          <strong>Being checked</strong> is time in Review before its reviews opened (waiting for or running the quick check, or a check that failed). <strong>In review</strong> runs until the last reviewer approved. <strong>Merging</strong> is from then until the ticket was done (the merge queue and its checks). <strong>Middle</strong> and <strong>slow (1 in 10)</strong> times count only the tickets that spent time in that state. <strong>Share</strong> is that state's part of all the time. Time parked in Ready or Backlog after the start is not counted.
         </p>
       </details>
       {w.timed ? (
@@ -392,6 +403,37 @@ export function Workflow({ company }: { company: Company | undefined }) {
       ) : (
         <>
           <Findings d={d} companyId={company.id} setDays={setDays} />
+          {d.workInHand && (
+            <section id="work-in-hand" className="card" data-testid="workflow-work-in-hand">
+              <h2 tabIndex={-1}>Work in hand</h2>
+              <p className="muted" style={{ fontSize: 14, margin: "4px 0 10px" }}>
+                Tickets started but not yet merged, done or cancelled across the whole company, next to the limit and how many merge each day.
+              </p>
+              <WorkInHandBar summary={d.workInHand} />
+              {d.workInHand.daily?.length ? (
+                <div className="table-wrap" tabIndex={0} role="region" aria-label="Work in hand, last 7 days, table, scrolls sideways" style={{ marginTop: 12 }}>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Day (UTC)</th>
+                        <th>Merged</th>
+                        <th>Cancelled</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {d.workInHand.daily.map((r) => (
+                        <tr key={r.date}>
+                          <td>{weekDay(`${r.date}T00:00:00Z`)}</td>
+                          <td>{r.merged}</td>
+                          <td>{r.cancelled}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : null}
+            </section>
+          )}
           {d.trend?.length ? (
             <section id="trend">
               <h2 tabIndex={-1}>Week by week</h2>

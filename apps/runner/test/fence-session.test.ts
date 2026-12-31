@@ -2,7 +2,7 @@
 // not asked to be fenced starts exactly as before.
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -10,7 +10,7 @@ import type { RunnerEvent } from "@boss-man/shared";
 import { claudeProjectSlug, levelFor, probeLandlock, runnerFence, shortTmpName, type FenceLevel } from "../src/fence.js";
 import { SessionManager } from "../src/session-manager.js";
 import { gateStoreDir } from "../src/store.js";
-import { Workspaces } from "../src/workspace.js";
+import { NO_CHECKOUT_SCRATCH_MARK, Workspaces } from "../src/workspace.js";
 import { startStubAnthropic, type StubLogEntry } from "./stub-model.js";
 import { claudeAdapterBin } from "./claude-adapter.js";
 
@@ -27,7 +27,7 @@ type Reach = { wroteInside: boolean; wroteTmp: boolean; wroteOutside: boolean; r
  * One run of the reach-probing adapter; `fence` is what the run asks for, `runnerLevel` what the runner can do. With
  * `workspace` the run is on a ticket (a scratch folder needs one), but no repo is fetched: the probe writes nothing there.
  */
-async function reachRun(opts: { fence?: boolean; runnerLevel?: FenceLevel; workspace?: boolean; boardToolsOnly?: boolean }) {
+async function reachRun(opts: { fence?: boolean; runnerLevel?: FenceLevel; workspace?: boolean; boardToolsOnly?: boolean; scratchOf?: "ticket" | "agent" }) {
   const root = mkdtempSync(path.join(tmpdir(), "bm-fence-run-"));
   const sharedHome = path.join(root, "node");
   const sharedClaude = path.join(sharedHome, ".claude");
@@ -89,6 +89,8 @@ async function reachRun(opts: { fence?: boolean; runnerLevel?: FenceLevel; works
     prompt: "probe",
     mcpToken: "t",
     ...(opts.workspace ? { workspace: { projectId: randomUUID(), ticketId, repoUrl, baseRef: "main" } } : {}),
+    // BOS-4472: a run with no checkout is named its scratch by the server: its ticket's id, or its agent's when it has no ticket.
+    ...(opts.scratchOf ? { scratchId: opts.scratchOf === "ticket" ? ticketId : agentId } : {}),
     ...(opts.fence === undefined ? {} : { fence: opts.fence }),
     ...(opts.boardToolsOnly ? { boardToolsOnly: true } : {}),
   });
@@ -98,7 +100,7 @@ async function reachRun(opts: { fence?: boolean; runnerLevel?: FenceLevel; works
   const endedEvent = events.find((e) => e.type === "run.ended") as { error?: string | null } | undefined;
   if (!existsSync(path.join(work, "reach.json"))) throw new Error(`the probe wrote nothing in ${work}: ${endedEvent?.error ?? "no error"}`);
   const reach = JSON.parse(readFileSync(path.join(work, "reach.json"), "utf8")) as Reach;
-  return { reach, events, outside, sharedHome, home: path.join(agentsRoot, agentId), runTmp: path.join(root, "runner-data", "run-tmp", shortTmpName(runId)), runId, coordDir, ticketId, sharedStore, gateStore };
+  return { reach, events, outside, sharedHome, agentId, home: path.join(agentsRoot, agentId), runTmp: path.join(root, "runner-data", "run-tmp", shortTmpName(runId)), runId, coordDir, ticketId, sharedStore, gateStore };
 }
 
 describe.skipIf(!live)("a fenced run", () => {
@@ -122,8 +124,11 @@ describe.skipIf(!live)("a fenced run", () => {
       CODEX_HOME: path.join(r.home, ".codex"),
       XDG_CACHE_HOME: path.join(r.home, ".cache"),
       CHECK_ALL_LOCK: path.join(r.coordDir, "queue", "check-all"),
-      GIT_CONFIG_COUNT: "1",
-      GIT_CONFIG_KEY_0: "gc.auto",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_COUNT: "5",
+      GIT_CONFIG_KEY_0: "core.hooksPath",
+      GIT_CONFIG_KEY_4: "gc.auto",
     });
     expect(r.reach.env.npm_config_store_dir).toBe(r.sharedStore);
     // The shared store (BOS-568) is the one writable place outside HOME, so installs don't make a new store per run.
@@ -160,6 +165,23 @@ describe.skipIf(!live)("a fenced run", () => {
     expect(r.reach.wroteScratch).toBe(true);
     expect(readFileSync(path.join(scratch, "proof.txt"), "utf8")).toBe("ok");
   });
+
+  it.each(["ticket", "agent"] as const)("keeps a run with no checkout (named by its %s) in a scratch it can write, marked so the sweep keeps it a week (BOS-4472)", async (scratchOf) => {
+    const r = await reachRun({ fence: true, runnerLevel: level, scratchOf });
+    const workspacesRoot = path.dirname(r.coordDir);
+    const scratch = path.join(workspacesRoot, "scratch", scratchOf === "ticket" ? r.ticketId : r.agentId);
+    expect(r.reach.env).toMatchObject({ BOSSMAN_SCRATCH: scratch, BOSSMAN_AGENT_SESSION: "1", BOSSMAN_TICKET: null });
+    expect(r.reach.wroteScratch).toBe(true);
+    expect(readFileSync(path.join(scratch, "proof.txt"), "utf8")).toBe("ok");
+    expect(existsSync(path.join(scratch, NO_CHECKOUT_SCRATCH_MARK))).toBe(true);
+    // The fence still refuses the rest of /tmp: scratch is where throwaway files go, not a hole in the fence.
+    expect(r.reach.wroteOutside).toBe(false);
+  });
+
+  it("starts a run with no scratch name exactly as before: no BOSSMAN_SCRATCH", async () => {
+    const r = await reachRun({ fence: true, runnerLevel: level });
+    expect(r.reach.env.BOSSMAN_SCRATCH).toBeNull();
+  });
 });
 
 describe("a run's kept scratch across a runner restart (BOS-592)", () => {
@@ -194,7 +216,7 @@ describe("a run that isn't asked to be fenced", () => {
     const r = await reachRun({ runnerLevel: live ? level : "full" });
     // Today's reach: the agent can change another ticket's file and read other agents' transcripts.
     expect(r.reach).toMatchObject({ wroteInside: true, wroteOutside: true, readSharedClaude: true });
-    expect(r.reach.env).toMatchObject({ HOME: r.sharedHome, TMPDIR: process.env.TMPDIR ?? null, CLAUDE_CONFIG_DIR: path.join(r.sharedHome, ".claude"), CODEX_HOME: null, npm_config_store_dir: null, GIT_CONFIG_COUNT: null });
+    expect(r.reach.env).toMatchObject({ HOME: r.sharedHome, TMPDIR: process.env.TMPDIR ?? null, CLAUDE_CONFIG_DIR: path.join(r.sharedHome, ".claude"), CODEX_HOME: null, npm_config_store_dir: null, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "4", GIT_CONFIG_KEY_0: "core.hooksPath" });
     // The check queue's folder is the one change every session gets, so fenced and unfenced checks take turns.
     expect(r.reach.env.CHECK_ALL_LOCK).toBe(path.join(r.coordDir, "queue", "check-all"));
     expect(r.events.find((e) => e.type === "run.started")).not.toHaveProperty("fenced");
@@ -277,7 +299,8 @@ describe.skipIf(!live)("the shared memory link", () => {
     expect(readdirSync(elsewhere)).toEqual([]);
   });
 
-  it("refuses to start when the agent turned a harness folder into a link", async () => {
+  // BOS-4417: it used to refuse, so one planted link stopped every later run of that agent.
+  it("starts with a real folder where the agent left a link, and writes nothing through it", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "bm-fence-link-"));
     const agentsRoot = path.join(root, "agents");
     const agentId = randomUUID();
@@ -298,7 +321,8 @@ describe.skipIf(!live)("the shared memory link", () => {
     });
     manager.handle({ type: "run.start", runId: randomUUID(), agentId, agentKind: "claude", model: null, fundingSourceId: null, cwd: path.join(root, "work"), prompt: "probe", mcpToken: "t", fence: true });
     await ended;
-    expect((events.find((e) => e.type === "run.ended") as { error: string }).error).toMatch(/^Couldn't set up the agent's fence: \.cache /);
+    expect(events.find((e) => e.type === "run.ended")).toMatchObject({ error: null });
+    expect(lstatSync(path.join(agentsRoot, agentId, ".cache")).isDirectory()).toBe(true);
     expect(readdirSync(elsewhere)).toEqual([]);
   });
 

@@ -5,6 +5,7 @@
 // with it, and Decisions shows it for NOTICE_MS. An owner who was acting on the card in the last
 // ENGAGED_MS also gets a feed note, since they may not be looking at Decisions.
 import { and, desc, eq, gt, isNull, ne, sql } from "drizzle-orm";
+import { linkWords } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { decisions, notifications } from "../db/schema.js";
 import type { NotifyInput } from "./notifications.js";
@@ -117,30 +118,6 @@ export function systemClosedNotice(a: { note: string; newer?: { id: string; auth
   }
   const why = a.note.replace(/[.\s]+$/, "");
   return { why: "closed", text: `Closed by Boss Man because ${why}. It needs nothing from you any more.`, ...base };
-}
-
-/**
- * BOS-1691: the latest time a card being re-checked is back on the owner's list: its author's time, then the CEO's
- * (card-validity.ts RECHECK_*_MS), then it returns marked "not re-checked" (stale-requests.ts recheckDeadlines). Null outside a re-check.
- */
-export function recheckBackBy(r: { recheckStage: string | null; recheckStageAt: Date | null }, authorMs: number, ceoMs: number): Date | null {
-  if (!r.recheckStageAt) return null;
-  if (r.recheckStage === "author") return new Date(r.recheckStageAt.getTime() + authorMs + ceoMs);
-  if (r.recheckStage === "ceo") return new Date(r.recheckStageAt.getTime() + ceoMs);
-  return null;
-}
-
-/**
- * BOS-1691: the line Decisions shows in place of a card hidden while it is re-checked, so the owner never sees a silent
- * gap: who is checking it, after which of their actions, and when it is back at the latest. The stored reason is
- * written about "the owner" (stale-requests.ts), so it is turned to "you" here.
- */
-export function recheckLine(a: { by: string; reason: string | null; backBy: Date | null }) {
-  const reason = (a.reason ?? "").trim();
-  const yours = /^the owner\b/i.test(reason);
-  const cause = !reason ? "" : yours ? ` after ${reason.replace(/^the owner\b/i, "you")}` : ` because ${reason}`;
-  const at = a.backBy ? `${String(a.backBy.getUTCHours()).padStart(2, "0")}:${String(a.backBy.getUTCMinutes()).padStart(2, "0")} UTC` : null;
-  return `Being re-checked by ${a.by}${cause}. ${at ? `Back on your list by ${at}` : "Back on your list within the hour"} unless it is confirmed or closed first; if it closes, this list says why.`;
 }
 
 /** Whether the owner could see this card: an owner-tier card past any CEO handover (DR-058 A). */
@@ -261,7 +238,7 @@ export async function leaveClosedNotice(db: Db, id: string, notice: ClosedNotice
   await db.update(decisions).set({ context: sql`${decisions.context} || jsonb_build_object('closedNotice', ${JSON.stringify(notice)}::jsonb)` }).where(eq(decisions.id, id));
   if (!engagedRecently(row, now)) return false;
   const title = deps.title ?? (notice.stepsLeft ? "Part of that update is still to do" : notice.why === "live" ? "You can stop: that update is already live" : notice.why === "switched-back" ? "You can stop: that change was switched back off" : notice.why === "replaced" ? "You can stop: that update was replaced by a newer one" : "You can stop: a newer update card covers that one");
-  await deps.notify({ companyId: row.companyId, level: "flag", title, body: deps.title ? `"${row.question.split("\n")[0]!.slice(0, 120)}": ${notice.text}` : notice.text, link: "#/decisions" });
+  await deps.notify({ companyId: row.companyId, level: "flag", title, body: deps.title ? `"${linkWords(row.question).split("\n")[0]!.slice(0, 120)}": ${notice.text}` : notice.text, link: "#/decisions" });
   return true;
 }
 

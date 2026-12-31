@@ -12,7 +12,6 @@ import { openPglite } from "../src/db/client.js";
 import { agents, decisions, notifications, ownerChatMessages, runs, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import {
-  answerReceivedFlag,
   answerReceivedLine,
   ceoResultNote,
   FOLLOW_HOURS,
@@ -116,8 +115,7 @@ describe("the exact words the owner and the CEO read", () => {
     expect(answerReceivedLine("Dougal", question, null)).not.toContain("#/tickets/");
     // BOS-3243 (settled fact who-is-acting): the answer is with the raiser; no run backs "is looking at it" yet.
     expect(line).toContain("It is with Dougal, and the result");
-    expect(answerReceivedFlag("Dougal", question, null).body).toContain("It is with Dougal, and the result");
-    expect(`${line} ${answerReceivedFlag("Dougal", question, null).body}`).not.toMatch(/looking at/);
+    expect(line).not.toMatch(/looking at/);
   });
 
   it("answerReceivedLine squashes a long question with newlines and repeated spaces to one 120-character line", () => {
@@ -128,14 +126,6 @@ describe("the exact words the owner and the CEO read", () => {
     expect(line).toContain(`"${squashed}"`);
     expect(line).not.toContain("\n");
     expect(line).not.toContain(messy.replace(/\s+/g, " ").trim().slice(0, 121));
-  });
-
-  it("answerReceivedFlag titles it with the raiser and links to the ticket or the notifications", () => {
-    const flag = answerReceivedFlag("Dougal", question, ticketId);
-    expect(flag.title).toBe("Your answer is with Dougal");
-    expect(flag.body).toContain(question);
-    expect(flag.link).toBe(`#/tickets/${ticketId}`);
-    expect(answerReceivedFlag("Dougal", question, null).link).toBe("#/notifications");
   });
 
   it("reportBackNote uses the ref when given, else the ticket id, names both reply tools, and cuts the question to 200", () => {
@@ -197,6 +187,23 @@ describe("the exact words the owner and the CEO read", () => {
     expect(ceoResultNote({ ownerVoice: "The owner", raiser: "Dougal", question, answer: long, ticketId, ref: null, received: true })).toContain("what they sent is on the ticket's conversation");
   });
 
+  it("BOS-4167: a card question naming a wiki page reads as the page title, never raw or cut-off link markup", () => {
+    const company = "8c7f803d-8266-4cae-b17b-79e289142018";
+    const link = `[Where the 253 GB on the data disk goes](#/wiki/${company}/engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes)`;
+    const long = `Please read ${link} and reply with what you find on the disk today.`;
+    const lines = [
+      answerReceivedLine("Dougal", long, ticketId),
+      resultWaitingLine("Dougal", "Rex", long, ticketId),
+      resultWaitingFlag("Dougal", "Rex", long, ticketId).title,
+      ceoResultNote({ ownerVoice: "The owner", raiser: "Dougal", question: long, answer: "Done", ticketId, ref: "APP-42", received: true }),
+    ];
+    for (const line of lines) {
+      expect(line).toContain("Where the 253 GB on the data disk goes");
+      expect(line).not.toContain("](#/wiki/");
+      expect(line).not.toContain("engineering/bos-3455");
+    }
+  });
+
   it("isInterimReply treats 'still working' notes as interim, in any case, and a real result as not", () => {
     expect(isInterimReply("Still checking the signatures.")).toBe(true);
     expect(isInterimReply("BACK SHORTLY")).toBe(true);
@@ -206,7 +213,7 @@ describe("the exact words the owner and the CEO read", () => {
 });
 
 describe("BOS-2555: an information answer reaches the owner", () => {
-  it("puts a line and a flag in front of them at the answer, and wakes the raiser to report back", async () => {
+  it("puts a line in their chat at the answer (and no extra flag, BOS-3724), and wakes the raiser to report back", async () => {
     const c = await setup();
     const t = await c.ticket("Find the deploy failure");
     const d = await c.card(t, "Please paste the deploy log from the failed update.");
@@ -214,12 +221,31 @@ describe("BOS-2555: an information answer reaches the owner", () => {
     expect(res.statusCode).toBe(200);
     const lines = (await c.chatLines()).filter((l) => l.role === "system");
     expect(lines.some((l) => l.text.includes("your answer to") && l.text.includes("Dougal"))).toBe(true);
-    expect((await c.flags()).some((n) => n.level === "flag" && n.title.includes("Dougal"))).toBe(true);
+    // BOS-3724: the answer adds no feed flag: the chat line is the one thing, and the card's own row is read.
+    expect((await c.flags()).filter((n) => n.title.includes("Dougal"))).toEqual([]);
     const [after] = await c.db.select().from(decisions).where(eq(decisions.id, d.id));
     expect(after!.infoAskWhy).not.toBeNull();
     expect(after!.infoAskDueAt).not.toBeNull();
     const w = await c.db.select().from(wakes).where(eq(wakes.agentId, c.dev.id));
     expect(w.some((x) => x.reason === "decision answered" && x.note?.includes("report back"))).toBe(true);
+  });
+
+  // BOS-3724: one event, one item. The card has one row in Notifications; answering it clears that row and leaves nothing else.
+  it("raising a card gives one Notifications item; answering it with information clears that item and adds no other", async () => {
+    const c = await setup();
+    const t = await c.ticket("Find the deploy failure");
+    const d = await c.card(t, "Please paste the deploy log from the failed update.");
+    await c.notes.syncDecisions();
+    await c.notes.syncDecisions();
+    expect(await c.flags()).toHaveLength(1);
+    expect((await c.flags())[0]).toMatchObject({ decisionId: d.id, readAt: null });
+    expect((await c.req("POST", `/api/decisions/${d.id}/answer`, { answer: "Sent it", note: "Full log pasted" })).statusCode).toBe(200);
+    const after = await c.flags();
+    expect(after).toHaveLength(1);
+    expect(after[0]).toMatchObject({ decisionId: d.id });
+    expect(after[0]!.readAt).not.toBeNull();
+    // The chat line, the one thing the answer adds, stays.
+    expect((await c.chatLines()).some((l) => l.role === "system" && l.text.includes("your answer to"))).toBe(true);
   });
 
   it("a normal question card does not schedule a result", async () => {
@@ -232,7 +258,7 @@ describe("BOS-2555: an information answer reaches the owner", () => {
   });
 
   // BOS-2593 (DR-076 B): the 25 Nov case. A release steps card answered "I think step 4 failed" with a screenshot got nothing back.
-  it("a steps card answered with a note and a picture starts the loop: line, flag, deadline and report-back note", async () => {
+  it("a steps card answered with a note and a picture starts the loop: line, deadline and report-back note, no flag", async () => {
     const c = await setup();
     const t = await c.ticket("Release beta.2");
     const [d] = await c.db
@@ -251,7 +277,7 @@ describe("BOS-2555: an information answer reaches the owner", () => {
     expect(after!.infoAskWhy).toContain("picture");
     expect(after!.infoAskDueAt).not.toBeNull();
     expect((await c.chatLines()).some((l) => l.role === "system" && l.text.includes("your answer to") && l.text.includes("Dougal"))).toBe(true);
-    expect((await c.flags()).some((n) => n.level === "flag" && n.title.includes("Dougal"))).toBe(true);
+    expect((await c.flags()).filter((n) => n.title.includes("Dougal"))).toEqual([]);
     const w = await c.db.select().from(wakes).where(eq(wakes.agentId, c.dev.id));
     expect(w.some((x) => x.reason === "decision answered" && x.note?.includes("report back") && x.note.includes("step 4 failed"))).toBe(true);
   });
@@ -282,6 +308,26 @@ describe("BOS-2555: an information answer reaches the owner", () => {
     const lines = (await c.chatLines()).length;
     await noteResultReported(c.db, { companyId: c.company.id, ticketId: t.id, agentId: c.dev.id, text: "again" }, { notify: c.notify });
     expect((await c.chatLines()).length).toBe(lines);
+  });
+
+  it("BOS-4167: the result and update lines and notification titles name the page, not raw or cut-off link markup", async () => {
+    const c = await setup();
+    const t = await c.ticket("Check the disk");
+    const link = `[Where the 253 GB on the data disk goes](#/wiki/${c.company.id}/engineering/bos-3455-where-the-253-gb-on-the-data-disk-goes)`;
+    const d = await c.card(t, `Please paste the log for ${link} and reply with what it shows.`);
+    await c.req("POST", `/api/decisions/${d.id}/answer`, { answer: "Sent it" });
+    await noteResultReported(c.db, { companyId: c.company.id, ticketId: t.id, agentId: c.dev.id, text: "It failed on the disk check." }, { notify: c.notify });
+    const resultFlag = (await c.flags()).find((n) => n.title.startsWith("Result on"));
+    expect(resultFlag?.title).toContain("Where the 253 GB");
+    expect(resultFlag?.title).not.toContain("](#/wiki/");
+    expect(resultFlag?.title).not.toContain("engineering/bos-3455");
+    expect((await c.chatLines()).find((l) => l.text.includes("checked what you sent"))?.text).not.toContain("](#/wiki/");
+    await mirrorLaterReply(c.db, { companyId: c.company.id, ticketId: t.id, agentId: c.dev.id, text: "Correction: the disk is fine now." }, { notify: c.notify });
+    const updateFlag = (await c.flags()).find((n) => n.title.startsWith("Update on"));
+    expect(updateFlag?.title).toContain("Where the 253 GB");
+    expect(updateFlag?.title).not.toContain("](#/wiki/");
+    expect(updateFlag?.title).not.toContain("engineering/bos-3455");
+    expect((await c.chatLines()).find((l) => l.text.includes("a later word on"))?.text).not.toContain("](#/wiki/");
   });
 
   // BOS-3346: the 30-minute result-in-chat stage now lives in the stuck-work ledger's owner-answer-no-result rule

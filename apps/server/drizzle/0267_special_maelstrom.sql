@@ -1,0 +1,2 @@
+-- BOS-4755: expand-only index for the daily prune. The build blocks runner event inserts while it runs on a large table; runners resend, so no events are lost.
+CREATE INDEX "runner_events_occurred_at" ON "runner_events" USING btree ("occurred_at");

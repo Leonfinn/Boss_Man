@@ -6,18 +6,37 @@ import { and, eq, min, sql } from "drizzle-orm";
 import type { WorkspaceDiff } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { projects, ticketImages, tickets, ticketTransitions } from "../db/schema.js";
-import { hasSeededMarker, layoutFiles, MARKER_PREFIX_BYTES, renderCheckRefusal, renderTestCandidates } from "./render-check-gate.js";
+import { hasSeededMarker, isLayoutCandidatePath, layoutFiles, MARKER_PREFIX_BYTES, renderCheckRefusal, renderTestCandidates } from "./render-check-gate.js";
+import { omittedDiffFiles } from "./review-diff-page.js";
+import { fetchDiffPaths, type DiffPathPin } from "./list-guard-move.js";
 
 type Reads = {
   diff(ticketId: string, companyId?: string): Promise<WorkspaceDiff>;
   readFile(ticketId: string, path: string, companyId?: string): Promise<{ text: string; truncated: boolean }>;
+  /** BOS-4661: one file's diff, for a changed screen file the runner cut out of the full diff. */
+  diffPath?(ticketId: string, path: string, companyId?: string, pin?: DiffPathPin): Promise<{ diff: string; truncated: boolean; cut?: boolean }>;
+  /** BOS-4661: whether the runner can fetch one file's diff, so an older runner is not asked for a full diff per file. */
+  canDiffPath?(ticketId: string, companyId?: string): Promise<boolean>;
 };
+
+/** BOS-4661: read the changed screen files' diffs that the runner cut, so a big snapshot can't hide a page's JSX. */
+async function completeLayoutDiff(review: Reads, ticketId: string, companyId: string, d: WorkspaceDiff): Promise<WorkspaceDiff> {
+  if (!d.truncated || !review.diffPath) return d;
+  if (review.canDiffPath && !(await review.canDiffPath(ticketId, companyId).catch(() => false))) return d;
+  const omitted = new Set(omittedDiffFiles({ diff: d.diff, files: d.files.map((f) => f.path), truncated: d.truncated, cutFiles: d.cutFiles }).map((o) => o.path));
+  const missing = d.files.map((f) => f.path).filter((p) => isLayoutCandidatePath(p) && omitted.has(p));
+  if (!missing.length) return d;
+  const fetched = await fetchDiffPaths(review, ticketId, companyId, missing, { baseCommit: d.baseCommit, head: d.head });
+  const extra = fetched.filter(Boolean).join("\n");
+  return extra ? { ...d, diff: `${d.diff}\n${extra}` } : d;
+}
 
 export async function renderCheckForMove(db: Db, review: Reads, input: { ticketId: string; companyId: string; noVisualChange?: string }): Promise<{ refusal?: string; skipped?: boolean; layout?: boolean }> {
   const [t] = await db.select({ url: projects.repoUrl, createdAt: tickets.createdAt }).from(tickets).innerJoin(projects, eq(projects.id, tickets.projectId)).where(and(eq(tickets.id, input.ticketId), eq(tickets.companyId, input.companyId)));
   if (!t?.url) return {};
-  const d = await review.diff(input.ticketId, input.companyId).catch(() => null);
-  if (!d) return { skipped: true };
+  const raw = await review.diff(input.ticketId, input.companyId).catch(() => null);
+  if (!raw) return { skipped: true };
+  const d = await completeLayoutDiff(review, input.ticketId, input.companyId, raw);
   const layout = layoutFiles(d);
   if (!layout.length) return {};
   if (input.noVisualChange?.trim()) return { layout: true };

@@ -189,6 +189,25 @@ describe("planMemory (BOS-4032, BOS-4106)", () => {
     expect(small.sizes.solo!.why).toMatch(/under the 6 GB a runner should have/);
   });
 
+  it("BOS-5070: on a 3.7 GB machine with one company and one agent, gives only advice that fits", () => {
+    const cfg = { ...base, requestedSlots: 1, requestedAgents: 1, companies: { "fernfield-reports": { agents: 1, checks: false } }, hostMemoryBytes: 3.7 * GIB, guardMode: "off" as const };
+    const { budget, sizes } = planMemory(cfg, ["fernfield-reports"], []);
+    expect(sizes["fernfield-reports"]!.memoryBytes).toBe(2 * GIB);
+    expect(sizes["fernfield-reports"]!.why).toBe(
+      "2 GB: less than the 6 GB this company's 1 agent at once needs, because that is the most one runner can have on this 3.7 GB machine. " +
+        "1.5 GB is kept for the server and database. That is under the 6 GB a runner should have so a new agent has room to start: add memory.",
+    );
+    expect(sizes["fernfield-reports"]!.why).not.toMatch(/lower Agents at once|move a company|other Boss Man runner/);
+    expect(budget!.runnerCount).toBe(1);
+    expect(budget!.shortCanLowerAgents).toBe(false);
+    // A single agent and a check takes the plural verb; two agents can be advised to lower Agents at once.
+    const withCheck = planMemory({ ...cfg, requestedAgents: 1, companies: { "fernfield-reports": { agents: 1, checks: true } } }, ["fernfield-reports"], []);
+    expect(withCheck.sizes["fernfield-reports"]!.why).toMatch(/this company's 1 agent at once and 1 check need,/);
+    const twoAgents = planMemory({ ...cfg, requestedAgents: 2, companies: { "fernfield-reports": { agents: 2, checks: false } } }, ["fernfield-reports"], []);
+    expect(twoAgents.budget!.shortCanLowerAgents).toBe(true);
+    expect(twoAgents.sizes["fernfield-reports"]!.why).toMatch(/lower Agents at once/);
+  });
+
   it("keeps each runner's own plan when the host's size or the settings aren't known yet", () => {
     expect(planMemory({ ...pushed, companies }, ["big"], others).budget).toBeNull();
     expect(planMemory({ ...base, hostMemoryBytes: 40 * GIB }, ["big"], others).budget).toBeNull();

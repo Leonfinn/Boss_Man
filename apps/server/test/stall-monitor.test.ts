@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Session } from "node:inspector";
 import { describe, expect, it, vi } from "vitest";
-import { createStallMonitor } from "../src/services/stall-monitor.js";
+import { createStallMonitor, freeHistogramCount } from "../src/services/stall-monitor.js";
 import { summariseProfile } from "../src/services/stall-profile.js";
 
 const block = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -180,5 +180,32 @@ describe("stall monitor", () => {
     expect(act.finished).toEqual({ "GET /api/companies/:id/runs/:runId/log": { count: 2, maxMs: expect.any(Number) } });
     await new Promise((r) => setTimeout(r, 30));
     expect(m.activity(10).finished).toEqual({});
+  });
+
+  // BOS-5244: Node 22 keeps every monitorEventLoopDelay() histogram in PrincipalRealm.base_object_list even after
+  // disable() (~360 KB native memory each). Pooling disabled histograms prevents repeated buildApp() calls from leaking.
+  it("reuses disabled event-loop histograms across sequential monitors without sharing between concurrent ones (BOS-5244)", () => {
+    const before = freeHistogramCount();
+    // Creating a monitor without start() allocates nothing.
+    const unused = createStallMonitor({ thresholdMs: 1000, probeMs: 50 });
+    expect(unused.summary().loopDelayMs).toEqual({ p50: 0, p99: 0, max: 0 });
+    expect(freeHistogramCount()).toBe(before);
+
+    // 40 sequential start/stop cycles must reuse one histogram, not grow the pool by 40.
+    for (let i = 0; i < 40; i++) {
+      const m = createStallMonitor({ thresholdMs: 1000, probeMs: 50 });
+      m.start();
+      m.stop();
+    }
+    expect(freeHistogramCount()).toBe(Math.max(before, 1));
+
+    // Two concurrent active monitors each hold their own histogram; stopping both parks 2.
+    const a = createStallMonitor({ thresholdMs: 1000, probeMs: 50 });
+    const b = createStallMonitor({ thresholdMs: 1000, probeMs: 50 });
+    a.start();
+    b.start();
+    a.stop();
+    b.stop();
+    expect(freeHistogramCount()).toBe(Math.max(before, 2));
   });
 });

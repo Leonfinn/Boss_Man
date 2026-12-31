@@ -12,7 +12,8 @@
 // The card names the likely cause from what Boss Man can see (runner, holds on the waiting wakes,
 // errors of the last hour, runs waiting in the check line). A platform-side cause is one the company
 // can't fix itself, so a copy also goes to the home company's CEO, who runs the platform.
-import { and, desc, eq, gt, gte, inArray, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNull, lte, ne, notInArray, notLike, or, sql } from "drizzle-orm";
+import { SHARE_HELD_LIKE } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, failureSignatures, runners, runs, settings, wakes } from "../db/schema.js";
 import type { AlertInput } from "./alert-ladder.js";
@@ -20,6 +21,7 @@ import { HELD_AGENT, HELD_ALL_COMPANIES, HELD_COMPANY } from "./fair-share.js";
 import { accountOutage } from "./loop-guards.js";
 import { HOLD_REASON, WRAPUP_HOLD_REASON } from "./maintenance.js";
 import { serverCompany } from "./server-company.js";
+import { NO_PLAN_REASON } from "./wake-reasons.js";
 
 /** How long work may wait with no clean run, and the window for trigger B. */
 export const NO_PROGRESS_AFTER_MS = 60 * 60_000;
@@ -30,7 +32,7 @@ export const SAME_ERROR_AGENTS = 2;
 export const NO_PROGRESS_QUIET_MS = 4 * 3_600_000;
 
 /** Wakes held on purpose, which are not work waiting on Boss Man. */
-const DELIBERATE_HOLDS = ["company paused", "agent paused", "quiet hours", "working hours", HOLD_REASON, WRAPUP_HOLD_REASON];
+const DELIBERATE_HOLDS = ["company paused", "agent paused", "quiet hours", "working hours", HOLD_REASON, WRAPUP_HOLD_REASON, NO_PLAN_REASON];
 
 /**
  * A run that counts as progress: it ended, and not on an error, a loss, a cut-off or a stop. The CEO's
@@ -232,7 +234,8 @@ export function noProgressSweep(
             eq(agents.paused, false),
             isNull(agents.retiredAt),
             or(eq(wakes.status, "queued"), and(eq(wakes.status, "deferred"), or(isNull(wakes.notBefore), lte(wakes.notBefore, t), sql`${wakes.statusReason} like 'subscription %'`))),
-            or(isNull(wakes.statusReason), notInArray(wakes.statusReason, DELIBERATE_HOLDS)),
+            // Nor does work the company's share holds (DR-099): it waits on purpose and starts by itself.
+            or(isNull(wakes.statusReason), and(notInArray(wakes.statusReason, DELIBERATE_HOLDS), notLike(wakes.statusReason, SHARE_HELD_LIKE))),
           ),
         );
       const progressed = new Set(

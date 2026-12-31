@@ -3,7 +3,7 @@ path: /claude-code-agent-team
 title: Run a team of Claude Code agents from a self-hosted board
 seoTitle: Run a team of Claude Code agents from a board
 navTitle: A team of Claude Code agents
-description: Boss Man is free, self-hosted AI agent orchestration. Claude Code, Codex and OpenCode agents take tasks from a kanban board and ask you on one page.
+description: Boss Man is free, self-hosted AI agent orchestration. Claude Code, Codex, OpenCode and Antigravity agents take kanban board tasks and ask you on one page.
 group: Questions
 order: 17
 lead: Boss Man lets you run a team of Claude Code agents from a self-hosted board. You write tasks on a kanban board (a board of cards in columns, one column for each stage of the work) on your own Linux machine. Agents pick them up, work side by side, review each other's work and send their questions to one Decisions page.
@@ -42,13 +42,14 @@ Agents also ask here before they push code, publish or run a destructive command
 
 ![The Agents page: a list of agents, each with a portrait, their open tasks and their model.](/img/agents-crop.webp =2300x774 "The Agents page. Each agent has a job, a model and its own instructions.")
 
-Each agent is a session of Claude Code, Codex or OpenCode with a role, instructions and a model you choose. You can mix them in one company.
+Each agent is a session of Claude Code, Codex, OpenCode or Google's Antigravity with a role, instructions and a model you choose. You can mix them in one company.
 
 | Agent program | Accounts it can use |
 |---|---|
 | Claude Code | a Claude Pro or Max plan, an Anthropic API key, or a gateway such as OpenRouter |
-| Codex | a ChatGPT plan or an OpenAI API key |
+| Codex | an OpenAI API key. A ChatGPT plan is planned but not available yet. |
 | OpenCode | an OpenRouter, Ollama Cloud or Synthetic key, an OpenAI or Anthropic key, or another OpenAI-compatible service |
+| Antigravity | a Google AI subscription, for Gemini models |
 
 The CEO is a Claude Code agent unless you change it, so a Claude Pro or Max plan is the easiest start. See [Agents and models](/guides/agents-and-models) and [Connect a Claude account](/guides/connect-a-claude-account).
 
@@ -61,7 +62,7 @@ Agents can write documents and research as well as code. In a documents project,
 You need:
 
 - a 64-bit Linux machine (x86-64 or arm64) with Docker. Plan on 16 GB of memory for one company with the default settings, or 8 GB with fewer agents at once.
-- an AI account: a Claude or ChatGPT plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic
+- an AI account: a Claude or Google AI plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. A ChatGPT plan is planned but not available yet: use an OpenAI API key for now.
 - a GitHub or Gitea account, only if your agents will work on code
 
 You download two files from a release and start Boss Man with Docker. Nothing is built on your machine. It takes about 5 minutes of your own time once Docker is installed. Follow [Install Boss Man](/guides/install-boss-man), then [Your first company and task](/guides/first-company-and-ticket).

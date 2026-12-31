@@ -30,6 +30,21 @@ describe("guide Markdown", () => {
     expect(html).toContain('<ol class="g-steps"><li>first</li><li>second</li></ol>');
   });
 
+  it("keeps indented code blocks and paragraphs inside list items, and one ordered list across blank lines", () => {
+    const { html } = render(
+      "1. First step:\n\n   ```sh Run it\n   echo one\n   ```\n\n   A note after the code.\n\n2. Second step:\n\n   More text.\n\n- Bullet with code:\n\n  ```sh\n  echo two\n  ```\n\n  After the code.\n",
+    );
+    expect(html.match(/<ol class="g-steps">/g)).toHaveLength(1);
+    expect(html.match(/<li>/g)).toHaveLength(3);
+    expect(html).toContain('<li>First step:<div class="g-code">');
+    expect(html).toContain("<p>A note after the code.</p>");
+    expect(html).toContain('<li>Second step:<p>More text.</p></li>');
+    expect(html).toContain('<li>Bullet with code:<div class="g-code">');
+    expect(html).toContain("<p>After the code.</p>");
+    expect(html).toContain("echo two");
+    expect(() => render("1. Step:\n\n   ```sh\n   echo hi\n")).toThrow(/never closed/);
+  });
+
   it("builds notes, worked boxes, tables and figures", () => {
     const { html } = render(
       ":::note Before you start\nThe runner says **Connected**.\n:::\n\n:::worked\nIt prints a line.\n:::\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n![Alt text](/img/a.svg =100x50 narrow=/img/a-narrow.svg:40x90 \"Caption\")\n",

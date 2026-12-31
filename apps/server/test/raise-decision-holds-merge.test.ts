@@ -42,7 +42,7 @@ afterAll(async () => {
 
 const textOf = (r: unknown) => ((r as { content: Array<{ text: string }> }).content[0]?.text ?? "");
 const ask = (args: Record<string, unknown>) =>
-  s.client.callTool({ name: "raise_decision", arguments: { options: ["Stripe", "Mollie"], recommended: "Stripe", triedFirst: "Compared both providers' fees and docs", ...args } });
+  s.client.callTool({ name: "raise_decision", arguments: { options: ["Stripe", "Mollie"], recommended: "Stripe", recommendedWhy: "Stripe has the lower fees for this work", triedFirst: "Compared both providers' fees and docs", ...args } });
 const idOf = (text: string) => /Decision ([0-9a-f-]{36})/.exec(text)?.[1];
 
 describe("raise_decision holdsMerge (BOS-1078)", () => {

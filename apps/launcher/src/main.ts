@@ -10,8 +10,11 @@
 //   BOSSMAN_CHECK_SLOTS         optional upper bound on the full checks a runner may run at once. Normally unset: "Checks at once" in Settings decides (BOS-993)
 //   BOSSMAN_OPENCODE_SESSION_DAYS  days a runner keeps OpenCode sessions (default 3, 0 = age-based clean-up off)
 //   BOSSMAN_OPENCODE_MAX_DB_GB     per-database size cap in GB for OpenCode session databases (default 10, 0 = size cap off)
+//   BOSSMAN_OPENCODE_TOTAL_MAX_GB  combined size limit in GB across all OpenCode session databases (default 35, 0 = limit off)
+//   BOSSMAN_AGENT_HISTORY_DAYS     days a runner keeps Claude transcripts, in agents' homes and its own Claude folder (default 14, 0 = never delete)
 //   BOSSMAN_CHECK_CPU_LANES  on = each queued check on the runner gets its own CPUs (BOS-3871); unset or off = as before
 //   PNPM_STORE_DIR         shared pnpm store for every agent install, a folder under the workspaces volume (default: its .pnpm-store)
+//   BOSSMAN_PACKAGE_IMPORT_METHOD  how pnpm puts package files into each ticket's copy: auto, hardlink, copy, clone or clone-or-copy (default: the runner's hardlink; BOS-3938)
 //   BOSSMAN_RUNNER_CPUS    optional hard CPU cap per runner, e.g. 4 (default none)
 //   BOSSMAN_RESERVED_THREADS  threads kept back for the server, database and proxy: off (default), auto (2 on hosts with 6+ threads), or a number
 //   BOSSMAN_NETGUARD       auto (default), enforce or off: the network guard that keeps runners off private networks
@@ -32,7 +35,7 @@ import { watchGuardEvents } from "./guard-events.js";
 import { CHECKS_FILE, launcher, launcherServer, parseCompanies } from "./launcher.js";
 import { releaseReader } from "./release-current.js";
 import { checkSetup, explainError } from "./selfcheck.js";
-import { listLabel, MAX_AGENTS, type KeptMemory, parseAllow, parseCheckSlots, parseCpuLanes, parseCpuShares, parseCpus, parseGuardMode, parseImageRef, parseInstallLabel, parseMemory, parseOpencodeMaxDbGb, parseOpencodeSessionDays, parseOptionalMemory, parsePackVolume, type CompanyNeed, parsePids, parsePnpmStoreDir, parseStack, runnerImageOf, stackFromInstall, type LauncherConfig } from "./spec.js";
+import { listLabel, MAX_AGENTS, type KeptMemory, parseAgentHistoryDays, parseAllow, parseCheckSlots, parseCpuLanes, parseCpuShares, parseCpus, parseGuardMode, parseImageRef, parseInstallLabel, parseMemory, parseOpencodeMaxDbGb, parseOpencodeSessionDays, parseOpencodeTotalMaxGb, parseOptionalMemory, parsePackageImportMethod, parsePackVolume, type CompanyNeed, parsePids, parsePnpmStoreDir, parseStack, runnerImageOf, stackFromInstall, type LauncherConfig } from "./spec.js";
 
 const env = process.env;
 // The image install (BOS-974) starts as root with SETUID/SETGID only; this joins the Docker socket's group and drops to uid 1000 before anything else.
@@ -114,8 +117,11 @@ const cfg: LauncherConfig = {
   ...(parseOptionalMemory(env.BOSSMAN_AGENT_MEMORY, "BOSSMAN_AGENT_MEMORY") !== undefined ? { agentMemoryBytes: parseOptionalMemory(env.BOSSMAN_AGENT_MEMORY, "BOSSMAN_AGENT_MEMORY") } : {}),
   opencodeSessionDays: parseOpencodeSessionDays(env.BOSSMAN_OPENCODE_SESSION_DAYS),
   opencodeMaxDbGb: parseOpencodeMaxDbGb(env.BOSSMAN_OPENCODE_MAX_DB_GB),
+  opencodeTotalMaxGb: parseOpencodeTotalMaxGb(env.BOSSMAN_OPENCODE_TOTAL_MAX_GB),
+  agentHistoryDays: parseAgentHistoryDays(env.BOSSMAN_AGENT_HISTORY_DAYS),
   cpuLanes: parseCpuLanes(env.BOSSMAN_CHECK_CPU_LANES),
   pnpmStoreDir: parsePnpmStoreDir(env.PNPM_STORE_DIR),
+  packageImportMethod: parsePackageImportMethod(env.BOSSMAN_PACKAGE_IMPORT_METHOD),
   cpus: parseCpus(env.BOSSMAN_RUNNER_CPUS),
   guardMode: parseGuardMode(env.BOSSMAN_NETGUARD),
   guardAllow: parseAllow(env.BOSSMAN_NETGUARD_ALLOW, "BOSSMAN_NETGUARD_ALLOW"),
@@ -126,6 +132,11 @@ const cfg: LauncherConfig = {
 cfg.release = releaseReader(env.BOSSMAN_RELEASE_FILE?.trim() || undefined, { runner: cfg.runnerImage, netguard: cfg.netguardImage }, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg })));
 const socketPath = env.DOCKER_SOCKET ?? "/var/run/docker.sock";
 const docker = dockerClient(socketPath);
+// BOS-4103: which compose project this launcher runs in, so its own server and database (covered by the host reserve) aren't counted as
+// other containers beside the runners. An image install's launcher has none and goes by its install label instead. Neither = they
+// are counted, which can only make runners smaller.
+cfg.composeProject = (await docker.inspect(os.hostname()).catch(() => null))?.Config.Labels?.["com.docker.compose.project"] || undefined;
+if (!cfg.composeProject && !cfg.installLabel) console.error(JSON.stringify({ at: new Date().toISOString(), msg: "couldn't read this launcher's compose project; the server's and database's memory limits are counted beside the runners" }));
 // BOSSMAN_DATA_HOST=auto: the data folder is a named volume; ask Docker where it is on the host (BOS-974). A path = use that. Empty = BOSSMAN_DATA is a host path too.
 if (env.BOSSMAN_DATA_HOST?.trim()) {
   cfg.hostDataRoot = env.BOSSMAN_DATA_HOST.trim() === "auto" ? hostPathOfMount(await docker.inspect(os.hostname()), dataRoot) : env.BOSSMAN_DATA_HOST.trim();
@@ -215,6 +226,15 @@ const heal = () =>
     (err: unknown) => console.error(JSON.stringify({ at: new Date().toISOString(), msg: "could not make runner again; will retry", error: String((err as Error)?.message ?? err) })),
   );
 setInterval(() => void heal(), 5_000).unref();
+// BOS-5077: a failed Claude Code install is tried again by itself after its gap, beside the running runner.
+setInterval(
+  () =>
+    void api.retryPackInstalls().then(
+      (tried) => tried && console.log(JSON.stringify({ at: new Date().toISOString(), msg: "retried the Claude Code pack install" })),
+      (err: unknown) => console.error(JSON.stringify({ at: new Date().toISOString(), msg: "Claude Code pack install retry failed; will try again", error: String((err as Error)?.message ?? err) })),
+    ),
+  5_000,
+).unref();
 // BOS-2926: once at start, then hourly, remove this stack's own unused anonymous volumes (see volume-sweep.ts for how ownership is proved).
 const sweepVolumes = async () => {
   try {

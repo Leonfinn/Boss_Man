@@ -23,6 +23,12 @@ export type MilestoneTicket = {
   mergeCommit: string | null;
   goLiveWait: string | null;
   watchUntil: Date | null;
+  /** BOS-4379: facts for the milestone's stage progress and what holds its approved work. */
+  branch: string | null;
+  projectId: string;
+  fixesMergeCheck: boolean;
+  pullRequestUrl: string | null;
+  checkHoldAt: Date | null;
 };
 
 /** Tickets of the given milestones, each tagged with the milestone it counts under. Cancelled ones only when asked. */
@@ -47,6 +53,11 @@ export async function ticketsOfMilestones(db: Db, milestoneIds: string[], opts: 
       mergeCommit: tickets.mergeCommit,
       goLiveWait: tickets.goLiveWait,
       watchUntil: tickets.watchUntil,
+      branch: tickets.branch,
+      projectId: tickets.projectId,
+      fixesMergeCheck: tickets.fixesMergeCheck,
+      pullRequestUrl: tickets.pullRequestUrl,
+      checkHoldAt: tickets.checkHoldAt,
     })
     .from(tickets)
     .innerJoin(companies, eq(companies.id, tickets.companyId))
@@ -56,7 +67,7 @@ export async function ticketsOfMilestones(db: Db, milestoneIds: string[], opts: 
   const out: MilestoneTicket[] = [];
   for (const r of rows) {
     const msId = r.milestoneId && milestoneIds.includes(r.milestoneId) ? r.milestoneId : r.featureId ? msOfFeature.get(r.featureId) : undefined;
-    if (msId) out.push({ id: r.id, title: r.title, milestoneId: msId, state: r.state, outcome: r.outcome, assignee: r.assignee, size: r.size, createdAt: r.createdAt, changedAt: r.changedAt, ref: `${r.prefix}-${r.number}`, mergeCommit: r.mergeCommit, goLiveWait: r.goLiveWait, watchUntil: r.watchUntil });
+    if (msId) out.push({ id: r.id, title: r.title, milestoneId: msId, state: r.state, outcome: r.outcome, assignee: r.assignee, size: r.size, createdAt: r.createdAt, changedAt: r.changedAt, ref: `${r.prefix}-${r.number}`, mergeCommit: r.mergeCommit, goLiveWait: r.goLiveWait, watchUntil: r.watchUntil, branch: r.branch, projectId: r.projectId, fixesMergeCheck: r.fixesMergeCheck, pullRequestUrl: r.pullRequestUrl, checkHoldAt: r.checkHoldAt });
   }
   return out;
 }

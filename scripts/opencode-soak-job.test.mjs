@@ -31,6 +31,8 @@ try { fs.mkdirSync(path.join(process.env.XDG_CONFIG_HOME, "opencode", "node_modu
 if (process.env.OPENCODE_AUTO_HEAP_SNAPSHOT) require("node:v8").writeHeapSnapshot(path.join(log, "heap-1-made-up.heapsnapshot"));
 const hold = [];
 for (let i = 0; i < (mode === "runaway" ? 600 : 60); i++) hold.push(Buffer.alloc(1048576, 1));
+// Nothing below reads the array, so without this a garbage collection may free the memory before the first reading.
+globalThis.hold = hold;
 const answers = { initialize: { protocolVersion: 1 }, "session/new": { sessionId: "made-up-session" }, "session/prompt": { stopReason: "end_turn" } };
 require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
   const m = JSON.parse(line);

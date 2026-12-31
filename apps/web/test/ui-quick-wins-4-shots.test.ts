@@ -186,12 +186,22 @@ describe.skipIf(!can)("UI quick wins 4 layout (BOS-1126)", () => {
     }
   });
 
-  it("Q14: Budgets gives the Tokens and Costliest tasks sub-headings the usual 24 px gap above", async () => {
+  it("Q14: the Budgets Tokens and Costliest tasks sections are fold summaries with a clear line above", async () => {
     const page = await open("#settings/c1/funding", SHOTS[0]!, "text=Costliest tasks");
     try {
+      // BOS-4144 (design BOS-4131 4.5): "Tokens" and "Costliest tasks" are named folds now, not h4 headings. Each sits
+      // in a details.funding-roll-up with a separating top border, and its summary is a real 44 px-capable tap row.
       for (const name of ["Tokens", "Costliest tasks"]) {
-        const top = await page.getByRole("heading", { name, exact: true }).evaluate((el: Element) => parseFloat(getComputedStyle(el).marginTop));
-        expect(top, `${name} gap above`).toBe(24);
+        const summary = page.locator("summary", { hasText: name }).first();
+        await summary.waitFor();
+        const style = await summary.evaluate((el: Element) => {
+          const fold = el.closest("details.funding-roll-up") as HTMLElement;
+          const cs = getComputedStyle(fold);
+          const s = getComputedStyle(el);
+          return { borderTop: cs.borderTopWidth, minHeight: s.minHeight };
+        });
+        expect(style.borderTop, `${name} fold has a separating top border`).not.toBe("0px");
+        expect(style.minHeight, `${name} summary is a tap row`).toBe("32px");
       }
     } finally {
       await page.close();

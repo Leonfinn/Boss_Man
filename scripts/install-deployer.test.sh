@@ -130,4 +130,34 @@ printf '%s abc\n' "$(($(date +%s) - 100000))" >"$R/deployer/state/self-swap"
 twice v4; grep -q v1 "$R/deployer/host-deployer.sh.prev" || fail "an old unproven record let .prev move on"
 rm -f "$R/deployer/state/self-swap"
 twice v5; grep -q v4 "$R/deployer/host-deployer.sh.prev" || fail ".prev did not move on after a proven copy"
+
+# 10. BOS-4053: the backup clean-up the deployer runs as root on its ticks is put beside it from the commit that is checked
+# out, never from the working tree, which its owner can edit; it is refreshed when the commit's differs.
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+P="$T/pruner"; mkdir -p "$P/src/scripts" "$P/deployer" "$P/etc"; chmod 755 "$P/deployer"
+cp "$here/install-deployer.sh" "$P/src/scripts/"
+printf '#!/usr/bin/env bash\necho deployer\n' >"$P/src/scripts/host-deployer.sh"
+cp "$P/src/scripts/host-deployer.sh" "$P/deployer/"; chmod 750 "$P/deployer/host-deployer.sh"
+printf '#!/usr/bin/env bash\necho clean-up v1\n' >"$P/src/scripts/prune-backups.sh"
+git init -q -b main "$P/src"; git -C "$P/src" add -A; git -C "$P/src" commit -qm v1
+pin() { BOSSMAN_ETC="$P/etc" "$P/src/scripts/install-deployer.sh" "$@" >"$P/out" 2>&1; }
+copy="$P/deployer/prune-backups.sh"
+pin --dry-run || fail "dry run: $(cat "$P/out")"
+[[ ! -e $copy ]] || fail "a dry run installed the clean-up"
+echo 'touch edited-by-hand' >>"$P/src/scripts/prune-backups.sh"
+pin || fail "install: $(cat "$P/out")"
+grep -q "clean-up v1" "$copy" || fail "the clean-up was not installed: $(cat "$P/out")"
+if grep -q edited-by-hand "$copy"; then fail "an uncommitted edit was installed as root's copy"; fi
+m="$(stat -c %a "$copy")"; (((8#$m & 8#022) == 0)) || fail "others can write the clean-up: $m"
+[[ -z $(find "$P/deployer" -name '.prune-backups.sh.*') ]] || fail "temp file left behind (10)"
+before="$(stat -c '%i %Y' "$copy")"; pin || fail "second run: $(cat "$P/out")"
+[[ $(stat -c '%i %Y' "$copy") == "$before" ]] || fail "an unchanged clean-up was written again"
+printf '#!/usr/bin/env bash\necho clean-up v2\n' >"$P/src/scripts/prune-backups.sh"; git -C "$P/src" commit -qam v2
+pin || fail "refresh: $(cat "$P/out")"; grep -q "clean-up v2" "$copy" || fail "the clean-up was not refreshed"
+# Git cannot read the checkout: say so and keep the copy; never fall back to the files in the working tree.
+echo 'touch edited-by-hand' >>"$P/src/scripts/prune-backups.sh"; echo broken >"$P/src/.git/HEAD"
+pin || true
+grep -q "clean-up v2" "$copy" || fail "the copy was lost when git could not read the checkout"
+if grep -q edited-by-hand "$copy"; then fail "the working tree's file was installed when git could not read the checkout"; fi
+grep -q "prune-backups.sh" "$P/out" || fail "nothing said about the clean-up: $(cat "$P/out")"
 echo "install-deployer.test.sh: ok"

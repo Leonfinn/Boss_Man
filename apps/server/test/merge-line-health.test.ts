@@ -46,7 +46,7 @@ describe("mergeLineHealth: banner and sidebar badge agree (BOS-1715)", () => {
     expect(line).toMatchObject({ state: "over_capacity", waiting: 21, inQueue: waiting.length, etaMinutes: null });
     const text = slowText(line as never, () => "08:13");
     // R43: each figure under its own label; neither says "waiting".
-    expect(text).toContain("21 for Boss Man to merge (31 in the merge line; the rest are merging now or with an agent or you)");
+    expect(text).toContain("21 for Boss Man to merge (31 in the merge queue; the rest are merging now or with an agent or you)");
     expect(text).not.toMatch(/\bwaiting\b/);
     expect(text).toContain(", no estimate yet");
   });
@@ -101,8 +101,8 @@ describe("mergeLineHealth", () => {
     const line = mergeLineHealth(input({ waiting, recent: [merged(100, 1)] }), { now: NOW });
     expect(line).toMatchObject({ state: "stuck", cause: "no_landing", others: 2 });
     expect((line as { reason: string }).reason).toContain("3 wait for another ticket's landing turn");
-    // Landing within 45 minutes is not stuck.
-    expect(mergeLineHealth(input({ waiting, recent: [merged(10, 1)] }), { now: NOW }).state).not.toBe("stuck");
+    // A slot busy in the last 10 minutes is not stuck.
+    expect(mergeLineHealth(input({ waiting, recent: [merged(5, 1)] }), { now: NOW }).state).not.toBe("stuck");
   });
 
   it("nothing landed for 45+ minutes while work waits: stuck, with the step that fixes it", () => {
@@ -114,6 +114,21 @@ describe("mergeLineHealth", () => {
 
   it("a ticket approved just now after a quiet night is healthy, not stuck", () => {
     expect(mergeLineHealth(input({ waiting: [row({ minutes: 3, stuck: false })], recent: [merged(600, 1)] }), { now: NOW })).toEqual({ state: "healthy" });
+  });
+
+  it("BOS-4499: 3 merge checks running for 30 minutes, one waiting 48, last landing 50 minutes ago: not stuck", () => {
+    const running = [0, 1, 2].map((i) => ({ ticketId: `r${i}`, ref: `X-${i}`, title: `Run ${i}`, phase: "checking", startedAt: ago(30), startedBy: "Boss Man", minutes: 30, what: "merge_check", slot: i + 1, overLimit: false }));
+    const waiting = queue(1, { ticketId: "w1", ref: "X-10", minutes: 48 });
+    expect(mergeLineHealth(input({ running: running as never, waiting, recent: [merged(50, 1)] }), { now: NOW })).toEqual({ state: "healthy" });
+  });
+
+  it("BOS-4499: a slot that only just emptied is not stuck until the ledger's 10-minute grace passes", () => {
+    const waiting = queue(1, { ticketId: "w1", ref: "X-10", minutes: 46 });
+    const view = input({ waiting, recent: [merged(50, 1)] });
+    const ended = NOW.getTime() - 5 * 60_000;
+    expect(mergeLineHealth(view, { now: NOW, busyAt: ended }).state).toBe("healthy");
+    const later = new Date(ended + 11 * 60_000);
+    expect(mergeLineHealth(view, { now: later, busyAt: ended })).toMatchObject({ state: "stuck", cause: "no_landing" });
   });
 
   it("a check running past the hour is stuck even while others land", () => {
@@ -132,11 +147,11 @@ describe("mergeLineHealth", () => {
     expect(mergeLineHealth(base, { now: NOW, emptySeatSince: NOW.getTime() - 5 * 60_000 })).toMatchObject({ state: "stuck", cause: "empty_seat" });
   });
 
-  it("an empty place says 'place in the merge line', never 'merge-train seat' (BOS-3650)", () => {
+  it("an empty place says 'merge slot', never 'merge-train seat' (BOS-3650)", () => {
     const base = input({ waiting: [row({ minutes: 20, stuck: false })], recent: [merged(5, 1)] });
     const line = mergeLineHealth(base, { now: NOW, emptySeatSince: NOW.getTime() - 5 * 60_000 }) as { title: string; reason: string; fix: string };
-    expect(line.title).toMatch(/^A place in the merge line has been empty for /);
-    expect(line.reason).toMatch(/while a place sits unused$/);
+    expect(line.title).toMatch(/^A merge slot has been empty for /);
+    expect(line.reason).toMatch(/while a merge slot sits unused \(a merge slot is one of the merges Boss Man can run at once\)$/);
     expect(line.fix).toBe("The CEO sends back or moves the ticket that is in the way, so the place fills.");
   });
 
@@ -162,7 +177,7 @@ describe("the jam alert reads the same verdict", () => {
   let close: (() => Promise<void>) | undefined;
   afterEach(async () => void (await close?.()));
 
-  async function setup(view: { line: unknown }) {
+  async function setup(view: { line?: unknown; [key: string]: unknown }) {
     const { db, close: c } = await openPglite();
     close = c;
     const [co] = await db.insert(companies).values({ name: "Co", ticketPrefix: "X" } as never).returning({ id: companies.id });
@@ -195,6 +210,14 @@ describe("the jam alert reads the same verdict", () => {
     expect(c.sent.every((n) => n.level === "note")).toBe(true);
   });
 
+  it("BOS-4499: sends nothing while merge checks are running inside their usual time (the ticket's case)", async () => {
+    const running = [0, 1, 2].map((i) => ({ ticketId: `r${i}`, ref: `X-${i}`, title: `Run ${i}`, phase: "checking", startedAt: ago(30), startedBy: "Boss Man", minutes: 30, what: "merge_check", slot: i + 1, overLimit: false }));
+    const waiting = queue(1, { ticketId: "w1", ref: "X-10", minutes: 48 });
+    const c = await setup({ running, waiting, recent: [merged(50, 1)] });
+    expect(await c.service.run()).toEqual({ alerted: 0, reminded: 0, cleared: 0 });
+    expect(c.sent).toEqual([]);
+  });
+
   it("stuck flags the owner with the cause and the fix", async () => {
     const stuck = { state: "stuck", cause: "no_landing", title: "Nothing has merged for 1 h 40 min", reason: "3 tickets are waiting and none has landed in that time", fix: "Get the line moving again.", others: 2 };
     const c = await setup({ line: stuck });
@@ -203,6 +226,41 @@ describe("the jam alert reads the same verdict", () => {
     expect(c.sent[0]!.body).toContain("Fix: Get the line moving again.");
     // R43: the banner's words for the same figure (mergeQueue.behindIt).
     expect(c.sent[0]!.body).toContain("2 more behind it.");
+  });
+
+  it("BOS-4118: a stuck line with no body reason starts with the fix, never a stray full stop", async () => {
+    const stuck = { state: "stuck", cause: "no_landing", title: "One sentence fault.", reason: "", fix: "Get the line moving again.", others: 2 };
+    const c = await setup({ line: stuck });
+    expect(await c.service.run()).toMatchObject({ alerted: 1 });
+    expect(c.sent[0]!.body).toBe("Fix: Get the line moving again. 2 more behind it.");
+  });
+});
+
+describe("mergeLineHealth: a fault's headline and body (BOS-4118)", () => {
+  const fault = (words: string) => ({ id: "f1", kind: "seat-no-check", words, since: NOW.toISOString(), ownerLevel: false, holder: null });
+  const lineOf = (words: string) => mergeLineHealth(input({ recent: [merged(5, 1)] }), { now: NOW, faults: [fault(words)] }) as { title: string; reason: string; fix: string };
+
+  it("keeps a long single sentence whole in the headline, so the fault's words are never cut away", () => {
+    const ticket = "Make the merge queue explain why a very long ticket title that easily passes two hundred characters is waiting for a slot and still has no merge check running";
+    const words = `"${ticket}" has held a merge slot since 14:00 UTC and no merge check has started for it (a merge slot should have a check within 3 minutes).`;
+    expect(words.length).toBeGreaterThan(200);
+    const line = lineOf(words);
+    expect(line.title).toBe(words);
+    expect(line.reason).toBe("");
+  });
+
+  it("does not split the headline on a full stop inside a quoted ticket title", () => {
+    const words = `"Fix the thing. Then ship it" has held a merge slot since 14:00 UTC and no merge check has started for it (a merge slot should have a check within 3 minutes).`;
+    const line = lineOf(words);
+    expect(line.title).toBe(words);
+    expect(line.reason).toBe("");
+  });
+
+  it("puts the second sentence in the body and keeps the first sentence whole in the headline", () => {
+    const words = 'Nothing has merged in "Site" since 14:00 UTC (45 minutes). Look at the merge queue before anything is moved.';
+    const line = lineOf(words);
+    expect(line.title).toBe('Nothing has merged in "Site" since 14:00 UTC (45 minutes).');
+    expect(line.reason).toBe("Look at the merge queue before anything is moved.");
   });
 });
 
@@ -215,7 +273,7 @@ describe("mergeLineHealth: a deliberate pause (R44)", () => {
     expect(mergeLineHealth(stalled(), { now: NOW }).state).toBe("stuck");
     const line = mergeLineHealth(stalled(), { now: NOW, pause });
     expect(line).toEqual({ state: "paused", ...pause, inUse: 2, slots: 5 });
-    expect(pausedText(line as never, (iso) => (iso === pause.since ? "08:52" : "11:52"))).toBe("Paused for a server update since 08:52; new checks start once it is done, by 11:52 at the latest. 2 of 5 slots in use: new checks paused.");
+    expect(pausedText(line as never, (iso) => (iso === pause.since ? "08:52" : "11:52"))).toBe("Paused for a server update since 08:52; new checks start once it is done; the step it is on ends by 11:52 at the latest. 2 of 5 slots in use: new checks paused.");
   });
 
   it("the jam notifier raises nothing while paused", async () => {

@@ -58,5 +58,5 @@ Then open **Settings → Notifications** and find **Send to my phone**:
 
 ## Related
 
-- [The board and Decisions](/guides/board-and-decisions#decisions): every label and strip on a card, and closed cards.
+- [The board and Decisions](/guides/board-and-decisions#decisions): every label on a card, and closed cards.
 - [The CEO](/guides/the-ceo): what the CEO asks you, and what it settles itself.

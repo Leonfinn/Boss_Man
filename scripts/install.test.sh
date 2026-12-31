@@ -10,6 +10,9 @@ mkdir -p "$T/bin" "$T/inst/src/scripts"
 cat >"$T/bin/docker" <<'FAKE'
 #!/usr/bin/env bash
 echo "docker $* [commit=${BOSSMAN_COMMIT:-unset}]" >>"$FAKE_LOG"
+case "$*" in
+  "compose logs server") [ -z "${FAKE_SETUP_CODE:-}" ] || echo "  One-time setup code: $FAKE_SETUP_CODE" ;;
+esac
 exit 0
 FAKE
 cat >"$T/bin/curl" <<'FAKE'
@@ -39,7 +42,7 @@ run() { : >"$FAKE_LOG"; rm -f "$T/curls"; (cd "$S" && scripts/install.sh "$@") >
 logged() { grep -qF -- "$1" "$FAKE_LOG"; }
 
 # First run: a host given by flag, nothing asked.
-CURL_FAILS=1 run --host 192.168.1.50 --port 3200 || fail "a first run failed"
+FAKE_SETUP_CODE="ABCD-EFGH-JKLM-NPQR" CURL_FAILS=1 run --host 192.168.1.50 --port 3200 || fail "a first run failed"
 [ -d "$T/inst/data/companies" ] || fail "data/companies not made in the folder above src"
 [ -s "$S/secrets/master.key" ] || fail "no master key"
 [ -e "$S/secrets/runner-app-co.token" ] || fail "no token file"
@@ -56,6 +59,7 @@ logged "update-runner" || fail "update-runner.sh not run"
 logged "curl -fsS http://192.168.1.50:3200/api/health" || fail "health not probed on the host and port"
 [ "$(grep -c '^curl' "$FAKE_LOG")" -ge 2 ] || fail "the wait loop did not retry"
 grep -q "http://192.168.1.50:3200" "$T/out" || fail "final message lacks the address"
+grep -q "One-time setup code: ABCD-EFGH-JKLM-NPQR" "$T/out" || fail "final message lacks the setup code from server logs"
 
 # Second run: key and .env kept byte for byte, and a different --host does not rewrite them.
 cp "$S/secrets/master.key" "$T/key.before"; cp "$S/.env" "$T/env.before"

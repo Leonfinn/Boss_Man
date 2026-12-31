@@ -1,5 +1,6 @@
 import { explainCommand, readPush } from "./explain.js";
-import { DESTRUCTIVE, isPrivateHost } from "./policy.js";
+import { isPrivateHost, matchesDestructive } from "./policy.js";
+import { isProtectedPath, writesProtectedFile } from "./protected-files.js";
 
 /**
  * The rules judge (BOS-337, from the BOS-329 study): where does this request reach? An ordered table
@@ -244,7 +245,7 @@ export function judgePermission(question: string, command: string | null, ownFol
   // A redirect (or any write) after a `cd`/`pushd` somewhere else lands there: `pushd /home/node; echo x >> .bashrc`.
   const hasRedirect = />/.test(forTargets.replace(/\d*>>?\s*\/dev\/null|\d*>&\d|&>\s*\/dev\/null/g, ""));
   if (hasRedirect) for (const m of resolveAbs(c).matchAll(/\b(?:cd|pushd|chdir)(?=[\s;&|)]|$)(?:\s+(?:--\s+)?['"]?([^\s;&|'")]*))?/g)) if (!dirOk(m[1] ?? "", inOwn)) return result("outside");
-  const writes = /^(changes|deletes|unknown)$/.test(explainCommand(c).effect) || /rmSync|unlinkSync|writeFileSync|shutil\.rmtree|os\.remove|reset\s+--hard/.test(c) || new RegExp(DESTRUCTIVE, "i").test(c);
+  const writes = /^(changes|deletes|unknown)$/.test(explainCommand(c).effect) || /rmSync|unlinkSync|writeFileSync|shutil\.rmtree|os\.remove|reset\s+--hard/.test(c) || matchesDestructive(c);
   if (writes) {
     for (const id of ids) if (own && id !== own && new RegExp(`(rm|rmSync|shred|unlink|mv|reset|>|tee|cp)[^;&|\\n]*${id}`).test(c)) return result("outside");
     for (const m of c.matchAll(/\bcd\s+(?:\/[\w.@+-]+)*\/workspaces\/(?:tickets|reviews)\/([0-9a-f-]{36})/g)) if (own && m[1] !== own) return result("outside");
@@ -306,6 +307,8 @@ export function judgePermission(question: string, command: string | null, ownFol
       return result("outside");
     }
   }
+  // BOS-4417: writing any Protected permission/hook/git-config/startup file (e.g. relative .claude, .codex, opencode.json, .git/hooks) is never recommended Allow.
+  if (writesProtectedFile({ title: null, kind: "execute", rawInput: { command: c } })) return result("others");
   return result("ok");
 }
 
@@ -1107,7 +1110,12 @@ function shellSegments(c: string, bad?: { v: boolean }): { words: string[]; out:
       for (; j < c.length && depth > 0; j++) { if (c[j] === "(") depth++; else if (c[j] === ")") depth--; }
       const body = c.slice(start, j);
       if (depth === 0 && !/\$\(|\x60/.test(body)) { cur += "ARITH"; has = true; i = j - 1; continue; }
-      if (depth !== 0 && bad) bad.v = true;
+      if (depth !== 0) {
+        // An unclosed arithmetic run reaches the end of the command: fail closed and stop here, so a long run of `( (`
+        // is read once instead of rescanning the rest from every `((` (BOS-4347 / BOS-4419).
+        if (bad) bad.v = true;
+        break;
+      }
     }
     if (ch === "$" && c[i + 1] === "(") { endSeg(); modes.push("sub"); i++; continue; }
     // Inside double quotes a space or newline belongs to the word (`bash -c "python3 c.py"` is one inner command, not two words).
@@ -2137,6 +2145,11 @@ function judgeWithoutCommand(question: string, ownFolder?: string, ownProject?: 
   const ownMemory = ownProject && /^[\w.-]+$/.test(ownProject) && !ownProject.includes("..") ? new RegExp(`^(?:\\/home\\/[\\w.-]+|\\/root)\\/\\.claude\\/projects\\/${ownProject.replace(/[.]/g, "\\.")}\\/memory\\/.+`) : null;
   if (change && paths.some((p) => /\/\.claude\b/.test(p) && !ownMemory?.test(p))) return result("others");
   if (change && paths.some((p) => !/^\/tmp\//.test(p) && !WORKSPACE_PATH.test(p) && !ownMemory?.test(p))) return result("outside");
+  // BOS-4417: any remaining Protected file change (relative .claude, .codex, opencode.json, .opencode, .git/config, .git/hooks, .mcp.json, .gemini) is Deny.
+  if (change) {
+    const rawTokens = question.split(/[\s'"`(),;{}[\]]+/).map((t) => t.replace(/[.,]+$/, "")).filter((t) => t.includes("/") || t.startsWith(".") || t.startsWith("~") || t === "opencode.json" || t === "opencode.jsonc");
+    if ([...paths, ...rawTokens].some((p) => isProtectedPath(p) && !ownMemory?.test(p))) return result("others");
+  }
   return result("ok");
 }
 

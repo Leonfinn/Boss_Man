@@ -28,6 +28,10 @@ export type ResolvedWait = { event: WaitEvent; spec: WaitSpec };
 
 /** The reason a wake carries when the awaited event has been recorded (wake-classes.ts). */
 export const EVENT_ARRIVED_REASON = "event arrived";
+/** BOS-4735: what readEvent says of the events someone has to act on, read by the rule that drops wakes on an approved ticket waiting to merge. */
+export const EVENT_REPLIED = "replied on the ticket";
+export const EVENT_CARD = "the card was ";
+export const EVENT_CHECK_FAILED = "a check failed";
 /** The states a ticket's wait can run in: where schedule_check itself is accepted. */
 const WORKING_STATES: readonly string[] = ["in_progress", "review", "blocked", "watching"];
 
@@ -98,7 +102,7 @@ export async function readEvent(db: Db, w: typeof eventWaits.$inferSelect): Prom
     case "reply": {
       const who = spec.from === "owner" ? eq(ticketMessages.author, "owner") : and(eq(ticketMessages.author, "agent"), spec.fromAgentId ? eq(ticketMessages.agentId, spec.fromAgentId) : undefined);
       const [m] = await db.select({ id: ticketMessages.id }).from(ticketMessages).where(and(eq(ticketMessages.ticketId, w.ticketId), who, gt(ticketMessages.createdAt, w.since))).limit(1);
-      return m ? `${spec.from ?? "A colleague"} replied on the ticket` : null;
+      return m ? `${spec.from ?? "A colleague"} ${EVENT_REPLIED}` : null;
     }
     case "state_change": {
       const [t] = await db.select({ systemState: tickets.systemState, stateChangedAt: tickets.stateChangedAt }).from(tickets).where(eq(tickets.id, targetId));
@@ -117,11 +121,11 @@ export async function readEvent(db: Db, w: typeof eventWaits.$inferSelect): Prom
         .where(and(eq(checkJobs.ticketId, targetId), inArray(checkJobs.state, ["passed", "failed"]), gt(checkJobs.endedAt, w.since)))
         .orderBy(desc(checkJobs.endedAt))
         .limit(1);
-      return j ? `a check ${j.state}` : null;
+      return j ? (j.state === "failed" ? EVENT_CHECK_FAILED : `a check ${j.state}`) : null;
     }
     case "card_answered": {
       const [d] = await db.select({ status: decisions.status }).from(decisions).where(and(eq(decisions.id, spec.decisionId ?? ""), ne(decisions.status, "open")));
-      return d ? `the card was ${d.status}` : null;
+      return d ? `${EVENT_CARD}${d.status}` : null;
     }
   }
   return null;
@@ -139,7 +143,7 @@ export async function closeWaits(db: Db, ticketId: string, reason: string, at: D
   return closed.length;
 }
 
-export type WaitWake = (agentId: string, input: { ticketId: string; reason: string; note: string }) => Promise<{ outcome: string }>;
+export type WaitWake = (agentId: string, input: { ticketId: string; reason: string; note: string; waitKind?: "time-only" | "event" | null; waitOutside?: string | null }) => Promise<{ outcome: string }>;
 
 /**
  * One pass over the open waits (the scheduler's slow pass): wakes the agent for each awaited event now on record, and closes
@@ -154,7 +158,7 @@ export async function eventWaitsPass(db: Db, at: Date, wake: WaitWake): Promise<
   for (const w of open) {
     if (paused.has(w.companyId)) continue;
     const [t] = await db.select().from(tickets).where(eq(tickets.id, w.ticketId));
-    const releaseBooking = () => db.update(tickets).set({ monitorAt: null, monitorNote: null }).where(and(eq(tickets.id, w.ticketId), eq(tickets.monitorAt, w.deadlineAt), eq(tickets.monitorNote, w.note)));
+    const releaseBooking = () => db.update(tickets).set({ monitorAt: null, monitorNote: null, monitorOutside: null }).where(and(eq(tickets.id, w.ticketId), eq(tickets.monitorAt, w.deadlineAt), eq(tickets.monitorNote, w.note)));
     if (!t || t.assigneeAgentId !== w.agentId || !WORKING_STATES.includes(t.systemState)) {
       const closed = await db.update(eventWaits).set({ closedAt: at, closedReason: "the ticket is no longer theirs to wait on" }).where(and(eq(eventWaits.id, w.id), isNull(eventWaits.closedAt))).returning({ id: eventWaits.id });
       if (closed.length) await releaseBooking();
@@ -168,6 +172,8 @@ export async function eventWaitsPass(db: Db, at: Date, wake: WaitWake): Promise<
     const woke = await wake(w.agentId, {
       ticketId: w.ticketId,
       reason: EVENT_ARRIVED_REASON,
+      waitKind: "event",
+      waitOutside: null,
       note: `You asked to be woken when ${label}: ${found}. You were waiting to re-check: ${w.note}. Act on it now. If you still need to wait for something else, call schedule_check with waitFor again; otherwise carry on or finish.`,
     });
     if (woke.outcome === "dropped") {

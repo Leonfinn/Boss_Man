@@ -26,7 +26,8 @@ case "$1 $2" in
       esac
       exit 1
     fi
-    echo published >"$FAKE/release"; echo "https://github.com/acme/boss-man/releases/tag/$3" ;;
+    case " $* " in *" --draft "*) echo draft >"$FAKE/release" ;; *) echo published >"$FAKE/release" ;; esac
+    echo "https://github.com/acme/boss-man/releases/tag/$3" ;;
   "release view")
     if [ "${VIEW_MODE:-}" = error ]; then echo "HTTP 401: Bad credentials (https://api.github.com/graphql)" >&2; exit 1; fi
     [ -f "$FAKE/release" ] || { echo "release not found" >&2; exit 1; }
@@ -72,6 +73,17 @@ grep -qF -- "release upload v0.1.0-beta.9 release.json release.json.sigstore.jso
 grep -qF -- "release edit v0.1.0-beta.9 --draft=false" "$t/fake/calls" || fail "the draft was not published: $(cat "$t/fake/calls")"
 [ "$(cat "$t/fake/release")" = published ] || fail "the half-made release is still a draft"
 grep -q "made by an earlier try" "$t/out" || fail "the recovery is not reported: $(cat "$t/out")"
+
+# BOS-4148: RELEASE_CREATE_DRAFT=1 (the Release rehearsal) makes a draft and never publishes it, also after a retry.
+RELEASE_CREATE_DRAFT=1 run || fail "a draft create failed: $(cat "$t/out")"
+grep -qF -- "--draft" "$t/fake/calls" || fail "the draft flag is missing: $(cat "$t/fake/calls")"
+[ "$(cat "$t/fake/release")" = draft ] || fail "a rehearsal's release is not a draft"
+RELEASE_CREATE_DRAFT=1 CREATE_FAILS=1 CREATE_MODE=after-draft run || fail "a half-made draft was not finished: $(cat "$t/out")"
+[ "$(count edit)" = 0 ] || fail "a rehearsal published its draft: $(cat "$t/fake/calls")"
+[ "$(cat "$t/fake/release")" = draft ] || fail "the rehearsal's draft was published"
+# Without the switch the same create is public (the real run is unchanged).
+RELEASE_CREATE_DRAFT=0 run || fail "a normal create failed"
+grep -qF -- "--draft" "$t/fake/calls" && fail "the real run made a draft"
 
 # GitHub never works: bounded, then fails.
 CREATE_FAILS=99 CREATE_MODE=before RELEASE_CREATE_TRIES=3 run && fail "a GitHub that never works passed"

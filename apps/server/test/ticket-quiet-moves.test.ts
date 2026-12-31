@@ -13,7 +13,7 @@ import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { issueRunToken } from "../src/mcp.js";
-import { activity, projects, tickets, workflowColumns } from "../src/db/schema.js";
+import { activity, projects, ticketDependencies, tickets, wakes, workflowColumns } from "../src/db/schema.js";
 
 const migrationPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../drizzle/0139_reset_stale_ticket_columns.sql");
 
@@ -108,16 +108,24 @@ describe("the system's own moves leave a history line with a cause and move the 
     expect(await c.columnState(t.id)).toBe("ready");
   });
 
-  it("create_ticket waiting on an unfinished ticket is blocked through moveTicket, with a history line and the blocked column", async () => {
+  // BOS-3890: unstarted work that waits on another ticket stays in Backlog with its link (it used to be put in Blocked at once).
+  it("create_ticket waiting on an unfinished ticket stays in Backlog with its link, and starts when the blocker finishes", async () => {
     const c = (ctx = await setup());
     const blocker = await c.ticket("in_progress");
     const mcp = await c.mcp(c.ceo.id);
-    const r = await mcp.callTool({ name: "create_ticket", arguments: { project: "Customer app", title: "Follow-up", size: 3, waitsOn: blocker.id } });
+    const r = await mcp.callTool({ name: "create_ticket", arguments: { project: "Customer app", title: "Follow-up", size: 3, waitsOn: blocker.id, assignee: "Engineer" } });
     expect(JSON.stringify(r)).not.toContain('"isError":true');
     const [made] = await c.db.select().from(tickets).where(eq(tickets.title, "Follow-up"));
-    expect(made!.systemState).toBe("blocked");
-    expect(await c.columnState(made!.id)).toBe("blocked");
-    expect(await c.history(made!.id)).toEqual(["backlog -> blocked: Boss Man: created waiting on another ticket"]);
+    expect(made!.systemState).toBe("backlog");
+    expect(await c.history(made!.id)).toEqual([]);
+    expect((await c.db.select().from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, made!.id))).map((d) => d.blockerTicketId)).toEqual([blocker.id]);
+    // Assigning it does not wake the assignee: a launch would refuse to start it while it waits.
+    expect(await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.worker.id), eq(wakes.ticketId, made!.id)))).toEqual([]);
+    // The blocker finishes: the release moves it to Ready and wakes the assignee ("unblocked").
+    await c.db.update(tickets).set({ systemState: "done", stateChangedAt: new Date(Date.now() + 1000) }).where(eq(tickets.id, blocker.id));
+    await c.scheduler.releaseIfUnblocked(made!.id);
+    expect(await c.history(made!.id)).toEqual(["backlog -> ready: Boss Man: its last blocker finished"]);
+    expect((await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.worker.id), eq(wakes.ticketId, made!.id), eq(wakes.reason, "unblocked")))).length).toBe(1);
   });
 });
 

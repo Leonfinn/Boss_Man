@@ -1,8 +1,8 @@
 // Plain-English explanations of permission requests, worked out from the command itself
 // (no model): what the owner is being asked to allow, and the worst thing it could do.
 
-import { BUILTIN_GUARDS, commandOf, DESTRUCTIVE, looksLikeBossmanTool, PUSHING, type PermissionInfo, type PolicyMatch } from "./policy.js";
-import { commandRisks, isUncheckedInlineRisk } from "./destructive.js";
+import { BUILTIN_GUARDS, commandOf, looksLikeBossmanTool, matchesDestructive, PUSHING, type PermissionInfo, type PolicyMatch } from "./policy.js";
+import { commandRisks, isUncheckedInlineRisk, sedExecs, sedWrites } from "./destructive.js";
 
 export type Effect = "reads" | "changes" | "deletes" | "network" | "pushes" | "unknown";
 
@@ -41,7 +41,7 @@ export function ownerWhy(command: string | null, rule: string): string {
     const risks = commandRisks(command);
     const risk = risks.find((r) => r.kind === "destroys" && !isUncheckedInlineRisk(r)) ?? risks.find((r) => r.kind === "pushes") ?? risks.find((r) => r.kind === "destroys");
     if (risk) return `${lead} the destructive-command guard caught part of it (${risk.why})${risk.text ? `: ${clip(risk.text, 100)}` : ""}.`;
-    if (new RegExp(DESTRUCTIVE, "i").test(command)) return `${lead} the destructive-command guard matched it.`;
+    if (matchesDestructive(command)) return `${lead} the destructive-command guard matched it.`;
     if (new RegExp(PUSHING, "i").test(command)) return `${lead} it pushes or publishes.`;
   }
   const guard = BUILTIN_GUARDS.find((g) => g.name === rule);
@@ -96,17 +96,19 @@ const FRIENDLY: Array<[RegExp, string]> = [
 ];
 const friendly = (p: string) => FRIENDLY.find(([re]) => re.test(p))?.[1] ?? p;
 
+const HEREDOC_START = /<<-?\s*(['"]?)(\w+)\1/y;
+
 /** Splits on ; && || | and newlines outside quotes, leaving out heredoc bodies (text fed to a program, not commands). shortcut: no escapes or subshells; commands that use $( ) or backticks are flagged unknown instead. */
-function segments(command: string): string[] {
+function segments(command: string, joinContinuations = false): string[] {
   const out: string[] = [];
   let cur = "";
   let quote = "";
   const heredocs: string[] = [];
   for (let i = 0; i < command.length; i++) {
     const c = command[i]!;
-    // A backslash outside single quotes escapes the next character: \" stays inside the quote, \; is not a separator, and \ at the end of a line joins it to the next (BOS-752).
+    // A backslash outside single quotes escapes the next character: \" stays inside the quote, \; is not a separator, and \ at the end of a line joins it to the next (BOS-752, BOS-4783).
     if (c === "\\" && quote !== "'" && i + 1 < command.length) {
-      cur += command[i + 1] === "\n" ? " " : c + command[i + 1];
+      cur += command[i + 1] === "\n" ? (joinContinuations ? "" : " ") : c + command[i + 1];
       i++;
       continue;
     }
@@ -114,7 +116,8 @@ function segments(command: string): string[] {
       if (c === quote) quote = "";
     } else if (c === "'" || c === '"') quote = c;
     else if (c === "<" && command.startsWith("<<", i) && command[i + 2] !== "<") {
-      const m = /^<<-?\s*(['"]?)(\w+)\1/.exec(command.slice(i));
+      HEREDOC_START.lastIndex = i;
+      const m = HEREDOC_START.exec(command);
       if (m) {
         heredocs.push(m[2]!);
         cur += m[0];
@@ -128,9 +131,20 @@ function segments(command: string): string[] {
       // Skip each heredoc's body, up to its closing word on a line of its own.
       if (c === "\n") {
         for (const end of heredocs.splice(0)) {
-          const lines = command.slice(i + 1).split("\n");
-          const stop = lines.findIndex((l) => l.trim() === end);
-          i += stop < 0 ? command.length : lines.slice(0, stop + 1).join("\n").length + 1;
+          let pos = i + 1;
+          let found = false;
+          while (pos <= command.length) {
+            const nl = command.indexOf("\n", pos);
+            const lineEnd = nl < 0 ? command.length : nl;
+            if (command.slice(pos, lineEnd).trim() === end) {
+              i = lineEnd;
+              found = true;
+              break;
+            }
+            if (nl < 0) break;
+            pos = nl + 1;
+          }
+          if (!found) i = command.length;
         }
       }
       continue;
@@ -233,7 +247,14 @@ function explainSegment(seg: string): Part {
   const nested = /^\w+\+?=\$\((.+)$/.exec(args[0] ?? "");
   if (nested) args[0] = nested[1]!.replace(/\)$/, "");
   let assigns = Boolean(nested);
-  while (args[0] && (/^\w+\+?=/.test(args[0]) || KEYWORDS.has(args[0]) || /^[\w-]+\(\)$|^[\w-]*\)$/.test(args[0]))) assigns = /^\w+\+?=/.test(args.shift()!) || assigns;
+  // Count the leading words, then drop them in one go: a shift() per word moves the whole rest of a long list each time (BOS-4768).
+  let lead = 0;
+  for (; args[lead]; lead++) {
+    const word = args[lead]!;
+    if (/^\w+\+?=/.test(word)) assigns = true;
+    else if (!KEYWORDS.has(word) && !/^[\w-]+\(\)$|^[\w-]*\)$/.test(word)) break;
+  }
+  args.splice(0, lead);
   const program = (args[0] ?? "").split("/").pop() ?? "";
   const first = seg.trimStart().split(/\s+/)[0] ?? "";
   const rest = args.slice(1);
@@ -252,7 +273,10 @@ function explainSegment(seg: string): Part {
     // Without -e the first operand is the script, not a file.
     const files = flags.some((f) => f === "-e" || f === "-f") ? operands : operands.slice(1);
     // `sed -i <script> /dev/null` (or no file) edits nothing, unless the script writes/runs (w, W, e) or is read from a file (-f) (BOS-680).
-    const nothing = files.every((f) => f === "/dev/null") && !flags.some((f) => f === "-f" || /^--file/.test(f)) && !/(^|[;\n{}!\d$/,])\s*[wWe](\s|\/|$)|\bs([^\w\s\\]).*\2[gpiImM\d]*[weW]/.test(operands.slice(0, 1).join(" ") + " " + flags.join(" "));
+    // A script joined to its option (-es/a/b/, --expression=s/a/b/) sits among the flags; then no operand is one.
+    const joined = flags.flatMap((f) => /^(?:-[nErsuz]*e|--expression=)([\s\S]+)$/.exec(f)?.[1] ?? []);
+    const sedScripts = joined.length ? joined : operands.slice(0, 1);
+    const nothing = files.every((f) => f === "/dev/null") && !flags.some((f) => f === "-f" || /^--file/.test(f)) && !sedScripts.some((s) => sedExecs(s) || sedWrites(s));
     p = flags.some((f) => /^-\w*i/.test(f)) && nothing ? part("reads", "") : flags.some((f) => /^-\w*i/.test(f)) ? part("changes", "Edits files in place", files) : part("reads", "", files.filter((a) => a.includes("/")));
   }
   else if (program === "git") {
@@ -464,6 +488,8 @@ export type CleanupScope = { tmp: string[]; workingCopy: string[] };
  */
 export function cleanupScope(command: string): CleanupScope | null {
   if (!PLAIN.test(command)) return null;
+  // PLAIN rules out quotes and escapes, so no segment can match DELETE without one of these words (BOS-4995).
+  if (!/\b(?:rm|rmdir|unlink)\b/.test(command)) return null;
   if (/\(\)\s*\{|\bfunction\s|\balias\b|\bPATH\+?=/.test(command)) return null;
   if (new RegExp(PUSHING, "i").test(command)) return null;
   // PLAIN rules out quotes and heredocs, so this splits exactly where segments() does, keeping the separators.
@@ -508,10 +534,12 @@ export function cleanupScope(command: string): CleanupScope | null {
     });
     if (!ok || /[>&]/.test(rest) || !safeBeside(rest.trim().split(/\s+/), cwd, cleared)) return null;
   }
-  const counted = [DESTRUCTIVE, DELETING].every((re) => {
-    const count = (s: string) => s.match(new RegExp(re, "gi"))?.length ?? 0;
-    return count(command) === deletes.reduce((n, s) => n + count(s), 0);
-  });
+  const deletingRe = new RegExp(DELETING, "gi");
+  const countDeleting = (s: string) => s.match(deletingRe)?.length ?? 0;
+  const withoutDestructiveDeletes = pieces
+    .map((p, i) => (i % 2 === 0 && deletePaths(p.trim()) && matchesDestructive(p.trim()) ? "" : p))
+    .join("");
+  const counted = countDeleting(command) === deletes.reduce((n, s) => n + countDeleting(s), 0) && !matchesDestructive(withoutDestructiveDeletes);
   return counted ? { tmp: [...new Set(scope.tmp)], workingCopy: [...new Set(scope.workingCopy)] } : null;
 }
 
@@ -544,19 +572,29 @@ function mayBeReservedName(name: string): boolean {
 }
 
 /** Words that remove a file: rm, unlink, rmdir (also by path, or after git/command), and an interpreter's own delete call. */
-const REMOVER = /(?<![\w.-])(?:\S*\/)?(?:rm|unlink|rmdir)(?![\w-])|unlinkSync|rmSync|rmtree|os\.(?:remove|unlink)/;
+const REMOVER = /(?<![\w.-])(?:rm|unlink|rmdir)(?![\w-])|unlinkSync|rmSync|rmtree|os\.(?:remove|unlink)/;
 /** A path under /tmp (or $TMPDIR, or a relative ../tmp) with the first component after it captured. */
 const TMP_CHILD = /(?:^|[\s=:(,])(?:\/tmp|\$\{?TMPDIR\}?|(?:\.\.\/)+tmp)\/([^\s/;|&)]*)/g;
-const CD_TMP = /(?:^|[\s;&|])(?:cd|pushd)\s+(?:\/tmp|\$\{?TMPDIR\}?)\/?(?=$|[\s;&|])/;
+const CD_TMP = /(?:^|[\s;&|(])(?:cd|pushd)\s+(?:\/tmp|\$\{?TMPDIR\}?)\/?(?=$|[\s;&|)])/;
 
-/** Quotes, escapes, "//", "/./" and "/x/../" removed, so a lookalike spelling reads as the path it is. */
+/** Quotes, escapes, "//", "/./" and "/x/../" removed, so a lookalike spelling reads as the path it is. Linear pass (BOS-4567). */
 function plainPaths(s: string): string {
-  let t = s.replace(/["'\\]/g, "").replace(/\/{2,}/g, "/");
-  for (let prev = ""; prev !== t; ) {
-    prev = t;
-    t = t.replace(/\/\.(?=\/|$)/g, "").replace(/\/[^/\s.][^/\s]*\/\.\.(?=\/|$)/g, "");
-  }
-  return t;
+  const t = s.replace(/["'\\]/g, "").replace(/\/{2,}/g, "/");
+  if (!t.includes("/.")) return t;
+  return t.replace(/\S+/g, (tok) => {
+    if (!tok.includes("/.")) return tok;
+    const parts = tok.split("/");
+    const out: string[] = [];
+    for (const p of parts) {
+      if (p === "." && out.length > 0) continue;
+      if (p === ".." && out.length >= 2 && out[out.length - 1] !== "" && !out[out.length - 1]!.startsWith(".")) {
+        out.pop();
+        continue;
+      }
+      out.push(p);
+    }
+    return out.join("/");
+  });
 }
 
 /**
@@ -567,9 +605,8 @@ function plainPaths(s: string): string {
  * path elsewhere in the command all count. Plain removes of other paths are untouched. Shortcut: a symlink in /tmp
  * that points at a reserved entry isn't followed, and a bare name is judged only after a `cd /tmp` (cwd is unknown).
  */
-export function removesReservedTmpEntry(command: string): boolean {
-  const segs = segments(command).map(plainPaths);
-  const cdTmp = CD_TMP.test(plainPaths(command));
+function removesReservedInSegments(segs: string[], rawCdTmp: boolean): boolean {
+  const cdTmp = rawCdTmp || segs.some((s) => CD_TMP.test(s));
   const reservedNamed = (s: string) => [...s.matchAll(TMP_CHILD)].some((m) => mayBeReservedName(m[1] ?? ""));
   const mentionsReserved = segs.some(reservedNamed);
   for (const s of segs) {
@@ -579,6 +616,21 @@ export function removesReservedTmpEntry(command: string): boolean {
     if (mentionsReserved && (/\bxargs\b/.test(s) || /[$`]/.test(s.replace(/\$\{?TMPDIR\}?/g, "")))) return true;
   }
   return false;
+}
+
+export function removesReservedTmpEntry(command: string): boolean {
+  // Every REMOVER word holds one of these, and reading the segments only joins \<newline> continuations and drops quotes and backslashes from inside a word:
+  // without one there is nothing to split up (BOS-4780, BOS-4783). Keep in step with REMOVER.
+  if (!/rm|unlink|remove/.test(command.replace(/\\\n|["'\\]/g, ""))) return false;
+  // Judge both main's spaced reading and a plain joined reading (removing \<newline> with no space) with no comment handling.
+  // Checking raw plainPaths(command) for cd /tmp preserves main's handling of sourced heredocs, and checking both readings ensures nothing main caught can slip through (BOS-4783).
+  const rawCdTmp = CD_TMP.test(plainPaths(command));
+  if (removesReservedInSegments(segments(command).map(plainPaths), rawCdTmp)) return true;
+  if (!command.includes("\\\n")) return false;
+  return removesReservedInSegments(
+    segments(command, true).map(plainPaths),
+    rawCdTmp || CD_TMP.test(plainPaths(command.replace(/\\\n/g, ""))),
+  );
 }
 
 /**
@@ -667,6 +719,7 @@ const PUSH_VALUE_OPTS = new Set(["-o", "--push-option", "--repo"]);
 
 /** A bare word scan, ignoring quoted text (a commit message mentioning git push is not a push). */
 function mentionsPush(command: string): boolean {
+  if (!command.includes("'") && !command.includes('"')) return /\bgit\s+push\b/.test(command);
   let outside = "";
   let quote = "";
   for (const c of command) {

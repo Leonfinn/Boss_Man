@@ -6,7 +6,7 @@ import { z } from "zod";
 import { RUNNER_ADDONS } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { record } from "../services/activity.js";
-import { SkillError, type skillsService } from "../services/skills.js";
+import { needsLine, SkillError, type skillsService } from "../services/skills.js";
 import { skillChangeEntry, skillSide } from "../services/skill-files.js";
 import type { skillProposalsService } from "../services/skill-proposals.js";
 import { PageQuery } from "../services/list-page.js";
@@ -56,10 +56,13 @@ export function skillRoutes(
       ])
       .parse(req.body);
     try {
-      const added = b.from === "link" ? await skillsSvc.fromLink(id, b.url) : b.from === "written" ? [await skillsSvc.write(id, b)] : [await skillsSvc.upload(id, b.files, b.name)];
+      const { added, skipped } = b.from === "link" ? await skillsSvc.fromLink(id, b.url) : { added: [b.from === "written" ? await skillsSvc.write(id, b) : await skillsSvc.upload(id, b.files, b.name)], skipped: [] as string[] };
       // The owner's own add is their call, but it skips the review: say so in the log.
       for (const x of added) await record(db, { companyId: id, kind: "skill.added_by_owner", summary: `The owner added the skill ${x.name} directly (${b.from === "link" ? `from ${b.url}` : b.from}). Added by the owner, not security-reviewed.` });
-      return reply.code(201).send(added.map((s) => ({ id: s.id, name: s.name, sourceRef: s.sourceRef })));
+      // BOS-3613: what the owner should know before giving these out: skills left out of a pack for having no
+      // instructions, and skills whose steps use files outside their folder or need an outside account.
+      const notes = [...skipped.map((s) => `Left out: ${s}`), ...added.map((s) => needsLine(s.name, s.files)).filter((l): l is string => !!l)];
+      return reply.code(201).send(added.map((s, i) => ({ id: s.id, name: s.name, sourceRef: s.sourceRef, ...(i === 0 && notes.length ? { notes } : {}) })));
     } catch (err) {
       return skillErrors(reply)(err);
     }

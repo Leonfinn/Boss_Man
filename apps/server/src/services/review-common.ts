@@ -8,7 +8,12 @@ import { decisions, tickets } from "../db/schema.js";
 import { CI_TIMING } from "./ci-publish.js";
 import { CEO_FIRST_MERGE_WHY, ceoFirstLadder, CHECK_AGAIN, CHECK_SEND_BACK, CHECK_SKIP, clearMergeCards } from "./decisions.js";
 import { lineEvent } from "./merge-line.js";
+import { overlappingFiles } from "./review-diff-page.js";
 import type { HoldWaitInput } from "./review-holds.js";
+import { checkWaitedForLock, checkQueueStuck } from "./check-slot-wait.js";
+import { isStraightToOwner } from "./work-kind-settings.js";
+
+export { checkWaitedForLock, checkQueueStuck, checkTimedOutForSlot, SLOT_RETRY_ATTEMPTS } from "./check-slot-wait.js";
 
 export class ReviewError extends Error {
   constructor(
@@ -46,21 +51,13 @@ export function checkNeverFinished(v: { timedOut: boolean; exitCode: number | nu
   return null;
 }
 
-/**
- * True when the check gave up only because it waited too long for the shared heavy-phase lock:
- * scripts/check-all.sh exits 75 with this wording before any step runs, so nothing the agent wrote failed.
- */
-export function checkWaitedForLock(v: { exitCode: number | null; output: string }): boolean {
-  return v.exitCode === 75 && /check-all: gave up waiting for the heavy-phase lock/.test(v.output) && !checkQueueStuck(v);
+const TYPECHECK_STEP_FAILED = /^(?:FAIL {1,2}typecheck |check-all: step typecheck:\S+ took \d+s \(exit [1-9])/m;
+const COMPILE_ERROR = /\berror TS\d+:/;
+/** BOS-4792: a typecheck step failed with the compiler's own errors. A missing compiler or a failed install prints no "error TSnnnn". */
+export function failedToCompile(output: string): boolean {
+  return TYPECHECK_STEP_FAILED.test(output) && COMPILE_ERROR.test(output);
 }
-/**
- * True when the queue itself stood still (BOS-370): a merge check keeps its place while the queue moves, and gives up
- * only when its place and the slot holders have not changed for longer than a check runs. Retrying would only wait
- * again, so the owner is told at once.
- */
-export function checkQueueStuck(v: { exitCode: number | null; output: string }): boolean {
-  return v.exitCode === 75 && /check-all: gave up waiting for the heavy-phase lock[^\n]*the queue made no progress for (\d+) min/.test(v.output);
-}
+
 /** Tries a merge check that only timed out on the lock this many times, pausing LOCK_RETRY_BASE_MS, then double, between them. */
 export const LOCK_RETRY_ATTEMPTS = 6;
 // shortcut: a constant except for tests, which lower it through setLockRetryBase; no per-request state.
@@ -82,6 +79,9 @@ export const SETTLE_FREE_TRIES = 8;
 export let INFRA_RETRY_BASE_MS = 30_000;
 /** For tests. */
 export const setInfraRetryBase = (ms: number) => { INFRA_RETRY_BASE_MS = ms; };
+/** A branch that doesn't merge on main: the files, and why the gate couldn't renumber its migration when that was tried (BOS-4982). */
+export type MainClash = { files: string[]; why?: string };
+
 export type InfraCause = "timed_out" | "out_of_memory" | "killed" | "no_answer";
 export const INFRA_CAUSE_TEXT: Record<InfraCause, (ms: number) => string> = {
   timed_out: (ms) => `timed out after ${Math.max(1, Math.round(ms / 60_000))} min`,
@@ -92,8 +92,18 @@ export const INFRA_CAUSE_TEXT: Record<InfraCause, (ms: number) => string> = {
 
 /** How long the server waits for the runner to merge or push an approved branch. */
 export const MERGE_WAIT_MS = 10 * 60_000;
+/**
+ * BOS-4360: how long a train head whose push was cut off by a lost runner waits, in its seat, for the runner to come back
+ * before giving up the seat as before (land() then retries). Twice the swap's own reconnect window (WAIT_RULES runner-reconnect). Tests shorten it with BOSSMAN_RUNNER_BACK_MS.
+ */
+export const RUNNER_BACK_MS = Number(process.env.BOSSMAN_RUNNER_BACK_MS) > 0 ? Number(process.env.BOSSMAN_RUNNER_BACK_MS) : 10 * 60_000;
 /** Set for the project check when the deeper check runs straight after it on the same tree (BOS-665); scripts/check-quick.sh reads it. */
 export const FULL_CHECK_NEXT = "BOSSMAN_FULL_CHECK_NEXT";
+/**
+ * The commands a merge asks a runner for, each run in its own fresh clone. The project check and a different deeper check go as
+ * one (BOS-1365), so the deeper one finds what the first installed, whether the merge is queued or lands by pull request (BOS-4700).
+ */
+export const checkCommands = (a: { checks: string[]; combinedCommand: string | null }): string[] => (a.combinedCommand && a.checks.length > 1 ? [a.combinedCommand] : [...new Set(a.checks)]);
 /** How often a landing re-reads its check job row (BOS-316). Tests shorten it with BOSSMAN_CHECK_JOB_POLL_MS. */
 /** BOS-1344: how often a waiting merge looks for a moved main. Tests shorten it with BOSSMAN_MERGE_RETARGET_MS. */
 export const MERGE_RETARGET_MS = Number(process.env.BOSSMAN_MERGE_RETARGET_MS) > 0 ? Number(process.env.BOSSMAN_MERGE_RETARGET_MS) : 60_000;
@@ -118,8 +128,6 @@ export const HANDED_OVER_WHY = "this server copy handed over";
  */
 export const TRAIN_TRIAL_MIN_MS = Number(process.env.BOSSMAN_TRAIN_TRIAL_MIN_MS) > 0 ? Number(process.env.BOSSMAN_TRAIN_TRIAL_MIN_MS) : 30_000;
 export const TRAIN_TRIAL_FALLBACK_MS = 10 * 60_000;
-/** BOS-1070: the owner's switch for waiting on the git host's CI before a merge. Off until they turn it on. */
-export const WAIT_FOR_CI_KEY = "wait_for_ci";
 /** BOS-1762: the owner's switch for landing a passed merge across a main move that touches none of its files. On unless set to false. */
 export const MERGE_CARRY_KEY = "merge_carry";
 /** BOS-1762: the landing turn's cap in minutes (0 = no landing turns). */
@@ -177,9 +185,14 @@ export function landingText(r: { outcome: string; detail?: unknown }, ctx: { bra
     case "branch_changed":
       if (d.why === "approved_heads_differ") return `Approved, but not merged: the round's approvals were on different commits (or one had no commit recorded). ${back} and the ticket needs a fresh review round.`;
       return `Approved, but not merged: new code was added to the branch after the approval, so the reviewers haven't seen it. ${back} and the ticket needs a new review.`;
-    case "uncommitted":
+    case "uncommitted": {
+      if (overlappingFiles(d).length) {
+        const all = [...new Set([...(d.files ?? []), ...(d.foreign ?? [])])];
+        return `Approved, but not merged: the ticket's copy is at an older commit: it may have fallen behind its branch, or hold a staged undo of recent commits. These files in it aren't on the branch: ${all.slice(0, 10).join(", ")}${all.length > 10 ? ", …" : ""}. Don't commit them unless an undo was intended (then commit it); otherwise the copy needs restoring to its branch head, and look before restoring, since restoring discards an intended undo. The CEO has been told; the branch itself is unchanged.`;
+      }
       if (d.foreign?.length) return `Approved, but not merged: the ticket's copy on the runner holds changes that aren't this ticket's work (${d.foreign.join(", ")}). The CEO has been told; the branch itself is unchanged.`;
       return `Approved, but not merged: some work isn't saved to the branch yet (${(d.files ?? []).join(", ")}). ${back} to commit it.`;
+    }
     default:
       return `Approved, but not merged (${r.outcome.replace(/_/g, " ")}).`;
   }
@@ -226,7 +239,8 @@ export type LandOnceResult = { outcome: "done" | "merged" | "pull_request" | "em
 
 /** Narrow on purpose: only the owner's "Merge without the check" uses skipChecks, for one landing. */
 /** `adopt` (BOS-1371): a server that took charge picks up a merge whose check job is still live: skip "prepare" and wait on the job for this commit and tree; "finish" still pushes only if that exact tree is what the merge gives now. */
-export type LandOptions = { skipChecks?: boolean; adopt?: { commit: string; tree: string } };
+/** `gateFaultProbe` (BOS-4262): the open shared-gate-fault decision id this single probe landing is allowed to bypass while every other hold still applies. */
+export type LandOptions = { skipChecks?: boolean; adopt?: { commit: string; tree: string; mergeBase?: string | null; mergeBaseTree?: string | null }; gateFaultProbe?: string };
 
 /**
  * A merge that can't start because the owner's sign-off card is still open (BOS-471): the ticket waits for
@@ -290,7 +304,9 @@ export async function raiseCheckStuck(db: Db, t: { companyId: string; id: string
   }
   // One open merge card per ticket: this one replaces any older card (BOS-149).
   await clearMergeCards(db, t.id, { by: "system", note: `Replaced by a newer merge card: the check \`${command}\` ${reason}.`, at: new Date().toISOString() });
-  const tier = own?.tier ?? "ceo";
+  // BOS-5039: when "Cards and your answers" is "Straight to me", stuck check cards start with the owner directly.
+  const straight = !own?.tier && (await isStraightToOwner(db, t.companyId, "manager_cards"));
+  const tier = own?.tier ?? (straight ? "owner" : "ceo");
   // BOS-1873: a CEO card carries the CEO rung of the alert ladder, or the owner's queue shows it at once.
   const ladder = tier === "ceo" ? ceoFirstLadder(t.id, CEO_FIRST_MERGE_WHY) : null;
   const [row] = await db
@@ -301,6 +317,7 @@ export async function raiseCheckStuck(db: Db, t: { companyId: string; id: string
       question: own?.question ?? `"${t.title}": the merge check \`${command}\` couldn't finish (it ${reason}). This isn't a problem with the agent's work.`,
       options: [CHECK_AGAIN, CHECK_SEND_BACK, CHECK_SKIP],
       recommendedOption: CHECK_AGAIN,
+      recommendedWhy: "the safe choice. The work isn't sent back or changed; if the check passes this time, it merges",
       // The CEO first (BOS-446): Boss Man has already retried by itself, and the CEO can retry or send it back.
       // A CI access or billing card (BOS-1070) goes to the owner: only they can change the token or the plan.
       tier,

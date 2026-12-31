@@ -21,7 +21,7 @@ Boss Man was inspired by Paperclip. It is written from scratch, so it runs on it
 | What it is | An app to manage AI agents for work, with an org chart, goals, tasks and budgets ([paperclip.ing](https://paperclip.ing/)) | A web app where AI agents plan, write and review work as tasks on a board, and ask you on a Decisions page ([FAQ](/faq#what-is-boss-man)) |
 | Licence | MIT ([GitHub](https://github.com/paperclipai/paperclip)) | PolyForm Shield 1.0.0, source-available: free to use, including at work, but no competing product ([FAQ](/faq#can-i-use-boss-man-at-work-or-for-my-clients)) |
 | Age and community | Started March 2026. Over 119,000 GitHub stars ([GitHub](https://github.com/paperclipai/paperclip)) | Started October 2026. In beta, with few users so far |
-| Agent tools | Claude Code, Codex, Gemini CLI, Cursor, OpenCode, Pi, Hermes, Grok Build, Kimi Code and OpenClaw, plus any shell command or webhook ([adapters](https://docs.paperclip.ing/reference/adapters/overview/)) | Claude Code, Codex and OpenCode ([Agents and models](/guides/agents-and-models)) |
+| Agent tools | Claude Code, Codex, Gemini CLI, Cursor, OpenCode, Pi, Hermes, Grok Build, Kimi Code and OpenClaw, plus any shell command or webhook ([adapters](https://docs.paperclip.ing/reference/adapters/overview/)) | Claude Code, Codex, OpenCode, and Google's Antigravity for Gemini models ([Agents and models](/guides/agents-and-models)) |
 | Where it runs | Your computer with Node.js 24 or newer, Docker, or a server ([local install](https://docs.paperclip.ing/reference/deploy/local-development/), [Docker](https://docs.paperclip.ing/reference/deploy/docker/)) | A 64-bit Linux machine with Docker. Mac and Windows are a preview, not yet proven ([Install Boss Man](/guides/install-boss-man#which-platforms-work)) |
 | Hosted version | Self-hosted. Its home page also has a waitlist ([paperclip.ing](https://paperclip.ing/)) | None. Self-hosted only |
 | People who can log in | Several, with invites and roles, once you turn on login ([multi-user login](https://docs.paperclip.ing/how-to/enable-multi-user-login/)) | One owner account |
@@ -46,9 +46,9 @@ Boss Man was inspired by Paperclip. It is written from scratch, so it runs on it
 
 ## Which one suits you
 
-**Choose Paperclip if** several people need to log in, you want agent tools Boss Man does not run (such as Gemini, Cursor or OpenClaw), you do not have a Linux machine, or you want the larger and longer-tested project.
+**Choose Paperclip if** several people need to log in, you want agent tools Boss Man does not run (such as Gemini CLI, Cursor or OpenClaw), you do not have a Linux machine, or you want the larger and longer-tested project.
 
-**Choose Boss Man if** you are one owner, you use Claude Code, Codex or OpenCode, you have a Linux machine with Docker, and you want every piece of work reviewed and every push or delete to ask you first. It is in beta, so expect rough edges.
+**Choose Boss Man if** you are one owner, you use Claude Code, Codex, OpenCode or Google's Antigravity, you have a Linux machine with Docker, and you want every piece of work reviewed and every push or delete to ask you first. It is in beta, so expect rough edges.
 
 ## Already using Paperclip?
 

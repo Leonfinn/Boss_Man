@@ -1,4 +1,4 @@
-import { commandRisks, DESTRUCTIVE, isUncheckedInlineRisk, PUSHING } from "./destructive.js";
+import { commandRisks, isUncheckedInlineRisk, matchesDestructive, PUSHING, type Risk } from "./destructive.js";
 
 /**
  * BOS-4329. Routine inline interpreter checks (for example a reviewer's `node --input-type=module -e`
@@ -22,14 +22,15 @@ const MAX_LENGTH = 50_000;
 
 /**
  * True when `command` has at least one risk, every risk is unchecked benign inline interpreter code,
- * and neither the legacy DESTRUCTIVE nor PUSHING text nets match it.
+ * and neither the legacy DESTRUCTIVE nor PUSHING text nets match it. `known`: what commandRisks said of this same
+ * command, when the caller has it already, so a long command isn't read twice (BOS-4917).
  */
-export function isBenignInlineOnly(command: string | string[]): boolean {
+export function isBenignInlineOnly(command: string | string[], known?: Risk[]): boolean {
   const joined = Array.isArray(command) ? command.join(" ") : command;
   if (!joined) return false;
-  const risks = commandRisks(command);
+  const risks = known ?? commandRisks(command);
   if (risks.length === 0 || !risks.every(isUncheckedInlineRisk)) return false;
-  if (new RegExp(DESTRUCTIVE, "i").test(joined) || new RegExp(PUSHING, "i").test(joined)) return false;
+  if (matchesDestructive(joined) || new RegExp(PUSHING, "i").test(joined)) return false;
   return true;
 }
 

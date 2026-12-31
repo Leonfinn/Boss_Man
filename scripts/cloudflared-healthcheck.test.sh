@@ -6,11 +6,11 @@ here="$(cd "$(dirname "$0")" && pwd)"
 f="${1:-$here/../deploy/cloudflared.yml}"
 fail() { echo "FAIL: $*"; exit 1; }
 
-metrics="$(grep -oE -- '"--metrics", "[^"]+"' "$f" | head -1 | sed -E 's/.*"([^"]+)"$/\1/')"
+metrics="$(grep -m 1 -oE -- '"--metrics", "[^"]+"' "$f" | sed -E 's/.*"([^"]+)"$/\1/')"
 [ -n "$metrics" ] || fail "no --metrics address found in $f"
 
 grep -qE '^[[:space:]]+healthcheck:' "$f" || fail "the cloudflared service has no healthcheck"
-test_line="$(grep -E '^[[:space:]]+test:' "$f" | head -1)"
+test_line="$(grep -m 1 -E '^[[:space:]]+test:' "$f")"
 [ -n "$test_line" ] || fail "the healthcheck has no test:"
 case "$test_line" in *cloudflared*"$metrics"*ready*) ;; *) fail "the healthcheck does not run 'cloudflared tunnel --metrics $metrics ready': $test_line" ;; esac
 

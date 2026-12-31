@@ -6,6 +6,7 @@ import { checkThreads } from "../../scripts/check-threads.mjs";
 import { guardVitest } from "../../scripts/vitest-guard.mjs";
 import { splitTestFiles } from "./test/process-sharing.js";
 import StaggerSequencer from "./test/stagger-sequencer.js";
+import { workerExecArgv } from "./test/worker-heap.js";
 
 // Keeps whole-suite runs at the merge gate for agent sessions; see scripts/vitest-guard.mjs.
 guardVitest();
@@ -49,8 +50,10 @@ function workers() {
 }
 
 // A shared worker keeps what its files leave behind (BOS-3923, 7 Dec: 542 shared files in 2 workers passed the check's 6.8 GB
-// ceiling), so the shared files go in groups of 30 (BOSSMAN_TEST_SHARE_CHUNK), each its own vitest project: 542 files in groups of 30
-// with 4 workers peaked at 5.2 GB; one group of 542 with 2 workers was stopped at 6.9 GB.
+// ceiling), so the shared files go in groups of 60 (BOSSMAN_TEST_SHARE_CHUNK; was 30 before BOS-5244), each its own vitest
+// project. With each worker's V8 heap capped via execArgv (768 MB) and pooled stall-monitor histograms (BOS-5244), groups of
+// 60 halve the Vite project graphs in the main vitest process (12 vs 23 projects, cutting main peak from 1.67 GB to 0.98 GB
+// and 4-worker peak from 6.13 GB to 4.78 GB).
 function chunks<T>(items: T[], size: number): T[][] {
   const out: T[][] = [];
   for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
@@ -65,6 +68,8 @@ export default defineConfig({
     testTimeout: 30_000,
     hookTimeout: 30_000,
     maxWorkers: workers(),
+    // BOS-5244: cap each worker's V8 heap (overrides NODE_OPTIONS for workers only; BOSSMAN_TEST_WORKER_HEAP_MB=0 disables).
+    execArgv: workerExecArgv(),
     // BOS-3923: BOSSMAN_TEST_SHARE_PROCESS=1 (set by check-quick.sh and check-all.sh unless the caller sets it) lets the test
     // files that test/process-sharing.ts calls safe share a worker's process (vitest `isolate: false`), so each stops paying for
     // loading the server modules again; the other files keep one process each. Anything else (a hand run, =0): every file gets
@@ -72,7 +77,7 @@ export default defineConfig({
     ...(split
       ? {
           projects: [
-            ...chunks(split.shared, Number(process.env.BOSSMAN_TEST_SHARE_CHUNK) >= 1 ? Math.floor(Number(process.env.BOSSMAN_TEST_SHARE_CHUNK)) : 30).map((include, i) => ({
+            ...chunks(split.shared, Number(process.env.BOSSMAN_TEST_SHARE_CHUNK) >= 1 ? Math.floor(Number(process.env.BOSSMAN_TEST_SHARE_CHUNK)) : 60).map((include, i) => ({
               extends: true as const,
               test: { name: `shared-${i + 1}`, include, isolate: false },
             })),

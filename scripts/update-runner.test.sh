@@ -9,6 +9,8 @@ mkdir "$T/bin" "$T/repo" "$T/deployer" "$T/deployer/inbox"
 cat >"$T/bin/docker" <<'FAKE'
 #!/usr/bin/env bash
 echo "docker $*" >>"$FAKE_LOG"
+# BOS-4512: the commit the launcher build is stamped with (what compose passes on as the image's build arg).
+[[ $* == "compose build launcher" ]] && echo "launcher build BOSSMAN_COMMIT=${BOSSMAN_COMMIT-unset}" >>"$FAKE_LOG"
 case "$*" in
   "run --rm"*) exit "${CANARY_RC:-0}" ;;
   "builder prune"*) echo "Total: 1GB"; exit "${PRUNE_RC:-0}" ;;
@@ -52,7 +54,7 @@ logged "docker compose build launcher" || fail "default did not rebuild the laun
 logged "compose up -d --no-deps launcher" || fail "default did not recreate the launcher"
 # BOS-2924: the build cache is pruned once, after the runner image build finished and before the canary runs.
 [[ $(grep -c "docker builder prune --force --filter until=168h" "$FAKE_LOG") == 1 ]] || fail "didn't prune the build cache once"
-b=$(grep -n "docker build --pull" "$FAKE_LOG" | head -1 | cut -d: -f1); p=$(grep -n "docker builder prune" "$FAKE_LOG" | head -1 | cut -d: -f1); c=$(grep -n "docker run --rm" "$FAKE_LOG" | head -1 | cut -d: -f1)
+b=$(grep -n -m 1 "docker build --pull" "$FAKE_LOG" | cut -d: -f1); p=$(grep -n -m 1 "docker builder prune" "$FAKE_LOG" | cut -d: -f1); c=$(grep -n -m 1 "docker run --rm" "$FAKE_LOG" | cut -d: -f1)
 ((b < p && p < c)) || fail "the prune was not between the image build and the canary ($b, $p, $c)"
 # A prune that fails changes nothing about the result.
 PRUNE_RC=1 run || fail "a failing build cache prune failed the update"
@@ -63,7 +65,7 @@ logged "docker compose build launcher" || fail "launcher not rebuilt after a fai
 # dangling), and never with --all, so neither can be removed.
 [[ $(grep -c "docker image prune --force --filter until=72h" "$FAKE_LOG") == 1 ]] || fail "didn't prune images once"
 ! grep -Eq "image prune.* (-a|--all)( |$)" "$FAKE_LOG" || fail "the image prune removes tagged images"
-t1=$(grep -n "docker tag boss-man-runner:candidate boss-man-runner:current" "$FAKE_LOG" | head -1 | cut -d: -f1); ip=$(grep -n "docker image prune" "$FAKE_LOG" | head -1 | cut -d: -f1)
+t1=$(grep -n -m 1 "docker tag boss-man-runner:candidate boss-man-runner:current" "$FAKE_LOG" | cut -d: -f1); ip=$(grep -n -m 1 "docker image prune" "$FAKE_LOG" | cut -d: -f1)
 ((t1 < ip)) || fail "the image prune ran before the new image was tagged current ($t1, $ip)"
 # A failed canary keeps the old image and prunes no images (the update did not finish).
 CANARY_RC=1 run || true
@@ -154,6 +156,8 @@ run
 logged "--build-arg BOSSMAN_IMAGE_COMMIT=$head " || fail "the build did not stamp the checkout's commit: $(grep 'docker build --pull' "$FAKE_LOG")"
 # ...and the stamp is the 40-character sha the runner and the server both require.
 [[ $head =~ ^[0-9a-f]{40}$ ]] || fail "the checkout commit is not a full sha: $head"
+# BOS-4512: the launcher is stamped with the same commit, so a by-hand update's launcher step closes on the host's report.
+logged "launcher build BOSSMAN_COMMIT=$head" || fail "the launcher build was not stamped with the checkout's commit: $(grep 'launcher build' "$FAKE_LOG")"
 
 # BOS-1583: runner add-ons. Hand-set RUNNER_ADDONS in .env keeps working until the owner saves the tick boxes; the saved
 # file (inbox/runner-addons, written by the server) then wins; what was built is recorded in outbox/runner-addons.built.

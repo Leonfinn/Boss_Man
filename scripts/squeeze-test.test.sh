@@ -40,6 +40,12 @@ grep -q "run 2/2: pass" "$T/out" || fail "no pass line for run 2"
 grep -q "2 pass, 0 fail, 0 no answer" "$T/out" || fail "wrong summary for passing runs"
 alive "sqz-t1-$$" && fail "busy loops left after a normal finish"
 
+# Empty busy-loop arg keeps the package default while overriding the run count (used by check-quick.sh pre-review cap, BOS-4496).
+FAKE_MODE=pass SQUEEZE_MARK=sqz-t1b-$$ scripts/squeeze-test.sh "$FILE" "" 1 >"$T/out" || fail "empty-loops 1-run exited non-zero"
+grep -q "with 4 busy loops, 1 run(s)" "$T/out" || fail "empty-loops 1-run did not keep default busy loops: $(cat "$T/out")"
+grep -q "1 pass, 0 fail, 0 no answer" "$T/out" || fail "wrong summary for 1-run pass: $(cat "$T/out")"
+alive "sqz-t1b-$$" && fail "busy loops left after 1-run finish"
+
 rc=0; FAKE_MODE=fail SQUEEZE_MARK=sqz-t2-$$ scripts/squeeze-test.sh "$FILE" 1 2 >"$T/out" || rc=$?
 [ "$rc" -eq 1 ] || fail "failing runs gave exit $rc, want 1"
 grep -q "run 1/2: FAIL" "$T/out" || fail "no FAIL line"

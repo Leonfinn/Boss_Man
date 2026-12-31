@@ -238,7 +238,7 @@ describe.skipIf(!built)("BOS-1050 read-only text boxes read in dark mode at 1667
       // The same markup ReadOnlyText renders, inside an import preview's fold, with the real stylesheet:
       // the page's own server answer for the preview is covered by the page tests; here the box is measured.
       await page.setContent(
-        `<html><head><style>${css} body { margin: 0; } main { padding: 24px; max-width: 900px; }</style></head><body><main>
+        `<html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css} body { margin: 0; } main { padding: 24px; max-width: 900px; }</style></head><body><main>
         <section class="card" aria-labelledby="import-h" style="display: flex; flex-direction: column; gap: 14px">
         <h2 id="import-h" style="font-size: 17px; font-weight: 600">Import a company</h2>
         <details><summary>Agents (1) and their instructions</summary><ul><li><strong>Basil - Background Developer</strong>: Developer, claude

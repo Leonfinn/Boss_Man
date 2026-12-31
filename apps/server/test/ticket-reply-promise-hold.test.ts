@@ -10,8 +10,9 @@ import { runners, ticketMessages, tickets, wakes } from "../src/db/schema.js";
 import { WAKE_CLASS } from "../src/services/wake-classes.js";
 import { issueRunToken } from "../src/mcp.js";
 
-// BOS-3550: a CEO reply or chat message that promises later work is held (ticket reply) or noted (chat reply) until the
-// same run created a ticket or the text names one. Made-up wording only.
+// BOS-3550/BOS-4524: any agent's reply or state note that promises later work is held until the same run created a
+// ticket or the text names one (a move's followUps also back it); the CEO's chat reply gets the BOS-3565 note instead.
+// Made-up wording only.
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
   await ctx?.app.close();
@@ -103,19 +104,91 @@ describe("a CEO ticket reply that promises later work (BOS-3550)", () => {
     await ceo.close();
   });
 
-  it("is not held for a worker, and a ticket another agent made in its own run does not back the CEO's promise", async () => {
+  it("is also held for a worker, and a ticket another agent made in its own run does not back the CEO's promise", async () => {
     const c = (ctx = await setup());
     const mine = await c.ticketRun(c.worker.id, "Fix the footer");
     const worker = await c.mcp(mine.runId, c.worker.id);
-    // The worker may say "I'll make sure ..." with no ticket: the rule is for the CEO.
-    expect(textOf(await worker.callTool({ name: "ticket_reply", arguments: { ticketId: mine.ticketId, text: "I'll make sure the footer is fixed by tonight." } }))).toBe(POSTED);
+    const posted = async () => (await c.db.select().from(ticketMessages).where(eq(ticketMessages.ticketId, mine.ticketId))).length;
+    // BOS-4524: the worker's promise is held too. Naming a ticket or notAPromise lets it through.
+    const held = await worker.callTool({ name: "ticket_reply", arguments: { ticketId: mine.ticketId, text: "I'll make sure the footer is fixed by tonight." } });
+    expect(held).toMatchObject({ isError: true });
+    expect(textOf(held)).toMatch(/promises later work/);
+    expect(await posted()).toBe(0);
+    const [own] = await c.db.select({ number: tickets.number }).from(tickets).where(eq(tickets.id, mine.ticketId));
+    expect(textOf(await worker.callTool({ name: "ticket_reply", arguments: { ticketId: mine.ticketId, text: `I'll make sure the footer is fixed, see BOS-${own!.number}.` } }))).toBe(POSTED);
+    expect(textOf(await worker.callTool({ name: "ticket_reply", arguments: { ticketId: mine.ticketId, text: "I'll make sure the footer is fixed by tonight.", notAPromise: true } }))).toBe(POSTED);
+    expect(await posted()).toBe(2);
+    // Creating a ticket in its own run backs a later promise.
+    expect(await worker.callTool({ name: "ticket_reply", arguments: { ticketId: mine.ticketId, text: "I'll make sure the footer is fixed by tonight." } })).toMatchObject({ isError: true });
     expect(textOf(await worker.callTool({ name: "create_ticket", arguments: { size: 2, title:"Footer follow-up", body: "A follow-up from the footer work." } }))).toMatch(/^Created /);
+    expect(textOf(await worker.callTool({ name: "ticket_reply", arguments: { ticketId: mine.ticketId, text: "I'll make sure the footer is fixed by tonight." } }))).toBe(POSTED);
 
     const ceoRun = await c.ticketRun(c.ceo.id, "Check the footer work");
     const ceo = await c.mcp(ceoRun.runId, c.ceo.id);
     expect(await ceo.callTool({ name: "ticket_reply", arguments: { ticketId: ceoRun.ticketId, text: PROMISE } })).toMatchObject({ isError: true });
     await worker.close();
     await ceo.close();
+  });
+});
+
+describe("a state note that promises later work (BOS-4524)", () => {
+  const STATE_PROMISE = "Tests pass. I'll make sure a follow-up gets raised for the clean-up.";
+  const newAgent = async (c: Awaited<ReturnType<typeof setup>>, name: string) => (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name })).json() as { id: string };
+  const stateOf = async (c: Awaited<ReturnType<typeof setup>>, ticketId: string) => (await c.db.select({ systemState: tickets.systemState }).from(tickets).where(eq(tickets.id, ticketId)))[0]!.systemState;
+
+  it("refuses a promise on review, blocked and done until a ticket, followUps or a ticket made in the run backs it", async () => {
+    const c = (ctx = await setup());
+    const { ticketId, runId } = await c.ticketRun(c.worker.id, "State note promise");
+    const worker = await c.mcp(runId, c.worker.id);
+    const before = await stateOf(c, ticketId);
+
+    const blocked = await worker.callTool({ name: "set_ticket_state", arguments: { ticketId, state: "blocked", summary: STATE_PROMISE, blocked_until: new Date(Date.now() + 3_600_000).toISOString(), blocked_reason: "waiting for the check" } });
+    expect(blocked).toMatchObject({ isError: true });
+    expect(textOf(blocked)).toMatch(/promises later work/);
+    expect(textOf(blocked)).toMatch(/followUps/);
+    expect(textOf(blocked)).toMatch(/create_ticket/);
+    expect(await stateOf(c, ticketId)).toBe(before);
+
+    const review = await worker.callTool({ name: "set_ticket_state", arguments: { ticketId, state: "review", summary: STATE_PROMISE } });
+    expect(review).toMatchObject({ isError: true });
+    expect(textOf(review)).toMatch(/promises later work/);
+    expect(await stateOf(c, ticketId)).toBe(before);
+
+    await c.db.update(tickets).set({ noCode: true }).where(eq(tickets.id, ticketId));
+    const done = await worker.callTool({ name: "set_ticket_state", arguments: { ticketId, state: "done", summary: STATE_PROMISE } });
+    expect(done).toMatchObject({ isError: true });
+    expect(textOf(done)).toMatch(/promises later work/);
+    expect(await stateOf(c, ticketId)).toBe(before);
+    await worker.close();
+  });
+
+  it("lets a promise through when the note names a ticket, the move carries followUps, or the run created a ticket", async () => {
+    const c = (ctx = await setup());
+    // Names an existing ticket of this company.
+    const named = await c.ticketRun(c.worker.id, "Name a ticket");
+    const namedClient = await c.mcp(named.runId, c.worker.id);
+    const [own] = await c.db.select({ number: tickets.number }).from(tickets).where(eq(tickets.id, named.ticketId));
+    const movedNamed = await namedClient.callTool({ name: "set_ticket_state", arguments: { ticketId: named.ticketId, state: "review", summary: `Tests pass. I'll make sure BOS-${own!.number} gets a follow-up.` } });
+    expect(textOf(movedNamed)).toContain(`Ticket ${named.ticketId} is now review.`);
+    await namedClient.close();
+
+    // The move carries followUps.
+    const worker2 = await newAgent(c, "Engineer Two");
+    const withFollowUp = await c.ticketRun(worker2.id, "Carry a follow-up");
+    const followUpClient = await c.mcp(withFollowUp.runId, worker2.id);
+    const movedFollowUp = await followUpClient.callTool({ name: "set_ticket_state", arguments: { ticketId: withFollowUp.ticketId, state: "review", summary: STATE_PROMISE, followUps: [{ title: "Clean-up size follow-up", assignee: "CEO", why: "The clean-up size needs its own check." }] } });
+    expect(textOf(movedFollowUp)).toContain(`Ticket ${withFollowUp.ticketId} is now review.`);
+    expect(textOf(movedFollowUp)).toMatch(/Boss Man opened the follow-up/);
+    await followUpClient.close();
+
+    // The run created a ticket.
+    const worker3 = await newAgent(c, "Engineer Three");
+    const made = await c.ticketRun(worker3.id, "Make a ticket in the run");
+    const madeClient = await c.mcp(made.runId, worker3.id);
+    expect(textOf(await madeClient.callTool({ name: "create_ticket", arguments: { size: 2, title: "Tidy the shed shelves", body: "A follow-up from the state note." } }))).toMatch(/^Created /);
+    const movedMade = await madeClient.callTool({ name: "set_ticket_state", arguments: { ticketId: made.ticketId, state: "review", summary: STATE_PROMISE } });
+    expect(textOf(movedMade)).toContain(`Ticket ${made.ticketId} is now review.`);
+    await madeClient.close();
   });
 });
 

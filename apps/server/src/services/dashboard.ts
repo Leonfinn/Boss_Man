@@ -1,6 +1,7 @@
 // The dashboard (R74): what a company's agents are doing, the headline numbers, the last
 // 14 days of runs and tickets, and what happened recently. One read, for the home screen.
 import { and, desc, eq, gte, inArray, ne, sql } from "drizzle-orm";
+import { isShareHeldReason } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, costEvents, decisions, fundingSources, notifications, runners as runnersTable, runs, tickets, wakes } from "../db/schema.js";
 import { liveRuns, runOriginQuery } from "./runs.js";
@@ -9,8 +10,10 @@ import { servedByKind } from "./served-account.js";
 import { cantMoveSql, isWorkingRun, waitsOnCheckFor } from "./agent-wip.js";
 import { currentAgents } from "./agents.js";
 import { passedReviewTickets } from "./review-kinds.js";
+import { ticketLaneFacts } from "./ticket-lane.js";
 import { blockedSplit, parkedByDateSql, watchCounts } from "./go-live-note.js";
 import type { LimitInForce } from "./deploy-wait-hold.js";
+import type { QuietWaitEnd } from "./update-waits.js";
 
 export const DAYS = 14;
 
@@ -26,10 +29,13 @@ const day = (d: Date) => d.toISOString().slice(0, 10);
 /** The "Right now" strip's server-side lines (BOS-1507). A line that couldn't be read is null, and the screen says "not known". */
 export type DashboardHealth = {
   runner: { registered: boolean; connected: boolean; lastSeenAt: string | null } | null;
-  /** Agents whose wakes a subscription usage limit holds: how many, which accounts, the earliest reset. */
-  usage: { agents: number; accounts: string[]; firstResetAt: string | null } | null;
+  /**
+   * Agents whose wakes a subscription usage limit holds: how many, which accounts, the earliest reset. `share` of them wait for
+   * their company's share (DR-099), which can end at any time or not at all: they are not in the accounts or the reset.
+   */
+  usage: { agents: number; share: number; accounts: string[]; firstResetAt: string | null } | null;
   /** A server update waiting for a quiet machine, or null when none is. `undefined` from an older server never happens here. */
-  update: { waiting: boolean; phase: string | null; deadline: string | null } | null;
+  update: { waiting: boolean; phase: string | null; deadline: string | null; /** BOS-4330: when the step it is on ends, and how a quiet wait ends. */ endsAt?: string; endsBy?: QuietWaitEnd } | null;
   /** BOS-1634: agents at once across all companies, as saved and in force, with why when lower (scheduler.limitsInForce). */
   runLimit?: LimitInForce | null;
 };
@@ -42,7 +48,7 @@ export function dashboardService(
     /** Whether a runner is connected right now (the runner hub). */
     runnerConnected?: (runnerId: string) => boolean;
     /** The server update waiting for a quiet machine (BOS-420), if any. */
-    updateWait?: () => Promise<{ on: boolean; phase?: string; deadline?: string }>;
+    updateWait?: () => Promise<{ on: boolean; phase?: string; deadline?: string; endsAt?: string; endsBy?: QuietWaitEnd }>;
     /** BOS-1634: the all-companies run limit as saved and in force (scheduler.limitsInForce). */
     runLimit?: () => Promise<LimitInForce>;
   } = {},
@@ -64,22 +70,25 @@ export function dashboardService(
     });
     const usage = await attempt(async () => {
       const held = await db
-        .select({ agentId: wakes.agentId, until: wakes.notBefore, account: fundingSources.name })
+        .select({ agentId: wakes.agentId, why: wakes.statusReason, until: wakes.notBefore, account: fundingSources.name })
         .from(wakes)
         .innerJoin(agents, eq(agents.id, wakes.agentId))
         .leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId))
         .where(and(eq(wakes.companyId, companyId), eq(wakes.status, "deferred"), sql`${wakes.statusReason} like 'subscription %'`));
-      const times = held.map((h) => h.until?.getTime()).filter((n): n is number => typeof n === "number" && n > now().getTime());
+      const full = held.filter((h) => !isShareHeldReason(h.why));
+      const times = full.map((h) => h.until?.getTime()).filter((n): n is number => typeof n === "number" && n > now().getTime());
+      const all = new Set(held.map((h) => h.agentId)).size;
       return {
-        agents: new Set(held.map((h) => h.agentId)).size,
-        accounts: [...new Set(held.map((h) => h.account).filter((n): n is string => !!n))],
+        agents: all,
+        share: all - new Set(full.map((h) => h.agentId)).size,
+        accounts: [...new Set(full.map((h) => h.account).filter((n): n is string => !!n))],
         firstResetAt: times.length ? new Date(Math.min(...times)).toISOString() : null,
       };
     });
     const update = deps.updateWait
       ? await attempt(async () => {
           const w = await deps.updateWait!();
-          return { waiting: w.on, phase: w.phase ?? null, deadline: w.deadline ?? null };
+          return { waiting: w.on, phase: w.phase ?? null, deadline: w.deadline ?? null, ...(w.endsAt ? { endsAt: w.endsAt } : {}), ...(w.endsBy ? { endsBy: w.endsBy } : {}) };
         })
       : null;
     const runLimit = deps.runLimit ? await attempt(deps.runLimit) : null;
@@ -239,13 +248,27 @@ export function dashboardService(
 
       // BOS-3162: a repeating job parked until its date carries that date (the same rule as the Board's "Parked until" lane), so the list does not tag it Blocked.
       const recentRows = await db
-        .select({ id: tickets.id, title: tickets.title, state: tickets.systemState, outcome: tickets.outcome, assignee: agents.name, lastActivityAt: tickets.lastActivityAt, parked: parkedByDateSql, blockedUntil: tickets.blockedUntil })
+        .select({ id: tickets.id, title: tickets.title, state: tickets.systemState, outcome: tickets.outcome, assignee: agents.name, lastActivityAt: tickets.lastActivityAt, parked: parkedByDateSql, blockedUntil: tickets.blockedUntil, checkHoldAt: tickets.checkHoldAt, reviewHeldAt: tickets.reviewHeldAt, pullRequestUrl: tickets.pullRequestUrl, companyId: tickets.companyId, projectId: tickets.projectId, risk: tickets.risk })
         .from(tickets)
         .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
         .where(eq(tickets.companyId, companyId))
         .orderBy(desc(tickets.lastActivityAt))
         .limit(10);
-      const recentTickets = recentRows.map(({ parked, blockedUntil, ...t }) => (parked && blockedUntil ? { ...t, parkedUntil: blockedUntil.toISOString() } : t));
+      // BOS-3711: the Dashboard's recent list uses the same lane rule and stage words as the Board and the ticket page:
+      // held before review is not the owner's, a review with no reviewer is, and being checked / merging / held keep their word.
+      const laneFacts = await ticketLaneFacts(
+        db,
+        recentRows.map((r) => ({ id: r.id, systemState: r.state, checkHoldAt: r.checkHoldAt, reviewHeldAt: r.reviewHeldAt, pullRequestUrl: r.pullRequestUrl, companyId: r.companyId, projectId: r.projectId, risk: r.risk })),
+      );
+      const recentTickets = recentRows.map(({ parked, blockedUntil, checkHoldAt, reviewHeldAt, pullRequestUrl, companyId, projectId, risk, ...t }) => {
+        const f = laneFacts.get(t.id);
+        return {
+          ...t,
+          ...(parked && blockedUntil ? { parkedUntil: blockedUntil.toISOString() } : {}),
+          ...(f?.waitingOnOwner ? { waitingOnOwner: true } : {}),
+          ...(f?.reviewStage ? { reviewStage: f.reviewStage } : {}),
+        };
+      });
       const recentActivity = await db
         .select({ id: notifications.id, title: notifications.title, body: notifications.body, link: notifications.link, level: notifications.level, agent: agents.name, createdAt: notifications.createdAt })
         .from(notifications)

@@ -18,11 +18,13 @@ No. Boss Man works for documents and research as well as code. When you set up a
 
 ## What does it cost?
 
-Boss Man is free to self-host. It is source-available under the [PolyForm Shield licence](https://polyformproject.org/licenses/shield/1.0.0): you can read and change the code and use it for your own work, but you can't offer anything that competes with it (see [Can I use Boss Man at work, or for my clients?](#can-i-use-boss-man-at-work-or-for-my-clients)). You pay for your own machine and your own AI accounts: a Claude plan's monthly price, or what you use on an API key. See [What agents cost](/guides/what-agents-cost).
+Boss Man is free to self-host. It is source-available under the [PolyForm Shield licence](https://polyformproject.org/licenses/shield/1.0.0): you can read and change the code and use it for your own work, but you can't offer anything that competes with it (see [Can I use Boss Man at work, or for my clients?](#can-i-use-boss-man-at-work-or-for-my-clients)). You pay for your own machine and your own AI accounts: a plan's monthly price, or what you use on an API key. See [What agents cost](/guides/what-agents-cost).
 
 ## Which AI does it use?
 
-The accounts you choose. Agents run Claude Code, Codex or OpenCode, so you can use a Claude Pro or Max plan, a ChatGPT plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. You can mix them in one company.
+The accounts you choose. Agents run Claude Code, Codex or OpenCode, so you can use a Claude Pro or Max plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. For Gemini models, agents run Google's Antigravity on your Google AI plan ([how to set it up](/guides/agents-and-models#google-ai-subscription-antigravity)). You can mix them all in one company, and you don't need a Claude account to start.
+
+Running agents on a ChatGPT plan is planned but not available yet. Use an OpenAI API key for now.
 
 ## What happens when my Claude plan runs out?
 
@@ -52,9 +54,9 @@ Start with the CEO and one or two agents. All of them share one plan's allowance
 
 ## What do I need to run it?
 
-A 64-bit Linux machine (x86-64 or arm64) with Docker and Docker Compose v2, and an AI account: a Claude or ChatGPT plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. You pay for that account, and Boss Man itself is free. You need a GitHub or Gitea account only if your agents will work on code. You need to be comfortable copying commands into a terminal. Plan on 16 GB of memory for one company with the default settings, or 8 GB if fewer agents run at once: see [What machine do I need](/guides/install-boss-man#what-machine-do-i-need).
+A 64-bit Linux machine (x86-64 or arm64) with Docker and Docker Compose v2, and an AI account: a Claude or Google AI plan, or an API key from Anthropic, OpenAI, OpenRouter, Ollama Cloud or Synthetic. (A ChatGPT plan is planned but not available yet: use an OpenAI API key for now.) You pay for that account, and Boss Man itself is free. You need a GitHub or Gitea account only if your agents will work on code. You need to be comfortable copying commands into a terminal. Plan on 16 GB of memory for one company with the default settings, or 8 GB if fewer agents run at once: see [What machine do I need](/guides/install-boss-man#what-machine-do-i-need).
 
-The main install uses ready-made packages (Docker images), so nothing is built on your machine. On Linux or Proxmox, one pasted command does the whole install. On TrueNAS, or if you would rather do it by hand, you download two files from a release, make the keys and start Boss Man with one Docker command. See [Which machine are you installing on](/guides/install-boss-man#which-machine-are-you-installing-on): pick yours and follow its page. You can still build from source instead.
+The main install uses ready-made packages (Docker images), so nothing is built on your machine. On Linux or Proxmox, one pasted command does the whole install. To do it by hand, you download two files from a release, make the keys and start Boss Man with one Docker command. On TrueNAS SCALE, you copy one file from a release and paste it into the Apps screen, with no shell (not yet confirmed on a real TrueNAS machine). See [Which machine are you installing on](/guides/install-boss-man#which-machine-are-you-installing-on): pick yours and follow its page. You can still build from source instead.
 
 Why Linux? Two safety features use the Linux kernel: the network guard keeps agents off your home network, and the agent fence keeps each agent in its own folder. Settings shows whether each one is working on your machine.
 

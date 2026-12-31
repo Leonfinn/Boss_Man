@@ -129,4 +129,24 @@ describe("pasting images", () => {
     expect(img.getAttribute("src")).toBe(`/api/ticket-images/${ID}`);
     expect(img.closest("a")?.getAttribute("href")).toBe(`/api/ticket-images/${ID}`);
   });
+
+  it("shows a plain error for an empty file without calling the server (BOS-4967)", async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    render(<Box />);
+    const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const empty = new File([], "empty.png", { type: "image/png" });
+    fireEvent.change(input, { target: { files: [empty] } });
+    expect((await screen.findByRole("alert")).textContent).toContain("empty.png is empty");
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("falls back to a plain error if the upload fails with an empty message (BOS-4967)", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ message: "" }), { status: 500, headers: { "content-type": "application/json" } })));
+    render(<Box />);
+    const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const file = new File([new Uint8Array([137, 80, 78, 71])], "shot.png", { type: "image/png" });
+    fireEvent.change(input, { target: { files: [file] } });
+    expect((await screen.findByRole("alert")).textContent).toBe("Couldn't attach that file. Try again.");
+  });
 });

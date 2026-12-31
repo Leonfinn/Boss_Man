@@ -1,0 +1,87 @@
+{
+  "/api/decisions": [
+    {
+      "id": "d-setup-unknown-folders",
+      "companyId": "c1",
+      "kind": "question",
+      "question": "\"Penpot over the network\" is live.\n\nWhy: Lets you open Penpot from your laptop on any network without starting a tunnel by hand each time you want to draw.\nIf you skip it: Nothing breaks; Penpot stays reachable only from the server, so you cannot open it from your laptop until you start a tunnel by hand.\nWhere: Step 1: Boss Man, in Settings;\nStep 2: The machine that runs Boss Man\n\nSteps:\n\n1. Open Settings → Server and runner and press Save.\n2. Restart Boss Man on the server host.\n\nBoss Man doesn't know this server's folders yet, so where a step needs one it says where to look it up (Settings → Server and runner → This server).",
+      "options": ["Done", "It partly worked"],
+      "recommendedOption": "Done",
+      "tier": "owner",
+      "createdAt": "2026-12-20T17:35:00.000Z",
+      "companyName": "Boss Man Co",
+      "agentName": "Bungle",
+      "blocks": [],
+      "about": [],
+      "projects": [],
+      "score": 10,
+      "parts": { "blocking": 0, "urgency": 0, "age": 0, "liveRun": 0 },
+      "reasons": [],
+      "ageReason": "",
+      "dueDate": null,
+      "context": {
+        "type": "owner_setup",
+        "ticketId": "t1",
+        "steps": ["Open Settings → Server and runner and press Save.", "Restart Boss Man on the server host."],
+        "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "id": "d-setup-ceo-override",
+      "companyId": "c1",
+      "kind": "question",
+      "question": "\"Restore from backup\" is live.\n\nWhy: Lets you restore the company from a backup file after an accidental delete.\nIf you skip it: Nothing breaks; the backup file stays on the server and you can restore it by hand.\n\nSteps:\n\n1. Open Settings → Server and runner → Backups and press Save.\n\nThe CEO let these steps past Boss Man's card check:\nStep 1 (R19): the vendor's docs were checked on 20 December and the screen matches.",
+      "options": ["Done", "It partly worked"],
+      "recommendedOption": "Done",
+      "tier": "owner",
+      "createdAt": "2026-12-20T17:45:00.000Z",
+      "companyName": "Boss Man Co",
+      "agentName": "Bungle",
+      "blocks": [],
+      "about": [],
+      "projects": [],
+      "score": 9,
+      "parts": { "blocking": 0, "urgency": 0, "age": 0, "liveRun": 0 },
+      "reasons": [],
+      "ageReason": "",
+      "dueDate": null,
+      "context": {
+        "type": "owner_setup",
+        "ticketId": "t2",
+        "steps": ["Open Settings → Server and runner → Backups and press Save."],
+        "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "id": "d-setup-shared",
+      "companyId": "c1",
+      "kind": "question",
+      "question": "\"Backup rotation\" and \"Backup pruning\" are live.\n\n\"Backup rotation\"\nWhy: Backups are written to the new folder and old ones are kept for a week.\nIf you skip it: Backups stay where they are and nothing about them changes.\n\n\"Backup pruning\"\nWhy: Old backup files are removed after the week is up, keeping the disk from filling.\nIf you skip it: Old backups stay on the disk until you remove them by hand.\n\nSteps for them all:\n\n1. Open Settings → Server and runner and press Save.\n\nBoss Man doesn't know this server's folders yet, so where a step needs one it says where to look it up (Settings → Server and runner → This server).\n\nThe CEO let these steps past Boss Man's card check:\nStep 1 (R19): the vendor's docs were checked on 20 December and the screen matches.",
+      "options": ["Done", "It partly worked"],
+      "recommendedOption": "Done",
+      "tier": "owner",
+      "createdAt": "2026-12-20T18:35:00.000Z",
+      "companyName": "Boss Man Co",
+      "agentName": "Bungle",
+      "blocks": [],
+      "about": [],
+      "projects": [],
+      "score": 8,
+      "parts": { "blocking": 0, "urgency": 0, "age": 0, "liveRun": 0 },
+      "reasons": [],
+      "ageReason": "",
+      "dueDate": null,
+      "context": {
+        "type": "owner_setup",
+        "ticketId": "t3",
+        "steps": ["Open Settings → Server and runner and press Save."],
+        "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    }
+  ],
+  "/api/decisions/tally": { "open": 3, "waiting": 0 },
+  "/api/decisions/advised": [],
+  "/api/decisions/with-team": [],
+  "/api/decisions/closed-notices": [],
+  "/api/decisions/answered": { "items": [], "next": null }
+}

@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { RunnerEvent } from "@boss-man/shared";
-import { oomKilledMessage, overMessage } from "../src/run-mem-guard.js";
+import { overMessage } from "../src/run-mem-guard.js";
 import { SessionManager } from "../src/session-manager.js";
 
 const fake = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-next-step-acp.mjs");
@@ -76,7 +76,7 @@ describe("an agent the container's OOM killer ends (BOS-4089)", () => {
       mcpUrl: "http://127.0.0.1:9/mcp",
       baseEnv: { PATH: process.env.PATH },
       adapterBins: { opencode: fake },
-      oomKills: () => oomKills,
+      memory: { peekPeak: () => null, takePeak: () => null, oomKillCount: () => oomKills, checkOomKill: () => oomKills, harnessKilled: () => false },
       resolveEnv: async () => ({ DUMP: path.join(mkdtempSync(path.join(tmpdir(), "bm-oom-")), "calls.jsonl"), FAKE_STEER: "none", FAKE_TOOL_MS: "0" }),
       emit: (e) => {
         events.push(e);
@@ -97,11 +97,11 @@ describe("an agent the container's OOM killer ends (BOS-4089)", () => {
     return (events.find((e) => e.type === "run.ended") as { error?: string }).error;
   }
 
-  it("ends the run with the plain out-of-memory reason when the OOM count rose", async () => {
-    expect(await killedRun(true)).toBe(oomKilledMessage);
+  it("ends the run with the plain out-of-memory reason and signal when the OOM count rose (BOS-4089 & BOS-4036)", async () => {
+    expect(await killedRun(true)).toBe("The agent process was killed for memory (killed by SIGKILL).");
   }, 15_000);
 
-  it("keeps the old reason for a SIGKILL that wasn't the OOM killer", async () => {
-    expect(await killedRun(false)).toMatch(/^The agent process exited \(code null\)/);
+  it("names the signal for a SIGKILL that wasn't the OOM killer (BOS-4036)", async () => {
+    expect(await killedRun(false)).toBe("The agent process exited (killed by SIGKILL).");
   }, 15_000);
 });

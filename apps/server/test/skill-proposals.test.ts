@@ -25,7 +25,8 @@ afterEach(async () => {
 });
 
 const b64 = (s: string) => Buffer.from(s).toString("base64");
-const md = (extra = "") => `---\nname: tidy\ndescription: Tidies notes.\n---\n${extra}`;
+// BOS-3613: a skill with no instructions is refused, so the default draft has a line of them.
+const md = (extra = "Tidy the notes.\n") =>`---\nname: tidy\ndescription: Tidies notes.\n---\n${extra}`;
 
 // A fake GitHub repo "acme/kit" with one skill; `repo.files` can change between calls.
 const repo = { commit: "1".repeat(40), files: { "tidy/SKILL.md": md("Steps."), "tidy/notes.md": "n" } as Record<string, string> };
@@ -291,6 +292,9 @@ describe("review", () => {
     expect((await c.svc.get(c.company.id, p.id)).status).toBe("in_review");
     const done = await c.svc.recordVerdict(c.company.id, c.reviewer.id, p.id, v);
     expect(done).toMatchObject({ status: "awaiting_owner", verdict: "advise_against", reviewedBundleHash: p.bundleHash });
+    const [advised] = await openDecision(c);
+    expect(advised).toMatchObject({ recommendedOption: SKILL_REJECT });
+    expect(advised!.recommendedWhy).toBe("the Security Reviewer advises against it: Runs remote code.");
     // BOS-304: the verdict ends the review, so the review task closes itself as done, with the verdict as its note.
     const [closed] = await c.db.select().from(tickets).where(eq(tickets.id, p.reviewTicketId!));
     expect(closed).toMatchObject({ systemState: "done", outcome: "completed" });
@@ -346,6 +350,7 @@ describe("decision and install", () => {
     await review(c, p, "recommend");
     const [d] = await openDecision(c);
     expect(d).toMatchObject({ recommendedOption: SKILL_ADD });
+    expect(d!.recommendedWhy).toBe("the Security Reviewer recommends it");
     expect(d!.question).toContain("Security review: recommend");
     expect(await c.db.select().from(skills)).toHaveLength(0);
     const r = await c.decisions.answer(d!.id, SKILL_ADD, { by: "leon" });
@@ -763,7 +768,8 @@ describe("BOS-89 blockers", () => {
     // The CEO's and reviewer's code reaches the library only through save (called by the install step).
     const proposals = readFileSync(join(dir, "services/skill-proposals.ts"), "utf8");
     const mcp = readFileSync(join(dir, "mcp.ts"), "utf8");
-    expect([...proposals.matchAll(/skillsSvc\.(\w+)/g)].map((m) => m[1]).filter((m) => !["readGitHub", "fetchBytes", "save", "give"].includes(m!))).toEqual([]);
+    // removalPlan (BOS-3819) only reads: it lists what the owner would be asked about; the removal runs on the owner's press (decisions.ts).
+    expect([...proposals.matchAll(/skillsSvc\.(\w+)/g)].map((m) => m[1]).filter((m) => !["readGitHub", "fetchBytes", "save", "give", "removalPlan"].includes(m!))).toEqual([]);
     expect([...mcp.matchAll(/\bskills\.(write|upload|fromLink|copyFrom|remove|save|setHolders|refresh\w*)\(/g)]).toEqual([]);
   });
 });

@@ -7,6 +7,8 @@ export type WeekRow = {
   id: string;
   createdAt: Date;
   pushedAt: Date | null;
+  /** BOS-3724: the latest push attempt on this row, so a failed reminder is dated by when it was tried, not when the row was made. */
+  pushAttemptedAt: Date | null;
   demotedBy: string | null;
   pushError: string | null;
   agentId: string | null;
@@ -55,6 +57,7 @@ export function summarizeWeek(rows: WeekRow[], timeZone: string, now: Date): Wee
   // not state: a local of one call, gone when it returns
   const agents = new Map<string, { agentId: string; name: string; notices: number; pushed: number }>();
   let last: WeekRow | null = null;
+  const failedAt = (r: WeekRow) => r.pushAttemptedAt ?? r.createdAt;
   for (const r of rows) {
     const c = byDay.get(dayIn(timeZone, r.createdAt));
     if (!c) continue;
@@ -71,13 +74,13 @@ export function summarizeWeek(rows: WeekRow[], timeZone: string, now: Date): Wee
       if (r.pushedAt) a.pushed++;
       agents.set(r.agentId, a);
     }
-    if (r.pushError && (!last || r.createdAt > last.createdAt)) last = r;
+    if (r.pushError && (!last || failedAt(r) > failedAt(last))) last = r;
   }
   return {
     timeZone,
     days: keys.map((day) => ({ day, ...byDay.get(day)! })),
     totals,
     topAgents: [...agents.values()].sort((a, b) => b.notices - a.notices || a.name.localeCompare(b.name)).slice(0, 5),
-    lastFailure: last ? { id: last.id, at: last.createdAt.toISOString(), error: last.pushError!, link: last.link, title: last.title } : null,
+    lastFailure: last ? { id: last.id, at: failedAt(last).toISOString(), error: last.pushError!, link: last.link, title: last.title } : null,
   };
 }

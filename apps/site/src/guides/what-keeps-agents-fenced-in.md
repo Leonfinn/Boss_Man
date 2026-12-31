@@ -40,6 +40,8 @@ An agent **cannot reach**:
 - the runner's own key and your company's git login
 - other runs' temporary folders, and the shared temporary folder (`/tmp`)
 
+On a Google model, the agent's commands also can't open the run's copy of your Google sign-in. [Who can read this sign-in](/guides/agents-and-models#google-ai-subscription-antigravity) says what is left open, and what changes with the fence off.
+
 When the fence refuses something, the agent sees "Permission denied", and Boss Man writes it to the permission log. The fence never asks you anything and does not change which permission cards you get. Permission cards are a separate check: see [Permissions: who is asked first](/guides/permissions).
 
 ### Where to see it
@@ -48,9 +50,9 @@ Open **Settings → Permissions** and find **Agent fence**. A line says how well
 
 - "This host fences agents fully": every protection is on.
 - "This host fences agents partly", with what is not covered.
-- "This host can't fence agents": see [If a lock can't be proven](#if-a-lock-can-t-be-proven) below.
+- "The agent fence isn't working on this machine": see [If a lock can't be proven](#if-a-lock-can-t-be-proven) below.
 
-The **Fence** setting below it starts on **Watch** for a new company: agents run inside the fence, and every refusal is logged. **Off** runs agents without the fence, and then they can read the runner's key and your company's git login. A stricter **Enforce** setting is listed but not available yet.
+The **Fence** setting below it starts on **Watch** for a new company: agents run inside the fence, and every refusal is logged. **Off** runs agents without the fence, and then they can read the runner's key and your company's git login. If you signed in with ChatGPT, the runner removes that sign-in before anything works outside the fence, so you are signed out. A stricter **Enforce** setting is listed but not available yet.
 
 ## The network guard: agents stay off your home network
 
@@ -82,23 +84,28 @@ Sometimes agents need a service at home, such as a design tool. Boss Man opens e
 
 ## If a lock can't be proven
 
-The runner tests both locks each time it starts. If either one can't be proven on your machine, Boss Man holds agent work: no task starts. Chat with the CEO still works, because it cannot run commands or touch files.
+The runner tests both locks each time it starts. If either one can't be proven on your machine, Boss Man holds agent work: no task starts. Chat with the CEO still works, because there the CEO is limited to Boss Man's own tools. If the fence is the missing lock, your next chat also signs you out of ChatGPT, if you signed in with it.
 
 A card on **Decisions** asks what to do:
 
-- **Keep agents stopped** (recommended): fix the machine first, then restart the runner.
-- **Run agents without the fence**, or **Run agents without the network guard**: agents work, without that lock.
+- **Keep agents stopped** (recommended): no task starts. For the fence, choose this if you will update this machine's system or move Boss Man to another machine, then restart the runner so it checks the fence again. For the network guard, Boss Man keeps checking it by itself.
+- **Run agents without the fence**, or **Run agents without the network guard**: tasks can start, without that lock.
 
-Your choice is kept for this machine. A new machine or kernel asks again.
+After you choose, **Settings → Server and runner → Runner** still shows what you chose and has a button to change it: **Run agents without the fence** or **Run agents without the network guard** to start tasks, or **Stop agents** to stop new ones. Tasks already running carry on until they finish.
+
+If both locks are missing, tasks start only if you choose to run without both.
+
+If this machine's system or Docker is updated, Boss Man may stop agents and ask again.
 
 ## Which machines give the full fence
 
-Both locks need Linux. The agent fence needs a Linux kernel that has a feature called Landlock, which limits what files a program can touch (version 5.19 or newer). A kernel of 6.12 or newer gives the full fence. On older kernels, one run can still send signals to another run's programs, and some kernels also miss a few file limits.
+Both locks need Linux. The agent fence needs a Linux kernel that has a feature called Landlock, which limits what files a program can touch (version 5.19 or newer). A kernel of 6.12 or newer gives the full fence. On older kernels, one run can still send signals to another run's programs, and some kernels also miss a few file limits. A new enough version number is not enough on its own, because some systems are built without Landlock.
 
 | Machine | Agent fence | Network guard |
 |---|---|---|
-| 64-bit Linux, on a VM or on bare metal, kernel 6.12 or newer | full | yes |
-| 64-bit Linux, kernel 5.19 to 6.11 | partly | yes |
+| 64-bit Linux, on a VM or on bare metal, kernel 6.12 or newer with Landlock | full | yes |
+| 64-bit Linux, kernel 5.19 to 6.11 with Landlock | partly | yes |
+| 64-bit Raspberry Pi OS ([see below](#64-bit-raspberry-pi-os)) | none | not checked yet |
 | TrueNAS SCALE, or a Proxmox virtual machine | if its kernel has it (see above) | yes |
 | Docker Desktop on a Mac with Apple silicon (preview) | yes | not proven yet |
 | Docker Desktop on Windows (preview) | not tested yet | not proven yet |
@@ -107,6 +114,32 @@ Both locks need Linux. The agent fence needs a Linux kernel that has a feature c
 
 To check your own machine, look at **Settings → Permissions → Agent fence** after the runner has started. For the full platform list, see [Which platforms work](/guides/install-boss-man#which-platforms-work).
 
+### Check a machine before you install
+
+Run this in a terminal on a Linux machine:
+
+```
+cat /sys/kernel/security/lsm
+```
+
+The list it prints should include `landlock`. If it doesn't, this machine has no agent fence. Once Docker is installed, run this too:
+
+```
+docker version >/dev/null && docker info --format '{{.MemoryLimit}}'
+```
+
+It should print `true`. If it prints `false`, the memory limits Boss Man sets do not work on this machine.
+
+### 64-bit Raspberry Pi OS
+
+This was seen on a Raspberry Pi 4 with Debian 13 and the Raspberry Pi kernel 6.18, on 26 and 28 December 2026. Boss Man installs and starts there, but two protections are missing.
+
+- **No agent fence.** The kernel is new enough, but it is built without Landlock. Boss Man holds agent work until you choose on **Decisions**: keep agents stopped, or run them without the fence. Without the fence an agent can read the runner's key and your company's git login.
+- **No memory limits.** The system starts with them turned off, so Docker ignores every memory limit Boss Man sets. An agent or a check can use all the machine's memory, and then an agent or Boss Man itself may stop. Boss Man also stops a single agent that uses too much memory. With no limit to go by, it steps in only at 12 GB, so on a machine with less memory than that it never does.
+- **The runner keeps restarting on version 0.1.0-beta.7.** Boss Man replaces it about every 10 minutes, which can interrupt agents.
+
+For the fence and the limits, use a machine that passes both checks above. We have not tried another system on a Raspberry Pi, or a way to turn these two on.
+
 ## What the locks don't cover
 
-The locks limit where an agent can go. They don't judge what it does there. An agent with a git token can still push to that repository, and an agent with an API key can still spend on it. Those are covered by reviews, permission cards and spending limits. See [Permissions: who is asked first](/guides/permissions), [Reviews and the merge queue](/guides/reviews-and-merge-queue) and [What agents cost](/guides/what-agents-cost). For a wider look at the risks, see [What can go wrong with AI agent teams](/what-can-go-wrong).
+The locks limit where an agent can go. They don't judge what it does there. An agent with an API key can still spend on it, an agent can still ask to publish something, and its work can still be wrong. Those are covered by spending limits, permission cards and reviews. See [Permissions: who is asked first](/guides/permissions), [Reviews and the merge queue](/guides/reviews-and-merge-queue) and [What agents cost](/guides/what-agents-cost). For a wider look at the risks, see [What can go wrong with AI agent teams](/what-can-go-wrong).

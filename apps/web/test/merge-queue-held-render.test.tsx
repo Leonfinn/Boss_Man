@@ -101,7 +101,7 @@ const rows = [
   },
 ];
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<Waiting rows={rows} />)}</main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<Waiting rows={rows} />)}</main></body></html>`;
 
 /** What the owner sees in each row, read from the rendered page. */
 const read = () =>
@@ -136,6 +136,7 @@ describe.skipIf(!browser)("merge queue held rows in a real browser (BOS-1078)", 
       const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
       try {
         await page.setContent(html, { waitUntil: "load" });
+        expect(await page.evaluate(() => window.innerWidth)).toBe(d.viewport.width);
         const got = await page.evaluate(read);
         expect(got).toHaveLength(3);
         const [sign, hold, signedHold] = got as [(typeof got)[0], (typeof got)[0], (typeof got)[0]];

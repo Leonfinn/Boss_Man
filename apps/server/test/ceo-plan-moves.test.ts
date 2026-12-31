@@ -137,9 +137,24 @@ describe("the plan's deadline card in any open state (BOS-1509)", () => {
     await c.sweeps.run();
     await c.sweeps.run();
     const cards = await c.db.select().from(decisions);
-    expect(cards.map((d) => d.question).filter((q) => q.includes("had a deadline of"))).toHaveLength(2);
+    const planCards = cards.filter((d) => d.question.includes("had a deadline of"));
+    expect(planCards).toHaveLength(2);
+    for (const d of planCards) {
+      expect(d.recommendedOption).toBe("Got it");
+      expect(d.recommendedWhy).toMatch(/^the safe choice\. "Work [0-9a-f]{4}" stays as it is for now; work elsewhere carries on$/);
+    }
     expect((await c.row(blocked.id)).ceoPlanAlertedAt).not.toBeNull();
     expect((await c.row(fresh.id)).ceoPlanAlertedAt).toBeNull();
+  });
+
+  it("keeps the end of the deadline Why line with a long ticket title (BOS-3855)", async () => {
+    const c = await setup();
+    const t = await c.ticket({ title: "A very long ticket title that keeps going ".repeat(4).trim().slice(0, 150) });
+    await c.plan(t.id, { systemState: "blocked", ceoPlanDeadline: new Date(Date.now() - 2 * HOUR) });
+    await c.sweeps.run();
+    const card = (await c.db.select().from(decisions)).find((d) => d.question.includes("had a deadline of"));
+    expect(card!.recommendedWhy!.length).toBeLessThanOrEqual(160);
+    expect(card!.recommendedWhy).toMatch(/work elsewhere carries on$/);
   });
 });
 

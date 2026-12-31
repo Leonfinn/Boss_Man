@@ -1,10 +1,13 @@
 // The model list without a chat message: session/new only, no prompt.
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { RunnerEvent } from "@boss-man/shared";
 import { startCanaryModel } from "../src/canary.js";
 import { probeModels } from "../src/models-probe.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { SessionManager, withoutGitCredentials } from "../src/session-manager.js";
 import { claudeAdapterBin } from "./claude-adapter.js";
 
@@ -45,10 +48,17 @@ describe("models.probe", () => {
   it("starts OpenCode with a run's settings, so its hosted provider's models aren't listed", async () => {
     const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-env.mjs");
     const granted = JSON.stringify({ provider: { ollama: { options: { baseURL: "http://192.168.1.2:11434/v1" } } } });
-    const err = await probeModels("opencode", { OPENCODE_CONFIG_CONTENT: granted }, { adapterBin: bin, timeoutMs: 10_000 }).catch((e: Error) => e);
-    const config = JSON.parse(String((err as Error).message).split("config=")[1]!);
-    expect(config.disabled_providers).toEqual(["opencode"]);
-    expect(config.provider.ollama.options.baseURL).toBe("http://192.168.1.2:11434/v1");
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-models-env-"));
+    const out = path.join(dir, "config.json");
+    try {
+      await probeModels("opencode", { OPENCODE_CONFIG_CONTENT: granted, FAKE_ENV_OUT: out }, { adapterBin: bin, timeoutMs: 10_000 }).catch(() => undefined);
+      const config = JSON.parse(readFileSync(out, "utf8"));
+      expect(config.disabled_providers).toEqual(["opencode"]);
+      expect(config.provider.ollama.options.baseURL).toBe("http://192.168.1.2:11434/v1");
+      expect(config.permission.bash).toBe("deny");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("withholds the git credential from a probe too, in any form git reads it (BOS-322)", async () => {
@@ -83,6 +93,28 @@ describe("models.probe", () => {
     const crash = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-crash.mjs");
     await expect(probeModels("opencode", {}, { adapterBin: crash, timeoutMs: 10_000 })).rejects.toThrow(/exited \(code 1\)\. EACCES: permission denied, mkdir/);
   });
+
+  it("reports GPT-6.3 Astra from the real Codex bundled catalogue without inference", async () => {
+    const model = await startCanaryModel();
+    const home = mkdtempSync(path.join(tmpdir(), "bm-codex-models-"));
+    try {
+      const models = await probeModels(
+        "codex",
+        {
+          CODEX_HOME: home,
+          OPENAI_API_KEY: "not-a-real-credential",
+          CODEX_CONFIG: JSON.stringify({ model_provider: "catalogue", model_providers: { catalogue: { name: "catalogue", base_url: `${model.url}/v1`, wire_api: "responses", env_key: "OPENAI_API_KEY", requires_openai_auth: false } } }),
+        },
+        { baseEnv: { PATH: process.env.PATH }, programLaunch: null, timeoutMs: 120_000 },
+      );
+      expect(models.some((choice) => choice.value === "gpt-6.3-astra")).toBe(true);
+      expect(model.requests()).toBe(0);
+    } finally {
+      await model.close();
+      // Codex can still be unpacking bundled skills while the probe's process group stops.
+      await retryRemoveFolder(home);
+    }
+  }, 150_000);
 
   it.skipIf(!realClaudeAdapter)("against the real claude-agent-acp, lists models and makes no model request", async () => {
     const model = await startCanaryModel();

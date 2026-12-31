@@ -2,15 +2,15 @@
 // waited 7 hours for a reply. These tests replay that pattern on the server: a chat run the runner never starts,
 // the never-started sweep ending it, then the runner's late "cancelled" answer to the sweep's stop.
 import { randomBytes } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import WebSocket from "ws";
 import { PROTOCOL_VERSION, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { runnerIngestWaiting } from "../src/routes/runner-socket.js";
 import { openPglite } from "../src/db/client.js";
-import { runners, runs, wakes } from "../src/db/schema.js";
-import { START_RETRY_NOTE, chatRetryDelayMs } from "../src/services/chat.js";
+import { ownerChatMessages, runners, runs, wakes } from "../src/db/schema.js";
+import { CHAT_RETRY_GIVE_UP_MS, START_RETRY_NOTE, SILENCE_MARK, chatRetryDelayMs } from "../src/services/chat.js";
 import { neverStartedTries } from "../src/services/sweeps.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 
@@ -53,8 +53,10 @@ async function setup(opts: { listen?: boolean } = {}) {
   const advance = (ms: number) => (offset += ms);
   const sweep = async () => (await req("POST", "/api/sweep")).json() as { neverStartedRuns: number };
   const chat = async () => (await req("GET", `/api/companies/${company.id}/chat`)).json().items as Array<{ role: string; text: string }>;
+  // BOS-3659: the 180 s silence lines are a separate kind of line; these tests count the "couldn't start" line only.
+  const startLines = async () => (await chat()).filter((m) => m.role === "system" && !m.text.startsWith(SILENCE_MARK));
   const chatStarts = () => sent.filter((c): c is Start => c.type === "run.start" && !!c.boardToolsOnly);
-  return { ...built, db, req, company, ceo, reg, sent, connect, emit, advance, sweep, chat, chatStarts, clock };
+  return { ...built, db, req, company, ceo, reg, sent, connect, emit, advance, sweep, chat, startLines, chatStarts, clock };
 }
 
 describe("a chat run that never starts (BOS-4404)", () => {
@@ -91,12 +93,30 @@ describe("a chat run that never starts (BOS-4404)", () => {
     expect(retries).toHaveLength(answered.size);
     expect(retries.filter((w) => w.note?.includes("the earlier start never began"))).toEqual([]);
     // One line in the chat, updated with each failure, saying when the next try is.
-    const lines = (await c.chat()).filter((m) => m.role === "system");
+    const lines = await c.startLines();
     expect(lines).toHaveLength(1);
     expect(lines[0]!.text).toMatch(/^CEO couldn't start \(.+\)\. Boss Man is trying again at \d\d:\d\d UTC; your message is kept\. Tries so far: \d\./);
     // The owner is flagged once, on the second failure in a row.
     const feed = (await c.req("GET", "/api/notifications")).json().items as Array<{ level: string; title: string }>;
     expect(feed.filter((n) => n.title === "CEO couldn't start to answer your chat message")).toMatchObject([{ level: "flag" }]);
+    // 20 rounds of tick and sweep are slow work, past the 30 s default on a slow machine; this limit still catches a hang.
+  }, 120_000);
+
+  it("leaves the give-up line for the owner's phone, and not the 'trying again' one (BOS-3866)", async () => {
+    const c = await setup();
+    c.connect();
+    c.advance(11 * MIN);
+    await c.db.delete(wakes);
+    await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "Status?" });
+    const lines = async () => (await c.db.select({ text: ownerChatMessages.text, handled: ownerChatMessages.pushHandledAt }).from(ownerChatMessages).where(eq(ownerChatMessages.role, "system"))).filter((m) => !m.text.startsWith(SILENCE_MARK));
+    await c.scheduler.tick();
+    c.advance(4 * MIN);
+    expect((await c.sweep()).neverStartedRuns).toBe(1);
+    expect(await lines()).toEqual([{ text: expect.stringContaining("trying again"), handled: expect.any(Date) }]);
+    await c.scheduler.tick();
+    c.advance(CHAT_RETRY_GIVE_UP_MS);
+    expect((await c.sweep()).neverStartedRuns).toBe(1);
+    expect(await lines()).toEqual([{ text: expect.stringContaining("Boss Man has stopped trying"), handled: null }]);
   });
 
   it("a new owner message ends the back-off at once", async () => {
@@ -118,6 +138,33 @@ describe("a chat run that never starts (BOS-4404)", () => {
     await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "Are you there?" });
     await c.scheduler.tick();
     expect(c.chatStarts()).toHaveLength(held + 1);
+  });
+
+  it("BOS-3659: a message sent while an earlier one was being answered backs off like any other", async () => {
+    const c = await setup();
+    c.connect();
+    c.advance(11 * MIN);
+    await c.db.delete(wakes);
+    // Chat rows are stamped by the database, runs by the app clock: one clock in production, 11 minutes apart here.
+    const onAppClock = (text: string) => c.db.update(ownerChatMessages).set({ createdAt: c.clock() }).where(eq(ownerChatMessages.text, text));
+    await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "Status?" });
+    await onAppClock("Status?");
+    await c.scheduler.tick();
+    const first = c.chatStarts()[0]!;
+    c.advance(MIN);
+    await c.req("POST", `/api/companies/${c.company.id}/chat`, { text: "And the merges?" });
+    await onAppClock("And the merges?");
+    await c.emit({ type: "run.update", runId: first.runId, update: { kind: "agent_message", text: "All fine." } });
+    c.advance(MIN);
+    // The reply is saved after the event returns.
+    await vi.waitFor(async () => expect(await c.db.update(ownerChatMessages).set({ createdAt: c.clock() }).where(eq(ownerChatMessages.role, "assistant")).returning()).toHaveLength(1), { timeout: 10_000 });
+    await c.emit({ type: "run.ended", runId: first.runId, stopReason: "end_turn", error: null });
+    for (let i = 0; i < 2; i++) {
+      await c.scheduler.tick();
+      c.advance(4 * MIN);
+      expect((await c.sweep()).neverStartedRuns).toBe(1);
+    }
+    expect((await c.db.select().from(wakes).where(eq(wakes.status, "deferred"))).map((w) => w.note)).toEqual([START_RETRY_NOTE]);
   });
 
   it("backs off at once, 5, 15, then every 30 minutes; the retry count is read anywhere in a wake's note", () => {
@@ -152,7 +199,7 @@ describe("a run the runner says is still setting up (BOS-4404)", () => {
     expect((await c.sweep()).neverStartedRuns).toBe(1);
     const [ended] = await c.db.select({ outcome: runs.outcome, setupStep: runs.setupStep }).from(runs).where(eq(runs.id, run!.id));
     expect(ended).toEqual({ outcome: "lost: never started (last step: session open)", setupStep: "session open" });
-    const lines = (await c.chat()).filter((m) => m.role === "system");
+    const lines = await c.startLines();
     expect(lines).toHaveLength(1);
     expect(lines[0]!.text).toContain("last step: session open");
   });

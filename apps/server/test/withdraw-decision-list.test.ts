@@ -55,7 +55,7 @@ const idOf = (t: string) => /Decision ([0-9a-f-]{36})/.exec(t)?.[1]!;
 const TRIED = "Read the ticket and its branch; nothing here can be settled without a person";
 async function ask(as: string, question: string, args: Record<string, unknown> = {}) {
   const c = await ctx.mcp(as);
-  return c.callTool({ name: "raise_decision", arguments: { question, options: ["Publish it", "Hold it back"], recommended: "Publish it", triedFirst: TRIED, ...args } });
+  return c.callTool({ name: "raise_decision", arguments: { question, options: ["Publish it", "Hold it back"], recommended: "Publish it", recommendedWhy: "publishing is what was asked for; holding back changes nothing", triedFirst: TRIED, ...args } });
 }
 async function list(as: string) {
   const c = await ctx.mcp(as);
@@ -128,12 +128,11 @@ describe("withdraw_decision action list (BOS-3182)", () => {
 
 describe("myOpenCardsText", () => {
   const at = new Date("2026-12-01T09:00:00Z");
-  const card = (id: string, over: Partial<MyOpenCard> = {}): MyOpenCard => ({ id, question: "Publish the report?", tier: "owner", createdAt: new Date("2026-12-01T08:30:00Z"), context: {}, ref: "BOS-7", ticketTitle: "Export", plan: false, forAgentId: null, recheck: null, ...over });
+  const card = (id: string, over: Partial<MyOpenCard> = {}): MyOpenCard => ({ id, question: "Publish the report?", tier: "owner", createdAt: new Date("2026-12-01T08:30:00Z"), context: {}, ref: "BOS-7", ticketTitle: "Export", plan: false, forAgentId: null, ...over });
 
-  it("one line per card, with the re-check and plan-approver cases", () => {
-    const said = myOpenCardsText([card("a"), card("b", { plan: true, tier: "ceo", forAgentId: "x" }), card("c", { recheck: "author" })], at);
+  it("one line per card, with the plan-approver case", () => {
+    const said = myOpenCardsText([card("a"), card("b", { plan: true, tier: "ceo", forAgentId: "x" })], at);
     expect(said).toContain('- a: question card about BOS-7 "Export": "Publish the report?" (30 minutes old, on the owner\'s queue)');
     expect(said).toContain("plan card about BOS-7 \"Export\": \"Publish the report?\" (30 minutes old, with the plan approver)");
-    expect(said).toContain("being re-checked: confirm or withdraw it");
   });
 });

@@ -31,6 +31,13 @@ export type GithubWriteKind = (typeof GITHUB_WRITE_KINDS)[number];
 export const GITHUB_TOKEN_NAMES = ["GIT_CI_TOKEN", "GIT_TOKEN"] as const;
 export type GithubTokenName = (typeof GITHUB_TOKEN_NAMES)[number];
 
+/** BOS-4598: a write dropped while it still waited for its turn, so nothing was sent to GitHub. */
+export class GithubWriteCancelled extends Error {
+  constructor() {
+    super("Cancelled while waiting for GitHub write budget.");
+  }
+}
+
 export type GithubWriteWait = {
   /** Epoch ms when the next slot for this queued write opens. */
   nextSlotAt: number;
@@ -685,7 +692,7 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
      */
     run<T>(input: { kind: GithubWriteKind; token: GithubTokenName; companyId?: string; projectId?: string; repo?: string; cap?: number; onWait?: (wait: GithubWriteWait | null) => void; signal?: AbortSignal }, fn: () => Promise<T>): Promise<T> {
       if (input.signal?.aborted) {
-        return Promise.reject(new Error("Cancelled while waiting for GitHub write budget."));
+        return Promise.reject(new GithubWriteCancelled());
       }
       const b = getBucket(input.token, input.companyId);
       return new Promise<T>((resolve, reject) => {
@@ -718,7 +725,7 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
               clearTimer(b.timer);
               b.timer = null;
             }
-            reject(new Error("Cancelled while waiting for GitHub write budget."));
+            reject(new GithubWriteCancelled());
           };
           item.onAbort = onAbort;
           input.signal.addEventListener("abort", onAbort, { once: true });

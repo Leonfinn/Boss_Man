@@ -5,9 +5,9 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { decisions, githubAlertTickets, wakes } from "../src/db/schema.js";
 import { releasedCommitOf } from "../src/services/go-live-card.js";
-import { securityAlertChanged, STALE_REASON } from "../src/services/stale-requests.js";
 
-// BOS-2085 (R54): a security alert opening or closing sends every open go-live card back for a re-check.
+// BOS-2085 (R54): a go-live card shows the high or critical repo security alerts open right now. BOS-3682: an alert
+// opening or closing no longer sends the card back for a re-check; that live line is how the owner sees it.
 const SHA = "1c8d92271c8d92271c8d92271c8d92271c8d9227";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -66,29 +66,15 @@ describe("the go-live card's open-alerts line", () => {
   });
 });
 
-describe("securityAlertChanged", () => {
-  it("re-checks every open go-live card, not other cards, and wakes the author once", async () => {
+describe("a go-live card keeps the commit it releases (BOS-2085)", () => {
+  // BOS-3682: an alert opening or closing no longer hides go-live cards for a re-check or wakes their author; the card's
+  // own open-alerts line (above) is read on every view, so the owner sees the alert on the card itself.
+  it("stores goLive and the released commit on the card", async () => {
     const c = (ctx = await setup());
-    const raise = (question: string, extra: Record<string, unknown> = {}) =>
-      c.decisions.raise({ companyId: c.company.id, agentId: c.worker.id, question, options: ["Yes", "No"], recommended: "Yes", triedFirst: "Looked", ...extra });
-    const live = await raise("Tag the release?", { goLive: true, releasesCommit: SHA });
-    const liveToo = await raise("Publish the site?", { goLive: true });
-    const plain = await raise("Which colour?");
-
+    const live = await c.decisions.raise({ companyId: c.company.id, agentId: c.worker.id, question: "Tag the release?", options: ["Yes", "No"], recommended: "Yes", triedFirst: "Looked", goLive: true, releasesCommit: SHA });
     const [row] = await c.db.select().from(decisions).where(eq(decisions.id, live.id));
     expect(row!.context).toMatchObject({ goLive: true, releasesCommit: SHA });
-
-    const r = await securityAlertChanged(c.db, { companyId: c.company.id, change: "opened", alert: "Dependabot high alert #7 on example/repo, body-parser", wake: (w) => c.scheduler.notify(w.agentId, w as { ticketId: string; reason: string; note: string }) });
-    expect(r.flaggedDecisions.sort()).toEqual([live.id, liveToo.id].sort());
-    const [after] = await c.db.select().from(decisions).where(eq(decisions.id, live.id));
-    expect(after!.staleReason).toMatch(/security alert opened.*body-parser/);
-    expect(after!.recheckStage).toBe("author");
-    const [other] = await c.db.select().from(decisions).where(eq(decisions.id, plain.id));
-    expect(other!.staleAt).toBeNull();
-    expect(await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.worker.id), eq(wakes.reason, STALE_REASON)))).toHaveLength(1);
-
-    // A second alert while both are already in re-check flags nothing more.
-    const again = await securityAlertChanged(c.db, { companyId: c.company.id, change: "closed", alert: "alert #7" });
-    expect(again.flaggedDecisions).toEqual([]);
+    expect(row).toMatchObject({ staleAt: null, recheckStage: null });
+    expect(await c.db.select().from(wakes).where(and(eq(wakes.agentId, c.worker.id), eq(wakes.reason, "checking an old card")))).toHaveLength(0);
   });
 });

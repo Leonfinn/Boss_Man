@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, it } from "vitest";
 import { API, launch, startVite, stubApi } from "./real-page";
 
-// BOS-1825: the Decisions page's "Left your list recently" rows and re-check strips on a phone, in a real
+// BOS-1825: the Decisions page's "Left your list recently" rows on a phone, in a real
 // browser. Each row stacks (title, then time and reason, then link); the time and the link stay on one line;
 // a long title is cut to 2 lines; no part is a thin column. Waits are on elements, never fixed sleeps.
 // Skipped, not failed, where no browser or Vite is installed (the runner and CI have both).
@@ -15,13 +15,6 @@ afterAll(async () => {
 
 const now = Date.now();
 const longTitle = "Deploy Boss Man 7704a0c6 -> d969ab7c? 113 files changed, 1 database migration, runner code changed, and the deployer script was updated as well, so please confirm before it goes out tonight. " + Array.from({ length: 12 }, (_, i) => `Included ticket BOS-${1900 + i}: a made-up change that is part of this update.`).join(" ");
-const recheck = {
-  id: "d-recheck", companyId: "c1", kind: "choice", question: "Sign off the BOS-1820 plan?", options: ["Yes", "No"], recommendedOption: "Yes", tier: "owner",
-  createdAt: new Date(now - 3_600_000).toISOString(), companyName: "Boss Man Co", agentName: "CEO", blocks: [], about: [], projects: [], score: 10,
-  parts: { blocking: 0, urgency: 0, age: 0, liveRun: 0 }, reasons: [], ageReason: "", dueDate: null,
-  staleAt: new Date(now - 600_000).toISOString(), staleReason: "the owner answered a related card", waiting: "Being re-checked by CEO",
-  rechecking: { by: "CEO", stage: "author", backBy: new Date(now + 3_000_000).toISOString(), hidden: true },
-};
 const notice = (id: string, question: string, withNewer: boolean) => ({
   id, companyId: "c1", question, context: {},
   notice: {
@@ -32,8 +25,8 @@ const notice = (id: string, question: string, withNewer: boolean) => ({
 });
 const api = {
   ...API,
-  "/api/decisions": [recheck],
-  "/api/decisions/tally": { open: 0, waiting: 1 },
+  "/api/decisions": [],
+  "/api/decisions/tally": { open: 0, waiting: 0 },
   "/api/decisions/closed-notices": [notice("n1", longTitle, true), notice("n2", "Short card", false)],
 };
 
@@ -52,12 +45,11 @@ describe.skipIf(!browser || !server)("BOS-1825 narrow rows on the Decisions page
         await stubApi(page, api);
         await page.goto(`${server!.resolvedUrls.local[0]}#/decisions`, { waitUntil: "networkidle" });
         await page.waitForSelector("[data-testid=left-your-list] li", { timeout: 15_000 });
-        await page.waitForSelector("[data-testid=recheck-lines] li", { timeout: 15_000 });
         const dir = process.env.BOSSMAN_SCRATCH;
         if (dir) await page.screenshot({ path: `${dir}/bos-1825-${s.name}.png`, fullPage: true });
         const m = await page.evaluate(() => {
           const box = (e: Element) => { const r = e.getBoundingClientRect(); return { w: r.width, h: r.height, top: r.top }; };
-          const rows = [...document.querySelectorAll("[data-testid=left-your-list] li, [data-testid=recheck-lines] li")];
+          const rows = [...document.querySelectorAll("[data-testid=left-your-list] li")];
           return {
             sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth,
             rows: rows.map((li) => ({

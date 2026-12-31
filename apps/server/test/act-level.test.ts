@@ -180,7 +180,8 @@ describe("act level: settling a card (BOS-339)", () => {
     __setActLevelUnlockedForTests(true);
     await ctx.forceMode("act");
     const push = await ctx.ask("git push origin HEAD:main", { fenced: true });
-    const secret = await ctx.ask("rm -rf /tmp/bm-x && env", { fenced: true });
+    // Not `env`: a command that prints environment values is refused before any card (BOS-4569).
+    const secret = await ctx.ask("rm -rf /tmp/bm-x && cat ~/.netrc", { fenced: true });
     expect((await reload(push.id)).status).toBe("open");
     expect((await reload(push.id)).tier).toBe("owner");
     expect((await reload(secret.id)).status).toBe("open");

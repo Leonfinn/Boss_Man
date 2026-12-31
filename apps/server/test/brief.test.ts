@@ -113,7 +113,7 @@ describe("activity log (R83)", () => {
     const c = await agent(ctx.dev.id, run!.id);
     await ctx.req("POST", `/api/tickets/${a.id}/messages`, { text: "Please hurry" });
     await c.callTool({ name: "ticket_reply", arguments: { ticketId: a.id, text: "x".repeat(900) } });
-    await c.callTool({ name: "raise_decision", arguments: { question: "Ship it?", options: ["Yes", "No"], recommended: "Yes", blocksTicketId: a.id, triedFirst: "Looked for a way to do this from the agent run; it has no access to the host or the secret." } });
+    await c.callTool({ name: "raise_decision", arguments: { question: "Ship it?", options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "shipping is the next step the ticket asks for", blocksTicketId: a.id, triedFirst: "Looked for a way to do this from the agent run; it has no access to the host or the secret." } });
     await c.callTool({ name: "create_ticket", arguments: { size: 3, title: "Follow-up" } });
     await c.close();
     const kinds = (await log()).map((r) => r.kind).sort();
@@ -178,6 +178,41 @@ describe("ticket agent brief (R84)", () => {
     expect(b).toContain("Note (2h ago): Waiting on the provider.");
     expect(b).toContain('"Which provider?" (recommended: Stripe)');
     expect(b).not.toContain("Someone else's");
+  });
+
+  it("says an open card may be out of date and why, for the agent who raised it and for the CEO (BOS-5038)", async () => {
+    const card = { companyId: cid(), kind: "question" as const, options: ["Red", "Blue"], recommendedOption: "Red", staleReason: '"Fix the footer" is now in review.', staleAt: new Date() };
+    await ctx.db.insert(decisions).values([
+      { ...card, question: "Which footer?", raisedByAgentId: ctx.dev.id },
+      { ...card, question: "Which header?", tier: "ceo" },
+      { ...card, question: "Which menu?", tier: "ceo", staleReason: null, staleAt: null },
+    ]);
+    expect(await brief(ctx.dev.id, "worker")).toContain('"Which footer?" (recommended: Red) (may be out of date: "Fix the footer" is now in review.)');
+    const ceoBrief = await brief(ctx.co.ceo.id, "ceo");
+    expect(ceoBrief).toContain('Decision: "Which header?" (recommended: Red) (may be out of date: "Fix the footer" is now in review.)');
+    expect(ceoBrief).toMatch(/Decision: "Which menu\?" \(recommended: Red\)$/m);
+  });
+
+  it("adds a card's Why line after its recommended answer, and none on a card with one button or no reason (BOS-3849)", async () => {
+    await ctx.db.insert(decisions).values({ companyId: cid(), kind: "question", question: "Which session store?", options: ["Redis", "Postgres"], recommendedOption: "Postgres", recommendedWhy: "It is already running.", raisedByAgentId: ctx.dev.id });
+    const devBrief = await brief(ctx.dev.id, "worker");
+    expect(devBrief).toContain('"Which session store?" (recommended: Postgres; Why: It is already running.)');
+
+    await ctx.db.insert(decisions).values([
+      { companyId: cid(), kind: "question", question: "Use deSEC for DNS?", options: ["Yes", "No"], recommendedOption: "Yes", recommendedWhy: "It is the cheaper of the two.", tier: "ceo" },
+      { companyId: cid(), kind: "question", question: "Which colour?", options: ["Red", "Blue"], recommendedOption: "Red", tier: "ceo" },
+      { companyId: cid(), kind: "question", question: "Disk is filling.", options: ["Got it"], recommendedOption: "Got it", recommendedWhy: "A one-button card tags nothing.", tier: "ceo" },
+      { companyId: cid(), kind: "question", question: "Which browser?", options: ["Chrome", "Safari"], recommendedOption: "", tier: "ceo" },
+      { companyId: cid(), kind: "question", question: "Which editor?", options: ["Vim", "Emacs"], recommendedOption: "", raisedByAgentId: ctx.dev.id },
+    ]);
+    const ceoBrief = await brief(ctx.co.ceo.id, "ceo");
+    expect(ceoBrief).toContain('Decision: "Use deSEC for DNS?" (recommended: Yes; Why: It is the cheaper of the two.)');
+    expect(ceoBrief).toContain('Decision: "Which colour?" (recommended: Red)');
+    expect(ceoBrief).toContain('Decision: "Disk is filling." (recommended: Got it)');
+    expect(ceoBrief).toContain('Decision: "Which browser?" (recommended: none)');
+    expect(ceoBrief).not.toContain("(recommended: )");
+    expect(ceoBrief).not.toContain("A one-button card tags nothing.");
+    expect(await brief(ctx.dev.id, "worker")).toContain('"Which editor?" (recommended: none)');
   });
 
   it("lists changes that touch my tickets, their blockers and dependents, and leaves out the rest and my own", async () => {
@@ -425,7 +460,7 @@ describe("owner-facing text the record contradicts (BOS-1596)", () => {
     const reply = await c.callTool({ name: "ticket_reply", arguments: { ticketId: a.id, text: claim } });
     expect(textOf(reply)).toMatch(/Not sent[\s\S]*0 ever connected/);
     expect(textOf(await c.callTool({ name: "notify_owner", arguments: { level: "note", title: "Worker", body: claim } }))).toMatch(/Not sent/);
-    const card = await c.callTool({ name: "raise_decision", arguments: { question: claim, options: ["Redo it", "Leave it"], recommended: "Leave it", triedFirst: "Looked for a way to do this from the agent run; it has no access to the host or the secret." } });
+    const card = await c.callTool({ name: "raise_decision", arguments: { question: claim, options: ["Redo it", "Leave it"], recommended: "Leave it", recommendedWhy: "leaving it changes nothing while the claim is checked", triedFirst: "Looked for a way to do this from the agent run; it has no access to the host or the secret." } });
     expect(textOf(card)).toMatch(/Not sent/);
     await ctx.db.insert(checkWorkers).values({ name: "box", tokenHash: randomUUID(), lastSeenAt: new Date(), companyIds: [cid()] });
     expect(textOf(await c.callTool({ name: "notify_owner", arguments: { level: "note", title: "Worker", body: claim } }))).toMatch(/Sent as/);

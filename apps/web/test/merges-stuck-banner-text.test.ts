@@ -174,18 +174,18 @@ describe("slowText", () => {
     );
   });
 
-  it("says how many are in the merge line when more wait there than on checks", () => {
+  it("says how many are in the merge queue when more wait there than on checks", () => {
     expect(slowText({ ...base, inQueue: 20, etaMinutes: 45, etaAt })).toBe(
-      `Merging, but slowly: 17 for Boss Man to merge (20 in the merge line; the rest are merging now or with an agent or you), the last one expected by about ${clock(etaAt)}.`,
+      `Merging, but slowly: 17 for Boss Man to merge (20 in the merge queue; the rest are merging now or with an agent or you), the last one expected by about ${clock(etaAt)}.`,
     );
     expect(slowText({ ...base, waiting: 1, inQueue: 2 })).toBe(
-      "Merging, but slowly: 1 for Boss Man to merge (2 in the merge line; the rest are merging now or with an agent or you), no estimate yet.",
+      "Merging, but slowly: 1 for Boss Man to merge (2 in the merge queue; the rest are merging now or with an agent or you), no estimate yet.",
     );
   });
 
   it("BOS-3477: says the time covers only the tickets Boss Man handles, and the rest of the line has no time yet", () => {
     expect(slowText({ ...base, waiting: 3, inQueue: 10, covered: 3, etaMinutes: 43, etaAt })).toBe(
-      `Merging, but slowly: 3 for Boss Man to merge (10 in the merge line; the rest are merging now or with an agent or you), the last one Boss Man is checking or merging expected by about ${clock(etaAt)}; the other 7 are still in review or with an agent or you, so no time for those yet.`,
+      `Merging, but slowly: 3 for Boss Man to merge (10 in the merge queue; the rest are merging now or with an agent or you), the last one Boss Man is checking or merging expected by about ${clock(etaAt)}; the other 7 are still in review or with an agent or you, so no time for those yet.`,
     );
   });
 
@@ -234,12 +234,26 @@ const paused = (over: Partial<PausedSummary> = {}): PausedSummary => ({
   reason: "a server update",
   since: "2026-11-17T08:52:00Z",
   until: "2026-11-17T11:52:00Z",
+  endsBy: "go-ahead",
   inUse: 2,
   slots: 5,
   ...over,
 });
 
 describe("pausedWaitText", () => {
+  // BOS-4330: with nothing running an update applied by hand, or one short of memory, does not "start now", and one already
+  // under way is not "waiting for" the checks.
+  it("never says an update can start now, or waits for checks, when it does not start by itself", () => {
+    const none = (endsBy: PausedSummary["endsBy"]) => pausedWaitText(paused({ inUse: 0, endsBy }));
+    expect(none("by-hand")).toBe("A server update is applied by hand, from its to-do in Decisions. No new merge starts until then.");
+    expect(none("if-memory")).toBe("A server update is waiting for the machine to report enough free memory. No new merge starts until it is done or its wait ends.");
+    expect(none(undefined)).toBe("A server update is under way. No new merge starts until it is done.");
+    for (const endsBy of ["by-hand", "if-memory", undefined] as const) {
+      expect(pausedWaitText(paused({ endsBy, inUse: 1 }))).toMatch(/ The 1 running check finishes as usual; nothing needs stopping\.$/);
+      expect(pausedWaitText(paused({ endsBy, inUse: 2 }))).toMatch(/ The 2 running checks finish as usual; nothing needs stopping\.$/);
+    }
+  });
+
   it("says nothing is running when no check is in use", () => {
     expect(pausedWaitText(paused({ inUse: 0 }))).toBe(
       "Nothing is running, so a server update can start now. No new merge starts until it is done.",

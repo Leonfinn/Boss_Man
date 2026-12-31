@@ -2,9 +2,9 @@ import { createReadStream, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, expect } from "vitest";
+import { afterAll, beforeAll, expect, vi } from "vitest";
 import { build } from "../scripts/build.mjs";
-import { describeInOneBrowser } from "./site-browser.js";
+import { describeInOneBrowser, type Page } from "./site-browser.js";
 
 // BOS-4135: in Safari the home page's silent loop drew two pictures at once (the owner's screenshot, 11 Dec): the
 // still/poster stayed above the playing loop. The site's own `img { display: block }` beat the browser's built-in
@@ -27,6 +27,65 @@ let server: Server | undefined;
 let base = "";
 const contentType = (file: string) =>
   ({ ".css": "text/css", ".js": "text/javascript", ".html": "text/html", ".xml": "application/xml", ".mp4": "video/mp4", ".jpg": "image/jpeg", ".webp": "image/webp", ".png": "image/png" })[path.extname(file)] ?? "application/octet-stream";
+
+// BOS-4829: Playwright's waitForFunction polls through requestAnimationFrame by default. Under a starved check machine
+// a headless WebKit page can go many seconds without an animation frame, so the predicate never runs even when the
+// state it reads is already true (reproduced with the loop playing and readyState 4: rAF polling timed out after 20 s).
+// Poll from Node with vi.waitFor instead, so the state is actually read, and report the video's real state if it never
+// becomes playing. That way a future failure tells "slow first start" from "never starts" (autoplay refused / load
+// stalled / media error) instead of only saying a timeout expired.
+const readLoopState = (page: Page) =>
+  page.evaluate(() => {
+    const loop = document.querySelector(".promo-loop") as HTMLVideoElement | null;
+    if (!loop) return { present: false };
+    const pause = document.querySelector(".promo-pause") as HTMLElement | null;
+    const still = document.querySelector(".promo-still") as HTMLElement | null;
+    return {
+      present: true,
+      paused: loop.paused,
+      ended: loop.ended,
+      readyState: loop.readyState,
+      networkState: loop.networkState,
+      currentTime: Math.round(loop.currentTime * 1000) / 1000,
+      duration: Number.isFinite(loop.duration) ? loop.duration : String(loop.duration),
+      error: loop.error ? { code: loop.error.code, message: loop.error.message } : null,
+      hidden: loop.hidden,
+      pauseHidden: pause ? pause.hidden : null,
+      stillHidden: still ? still.hidden : null,
+      reducedMotion: Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches),
+    };
+  });
+
+async function waitForLoopPlaying(page: Page, width: number, timeout = 30_000) {
+  try {
+    await vi.waitFor(
+      async () => {
+        const state = await readLoopState(page);
+        if (!state.present || state.paused || state.readyState < 2) {
+          throw new Error(`the loop is not playing at ${width}px yet: ${JSON.stringify(state)}`);
+        }
+      },
+      { timeout, interval: 100 },
+    );
+  } catch (error) {
+    let state: unknown;
+    try {
+      state = await readLoopState(page);
+    } catch (readError) {
+      state = `could not read the loop state: ${readError instanceof Error ? readError.message : String(readError)}`;
+    }
+    throw new Error(`the loop did not start playing at ${width}px within ${timeout} ms; last loop state: ${JSON.stringify(state)}`, { cause: error });
+  }
+}
+
+async function waitForPageState(page: Page, check: () => boolean, description: string, timeout = 30_000) {
+  await vi.waitFor(
+    async () => {
+      if (!(await page.evaluate(check))) throw new Error(`waiting for ${description} after ${timeout} ms`);
+    },
+    { timeout, interval: 100 },
+  );
+}
 
 beforeAll(async () => {
   tmp = mkdtempSync(path.join(tmpdir(), "site-promo-webkit-"));
@@ -66,10 +125,7 @@ describeInOneBrowser("webkit", "Home page promo loop draws one picture in WebKit
         await page.goto(`${base}/`, { waitUntil: "load" });
         // Wait for the state, not for time: GitHub's cold WebKit can take several seconds to start the mp4 loop (the
         // "GitHub runners" rule). The deadline only bounds the wait; the assertion below reads the real state.
-        await page.waitForFunction(() => {
-          const loop = document.querySelector(".promo-loop") as HTMLVideoElement | null;
-          return Boolean(loop && !loop.paused && loop.readyState >= 2);
-        }, undefined, { timeout: 20000 });
+        await waitForLoopPlaying(page, width);
         const measured = await page.evaluate(() => {
           const q = (s: string) => document.querySelector(s);
           const box = (el: Element | null) => {
@@ -97,7 +153,7 @@ describeInOneBrowser("webkit", "Home page promo loop draws one picture in WebKit
       } finally {
         await context.close();
       }
-    });
+    }, 60_000);
   }
 
   browserTest("draws no box for any element that carries the hidden attribute", async (browser) => {
@@ -107,10 +163,14 @@ describeInOneBrowser("webkit", "Home page promo loop draws one picture in WebKit
       await page.goto(`${base}/`, { waitUntil: "load" });
       // Wait until the promo script has run (it has decided the still's and the loop's hidden state) rather than for a
       // fixed time: DOMContentLoaded fires the handler that toggles these.
-      await page.waitForFunction(() => {
-        const pause = document.querySelector(".promo-pause");
-        return Boolean(pause && !(pause as HTMLElement).hidden);
-      }, undefined, { timeout: 20000 });
+      await waitForPageState(
+        page,
+        () => {
+          const pause = document.querySelector(".promo-pause") as HTMLElement | null;
+          return Boolean(pause && !pause.hidden);
+        },
+        "the promo script to reveal the pause control",
+      );
       const drawn = await page.evaluate(() =>
         Array.from(document.querySelectorAll("[hidden]"))
           .filter((el) => {
@@ -131,11 +191,15 @@ describeInOneBrowser("webkit", "Home page promo loop draws one picture in WebKit
     try {
       await page.goto(`${base}/`, { waitUntil: "load" });
       // Wait for the state (reduced motion shows the still and its Play button), not for time.
-      await page.waitForFunction(() => {
-        const still = document.querySelector(".promo-still") as HTMLElement | null;
-        const play = document.querySelector(".promo-play") as HTMLElement | null;
-        return Boolean(still && !still.hidden && play && !play.hidden);
-      }, undefined, { timeout: 20000 });
+      await waitForPageState(
+        page,
+        () => {
+          const still = document.querySelector(".promo-still") as HTMLElement | null;
+          const play = document.querySelector(".promo-play") as HTMLElement | null;
+          return Boolean(still && !still.hidden && play && !play.hidden);
+        },
+        "reduced motion to show the still and its Play button",
+      );
       const measured = await page.evaluate(() => {
         const q = (s: string) => document.querySelector(s);
         const box = (el: Element | null) => {
@@ -151,6 +215,21 @@ describeInOneBrowser("webkit", "Home page promo loop draws one picture in WebKit
       expect(measured.loop, "the loop must not be drawn with reduced motion").toBeNull();
       expect(measured.still, "the still stands in for the loop with reduced motion").not.toBeNull();
       expect(measured.play, "the Play button is drawn over the still with reduced motion").not.toBeNull();
+    } finally {
+      await context.close();
+    }
+  });
+
+  browserTest("waiting for the loop to play fails with the video's real state when the loop never plays", async (browser) => {
+    // A failure edge for the wait: when the loop really is not playing (here reduced motion leaves it paused), the
+    // wait must fail and say why in the video's own terms, not just that a timeout expired.
+    const context = await browser.newContext({ viewport: { width: 1720, height: 1000 }, reducedMotion: "reduce" });
+    const page = await context.newPage();
+    try {
+      await page.goto(`${base}/`, { waitUntil: "load" });
+      await expect(waitForLoopPlaying(page, 1720, 500)).rejects.toThrow(
+        /did not start playing at 1720px within 500 ms; last loop state: .*"paused":true.*"readyState":\d+.*"networkState":\d+/,
+      );
     } finally {
       await context.close();
     }

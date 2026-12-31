@@ -72,7 +72,7 @@ With the launcher, Boss Man drains first: nothing new starts and runs in progres
 - **Wait 10 more minutes**: the card comes back if work is still going.
 - **Cancel the runner update**: the work going carries on.
 
-If nobody answers, the hold lifts by itself 90 minutes after the update began: new runs and checks start again, and you get a notification. The update still goes ahead by itself once a company has nothing going. Follow it in the status box at the top of Settings → Server and runner → Updates, which also has **Cancel the runner update**.
+If nobody answers, the update goes ahead by itself 60 minutes after it began. It stops any runs and checks still going, and you get a notification. Anything a stopped run has not saved is lost; its ticket wakes again after the update. Stopped checks start again by themselves. A merge already being pushed to main finishes first. If you chose to wait, the update goes ahead later than 60 minutes. Follow it in the status box at the top of Settings → Server and runner → Updates, which also has **Cancel the runner update**.
 
 Without the host deployer, the script cannot ask Boss Man to drain, and says so. Start the swap yourself with **Update runners (finish runs first)** on the same Updates page.
 
@@ -87,9 +87,11 @@ A runner update takes no backup. Runners hold no database.
 
 ## Backups
 
-A server update always takes a backup first. `scripts/deploy.sh`, the host deployer and `scripts/rebuild-live.sh` each write one to the install folder, the folder above the checkout. The file is named `bossman-YYYY-MM-DD-HHMM.sql.gz`. `scripts/deploy.sh` keeps the newest 14. `BOSSMAN_BACKUP_DIR` and `BOSSMAN_BACKUP_KEEP` change the folder and the number.
+A server update always takes a backup first. `scripts/deploy.sh`, the host deployer and `scripts/rebuild-live.sh` each write one to the install folder, the folder above the checkout. The file is named `bossman-YYYY-MM-DD-HHMM.sql.gz`, or `rebuild-YYYY-MM-DD-HHMM.sql.gz` when `scripts/rebuild-live.sh` made it. `BOSSMAN_BACKUP_DIR` changes the folder.
 
-Between updates the `backup` service in the Compose stack makes one more backup a day, named `daily-YYYY-MM-DD-HHMM.sql.gz`, and keeps the newest 14 of those. It needs no setup: an update starts it if your install does not have it yet. Its files are in a `daily` folder inside the backup folder, readable by you as the folder's owner; to restore one, give its path, for example `../daily/daily-YYYY-MM-DD-HHMM.sql.gz`. The update's own backups and the daily ones are kept apart; neither is ever deleted by the other. See [docs/29-tune-and-troubleshoot.md](29-tune-and-troubleshoot.md#backups-where-they-are-saved).
+Between updates the `backup` service in the Compose stack makes one more backup a day, named `daily-YYYY-MM-DD-HHMM.sql.gz`, and keeps the newest 14 of those. It needs no setup: an update starts it if your install does not have it yet. Its files are in a `daily` folder inside the backup folder, readable by you as the folder's owner; to restore one, give its path, for example `../daily/daily-YYYY-MM-DD-HHMM.sql.gz`. See [docs/29-tune-and-troubleshoot.md](29-tune-and-troubleshoot.md#backups-where-they-are-saved).
+
+After each update, old backups of all three kinds are removed by one set of rules: at most 14 of each kind, no `rebuild-` file over 7 days old, and at most 35 GiB in all (`BOSSMAN_BACKUP_KEEP` and `BOSSMAN_BACKUP_MAX_GB` in `.env` change the numbers). The newest backup of each kind always stays, and nothing is removed while the newest daily backup is missing or over 24 hours old. See [Which backups are removed](29-tune-and-troubleshoot.md#which-backups-are-removed).
 
 Keep a copy of `secrets/master.key` on another machine. Boss Man encrypts stored secrets with this key, so a backup is no use without it.
 
@@ -151,8 +153,8 @@ BOSSMAN_MIGRATE_TAG=blue docker compose run --rm --no-deps migrate
 ```sh
 docker compose up -d --no-deps server-blue
 ```
-   If the live colour is green, also run `docker compose kill -s SIGUSR2 server-green`; green starts as a standby and nothing is in charge until it gets that signal.
-7. Check: `curl -s http://<host-ip>:<port>/api/ready` shows `"role":"leader"`; sign in and open Tickets; and compare the counts with the rehearsal output:
+   If the live colour is green, also run `docker compose exec -T server-green sh -c 'kill -USR2 1'`; green, when re-created, starts as a standby and nothing is in charge until it gets that signal.
+7. Check: `BIND=$(grep -s '^BOSSMAN_BIND=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); PORT=$(grep -s '^BOSSMAN_HOST_PORT=' .env | tail -n1 | cut -d= -f2 | tr -d '"'); curl -s "http://${BIND:-127.0.0.1}:${PORT:-3100}/api/ready"` (run in the folder you run compose from; it reads the address and port from `.env`) shows `"role":"leader"`; sign in and open Tickets; and compare the counts with the rehearsal output:
 ```sh
 docker compose exec -T db psql -U bossman -d bossman -tA -c 'SELECT count(*) FROM tickets' -c 'SELECT count(*) FROM drizzle.__drizzle_migrations'
 ```
@@ -216,7 +218,7 @@ Settings → Server and runner lists the entries the launcher is using. How the 
 To see what changed, use these 3 sources:
 
 - [CHANGELOG.md](../CHANGELOG.md), also on the website as "What's new": one dated entry per day, listing the changes a user would notice, in plain words
-- the git history, as in step 1, where each merge line names one change
+- the git history, as in step 1, where each merge commit names one change
 - the [Breaking changes](#breaking-changes) list on this page, for anything you need to do by hand
 
 Boss Man's fuller release notes (what went live on its own server and when) are kept in a private wiki that only its maintainers can read.

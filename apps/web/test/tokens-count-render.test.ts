@@ -81,15 +81,17 @@ describe.skipIf(!can)("Dashboard and Development spend tokens count all four kin
       try {
         await stubApi(page, { ...API, "/api/projects/p1/spend": budget });
         await page.goto(`${server!.resolvedUrls.local[0]}#settings/c1/funding`, { waitUntil: "networkidle" });
-        const heading = page.getByRole("heading", { name: "Tokens" }).first();
-        await heading.waitFor({ timeout: 15_000 });
-        const section = heading.locator("..");
-        const text = await section.innerText();
+        // BOS-4144 (design BOS-4131 4.5): the Tokens section is a fold now, so open it and read its body.
+        const summary = page.locator("summary", { hasText: "Tokens" }).first();
+        await summary.waitFor({ timeout: 15_000 });
+        await summary.click();
+        const fold = summary.locator("..");
+        const text = await fold.innerText();
         // This month = 1.2M+45K+7M+300K = 8.55M; all time = 3.4M+98K+20M+900K = 24.4M. Both count caches.
         expect(text).toContain("8.5M tokens: 7.0M cached read · 1.2M input · 300.0k cached write · 45.0k output");
         expect(text).toContain("24.4M tokens: 20.0M cached read · 3.4M input · 900.0k cached write · 98.0k output");
         // The total line does not spill past the page width at any owner size.
-        const dds = section.locator("dd");
+        const dds = fold.locator("dd");
         for (let i = 0; i < (await dds.count()); i++) {
           const b = await dds.nth(i).boundingBox();
           if (!b) continue;

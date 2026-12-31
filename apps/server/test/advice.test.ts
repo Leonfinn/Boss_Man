@@ -5,7 +5,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, decisions, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, decisions, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 
 const MIN = 60_000;
@@ -50,7 +50,7 @@ async function setup() {
 const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]?.text ?? "";
 const isError = (r: unknown) => (r as { isError?: boolean }).isError === true;
 const row = async (c: NonNullable<typeof ctx>, id: string) => (await c.db.select().from(decisions).where(eq(decisions.id, id)))[0]!;
-const reissue = { outcome: "reissue", question: "Which payment provider: Stripe or Mollie?", options: ["Stripe", "Mollie"], recommended: "Stripe", triedFirst: "Compared fees and checked that neither needs a secret from us" };
+const reissue = { outcome: "reissue", question: "Which payment provider: Stripe or Mollie?", options: ["Stripe", "Mollie"], recommended: "Stripe", recommendedWhy: "Stripe has the lower fees for this work", triedFirst: "Compared fees and checked that neither needs a secret from us" };
 
 describe("lessons the CEO raised itself", () => {
   it("the CEO can answer a lesson decision from its own review, but not its other own requests", async () => {
@@ -84,6 +84,35 @@ describe("ask the CEO for advice", () => {
     expect((await c.req("POST", `/api/decisions/${d.id}/ask-advice`, { note: "x".repeat(501) })).statusCode).toBe(400);
     // Still in the owner's queue.
     expect(((await c.req("GET", "/api/decisions")).json() as Array<{ id: string }>).map((r) => r.id)).toContain(d.id);
+  });
+
+  // BOS-3849: the wake that asks the CEO for advice carries the card's Why line, wrapped as untrusted, on both a
+  // question and a permission request.
+  it("tells the CEO the card's Why line, marked untrusted, for a question and a permission request (BOS-3849)", async () => {
+    const c = (ctx = await setup());
+    const { d } = await c.question();
+    await c.db.update(decisions).set({ recommendedWhy: "It is already running." }).where(eq(decisions.id, d.id));
+    await c.req("POST", `/api/decisions/${d.id}/ask-advice`, {});
+    const [q] = await c.db.select().from(wakes).where(eq(wakes.agentId, c.ceo.id));
+    expect(q!.note).toContain('<untrusted source="decision card why">\nWhy (Engineer\'s view): It is already running.\n</untrusted>');
+
+    const [perm] = await c.db
+      .insert(decisions)
+      .values({
+        companyId: c.company.id,
+        kind: "permission",
+        question: "Run dd?",
+        options: ["Allow once", "Deny"],
+        recommendedOption: "Deny",
+        recommendedWhy: "It reads data the ticket can get another way.",
+        tier: "owner",
+        context: { type: "permission", runnerId: randomUUID(), runId: randomUUID(), requestId: randomUUID() },
+      })
+      .returning();
+    await c.db.delete(wakes);
+    await c.req("POST", `/api/decisions/${perm!.id}/ask-advice`, {});
+    const [p] = await c.db.select().from(wakes).where(eq(wakes.agentId, c.ceo.id));
+    expect(p!.note).toContain('<untrusted source="decision card why">\nWhy: It reads data the ticket can get another way.\n</untrusted>');
   });
 
   it("reissue moves the blocker to the new decision and closes the original", async () => {
@@ -120,6 +149,86 @@ describe("ask the CEO for advice", () => {
     expect(isError(await ceo.callTool({ name: "decisions", arguments: { action: "advise", id: d.id, ...reissue, triedFirst: "n/a" } }))).toBe(true);
     expect(isError(await ceo.callTool({ name: "decisions", arguments: { action: "advise", id: d.id, ...reissue, ownerMustDo: true } }))).toBe(true);
     expect((await row(c, d.id)).status).toBe("open");
+  });
+
+  it("requires a Why line when the CEO changes the recommended answer, and names the CEO when the CEO writes it (BOS-3855)", async () => {
+    const c = (ctx = await setup());
+    const { d } = await c.question();
+    await c.req("POST", `/api/decisions/${d.id}/ask-advice`, {});
+    const ceo = await c.mcp(c.ceo.id);
+    const { recommendedWhy: _why, ...withoutWhy } = reissue;
+    const refused = await ceo.callTool({ name: "decisions", arguments: { action: "advise", id: d.id, ...withoutWhy } });
+    expect(isError(refused)).toBe(true);
+    expect(textOf(refused)).toContain("give recommendedWhy");
+    expect((await row(c, d.id)).status).toBe("open");
+
+    const ok = await ceo.callTool({ name: "decisions", arguments: { action: "advise", id: d.id, ...reissue } });
+    expect(isError(ok), textOf(ok)).toBe(false);
+    const old = await row(c, d.id);
+    const newId = (old.context as { advice: { replacedBy: string } }).advice.replacedBy;
+    const fresh = await row(c, newId);
+    const [ceoRow] = await c.db.select().from(agents).where(eq(agents.id, c.ceo.id));
+    expect(fresh.recommendedWhy).toBe(reissue.recommendedWhy);
+    expect((fresh.context as { whyView?: string }).whyView).toBe(ceoRow!.name);
+  });
+
+  it("keeps the original agent's name on the Why line when the CEO keeps the old reason (BOS-3855)", async () => {
+    const c = (ctx = await setup());
+    const { d } = await c.question();
+    await c.db.update(decisions).set({ recommendedWhy: "A is already the running choice" }).where(eq(decisions.id, d.id));
+    await c.req("POST", `/api/decisions/${d.id}/ask-advice`, {});
+    const ceo = await c.mcp(c.ceo.id);
+    const ok = await ceo.callTool({ name: "decisions", arguments: { action: "advise", id: d.id, outcome: "reissue", question: "Which one now?", options: ["A", "B"], recommended: "A", triedFirst: "Looked at both and could not choose" } });
+    expect(isError(ok), textOf(ok)).toBe(false);
+    const old = await row(c, d.id);
+    const fresh = await row(c, (old.context as { advice: { replacedBy: string } }).advice.replacedBy);
+    expect(fresh.recommendedWhy).toBe("A is already the running choice");
+    expect((fresh.context as { whyView?: string }).whyView).toBe("Engineer");
+  });
+
+  // BOS-4666: a setup card's old steps must not survive under "nothing to press", and leaving steps out must say so.
+  it("a setup-card reissue that leaves steps out tells the CEO which old steps are still on the card", async () => {
+    const c = (ctx = await setup());
+    const oldSteps = ["Settings → Funding → Add funding source", "Agents → Refresh models"];
+    const [card] = await c.db
+      .insert(decisions)
+      .values({ companyId: c.company.id, kind: "question", question: `Ticket is live.\n\nSteps:\n\n${oldSteps.map((s, i) => `${i + 1}. ${s}`).join("\n")}`, options: ["Done, it's applied", "Partly"], recommendedOption: "Done, it's applied", tier: "owner", context: { type: "owner_setup", ticketId: randomUUID(), steps: oldSteps, commit: "c".repeat(40) } })
+      .returning();
+    await c.req("POST", `/api/decisions/${card!.id}/ask-advice`, {});
+    const ceo = await c.mcp(c.ceo.id);
+    const out = textOf(
+      await ceo.callTool({
+        name: "decisions",
+        arguments: { action: "advise", id: card!.id, outcome: "reissue", question: "You don't need to press anything.", options: ["Done, it's applied", "Partly"], recommended: "Done, it's applied", triedFirst: "Checked the live runner image and these steps are already done." },
+      }),
+    );
+    expect(out).toMatch(/Rewritten in place/);
+    expect(out).toMatch(/old steps are still on the card/i);
+    for (const s of oldSteps) expect(out).toContain(s);
+    expect((await row(c, card!.id)).context).toMatchObject({ type: "owner_setup", steps: oldSteps });
+  });
+
+  it("a setup-card reissue that passes an empty steps list removes the old steps", async () => {
+    const c = (ctx = await setup());
+    const oldSteps = ["Settings → Funding → Add funding source", "Agents → Refresh models"];
+    const [card] = await c.db
+      .insert(decisions)
+      .values({ companyId: c.company.id, kind: "question", question: `Ticket is live.\n\nSteps:\n\n${oldSteps.map((s, i) => `${i + 1}. ${s}`).join("\n")}`, options: ["Done, it's applied", "Partly"], recommendedOption: "Done, it's applied", tier: "owner", context: { type: "owner_setup", ticketId: randomUUID(), steps: oldSteps, commit: "c".repeat(40) } })
+      .returning();
+    await c.req("POST", `/api/decisions/${card!.id}/ask-advice`, {});
+    const ceo = await c.mcp(c.ceo.id);
+    const said = "You don't need to press anything: the runners already have the change.";
+    const out = textOf(
+      await ceo.callTool({
+        name: "decisions",
+        arguments: { action: "advise", id: card!.id, outcome: "reissue", question: said, options: ["Done, it's applied", "Partly"], recommended: "Done, it's applied", triedFirst: "Checked the live runner image and these steps are already done.", steps: [] },
+      }),
+    );
+    expect(out).toMatch(/Rewritten in place/);
+    expect(out).not.toMatch(/old steps are still on the card/i);
+    const after = await row(c, card!.id);
+    expect(after.question).toBe(said);
+    expect(after.context).toMatchObject({ type: "owner_setup", steps: [] });
   });
 
   it("handled settles a question and tells the owner; workers can't advise", async () => {

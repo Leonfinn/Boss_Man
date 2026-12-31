@@ -7,7 +7,7 @@
 // every answer goes through:
 //   1. the card's own words make it an information request (`infoAskOf`), accepted only on a plain question card; or
 //      (BOS-2593) the owner's answer carries their own words, a note or a picture on any agent's question card (`ownContentOf`);
-//   2. answering it puts a line and a flag in the owner's chat and feed at once ("your answer is with X; a result follows"),
+//   2. answering it puts a line in the owner's chat at once ("your answer is with X; a result follows"; no feed flag, BOS-3724),
 //      and wakes the raiser with a note that says how to report back (BOS-2291: only the raiser, not every assignee);
 //   3. the raiser's status-only reply on the card's ticket is accepted (`ticket_reply` with notAnAsk on that ticket), and the
 //      reply is posted into the owner's chat too, so the result arrives even if no run starts; an interim "still working"
@@ -22,7 +22,7 @@
 //      window opens wherever the first result is settled (the raiser's reply, a line in chat, or the CEO's escalation) and
 //      closes early when the raiser or the CEO sends a reply with closesOwnerLoop.
 import { and, desc, eq, gt, inArray, isNotNull, isNull } from "drizzle-orm";
-import { ticketRef } from "@boss-man/shared";
+import { linkWords, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, ownerChatMessages, tickets } from "../db/schema.js";
 import type { NotifyInput } from "./notifications.js";
@@ -98,7 +98,9 @@ export function ownContentOf(
   return null;
 }
 
-const short = (s: string, n: number) => s.replace(/\s+/g, " ").trim().slice(0, n);
+// BOS-4167: links read as their words before the cut, so a notification title or chat line never shows raw or
+// half a Markdown address.
+const short = (s: string, n: number) => linkWords(s).replace(/\s+/g, " ").trim().slice(0, n);
 
 /**
  * What the owner reads the moment their answer goes in: who has it, and that a result follows. It says the answer is
@@ -107,15 +109,6 @@ const short = (s: string, n: number) => s.replace(/\s+/g, " ").trim().slice(0, n
  */
 export function answerReceivedLine(raiser: string, question: string, ticketId: string | null): string {
   return `Boss Man: your answer to "${short(question, 120)}" is in. It is with ${raiser}, and the result and the next step will come to you here, without you asking.${ticketId ? ` Ticket: #/tickets/${ticketId}` : ""}`;
-}
-
-/** The owner's feed flag at the same moment. */
-export function answerReceivedFlag(raiser: string, question: string, ticketId: string | null): { title: string; body: string; link: string } {
-  return {
-    title: `Your answer is with ${raiser}`,
-    body: `You sent what "${short(question, 120)}" needed. It is with ${raiser}, and the result and the next step will come to you here, without you asking.`,
-    link: ticketId ? `#/tickets/${ticketId}` : "#/notifications",
-  };
 }
 
 /** What the raiser reads when its card is answered with information: how to report back, in the two places the owner looks. */
@@ -188,14 +181,15 @@ async function postOwnerLine(db: Db, input: { companyId: string; cardId: string;
 }
 
 /**
- * After a card is answered: mark it as one the owner must hear back about, and put the line and flag in front of them at once.
- * The answer path wakes the raiser itself, with `reportBackNote`. Never throws: the answer is already saved.
+ * After a card is answered: mark it as one the owner must hear back about, and put the line in their chat at once. No feed flag
+ * (BOS-3724): the card's own Notifications row clears when it is answered, and the result comes as the one flag the raiser's
+ * report adds. The answer path wakes the raiser itself, with `reportBackNote`. Never throws: the answer is already saved.
  */
 export async function startedInfoAnswer(
   db: Db,
   d: Decision,
   why: string,
-  deps: { notify: ((n: NotifyInput) => Promise<unknown>) | null; log: (m: string) => void; now: Date },
+  deps: { log: (m: string) => void; now: Date },
 ): Promise<void> {
   const due = new Date(deps.now.getTime() + INFO_ASK_MINUTES * 60_000);
   await db.update(decisions).set({ infoAskWhy: short(why, 200), infoAskDueAt: due }).where(eq(decisions.id, d.id));
@@ -206,12 +200,6 @@ export async function startedInfoAnswer(
     await postOwnerLine(db, { companyId: d.companyId, cardId: d.id, text: answerReceivedLine(name, d.question, ticketId) });
   } catch (err) {
     deps.log(`answering card ${d.id} was saved, but the owner's chat line failed: ${(err as Error).message}`);
-  }
-  if (!deps.notify) return;
-  try {
-    await deps.notify({ companyId: d.companyId, agentId: null, level: "flag", ...answerReceivedFlag(name, d.question, ticketId) });
-  } catch (err) {
-    deps.log(`answering card ${d.id} was saved, but the owner's "answer received" flag failed: ${(err as Error).message}`);
   }
 }
 

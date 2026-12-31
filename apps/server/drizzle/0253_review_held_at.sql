@@ -1,0 +1,1 @@
+ALTER TABLE "tickets" ADD COLUMN "review_held_at" timestamp with time zone;

@@ -35,6 +35,7 @@ const FIXED_SETTINGS_TABS = [
   "Reviews",
   "Team and CEO",
   "Watchdog",
+  "Work outside tickets",
   "Permissions",
   "Updates",
   "Limits and checks",
@@ -44,6 +45,7 @@ const FIXED_SETTINGS_TABS = [
   "Devices and privacy",
   "Import and export",
   "Purpose and toggles",
+  "Delete a company",
 ];
 
 const assertPlainList = (name: string, list: readonly string[]) => {
@@ -89,8 +91,8 @@ describe("OWNER_TABS", () => {
 describe("OWNER_SECTIONS", () => {
   const screens = Object.keys(OWNER_SECTIONS);
 
-  it("files every section list under a real tab", () => {
-    const tabs = new Set<string>([...OWNER_TABS.Settings, ...OWNER_TABS.Board]);
+  it("files every section list under a real tab, or the Projects page and its row form (BOS-3680)", () => {
+    const tabs = new Set<string>([...OWNER_TABS.Settings, ...OWNER_TABS.Board, "Projects", "Projects → Edit settings"]);
     for (const screen of screens) expect(tabs.has(screen), screen).toBe(true);
   });
 
@@ -102,7 +104,7 @@ describe("OWNER_SECTIONS", () => {
   });
 
   it("has a heading for the Settings tabs that show one", () => {
-    for (const tab of ["Funding", "Secrets", "Tools and deploys", "Reviews", "Team and CEO", "Watchdog", "Permissions", "Updates"]) {
+    for (const tab of ["Funding", "Secrets", "Tools and deploys", "Reviews", "Team and CEO", "Watchdog", "Work outside tickets", "Permissions", "Updates"]) {
       expect(screens, tab).toContain(tab);
     }
   });

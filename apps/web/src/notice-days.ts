@@ -18,11 +18,12 @@ export function dayLabel(day: Date, now: Date): string {
 }
 
 /** Groups rows (already newest first) under their local day; a day split across pages stays one group. */
-export function groupByDay<T extends { id: string; createdAt: string; readAt?: string | null }>(rows: T[], now: Date = new Date()): DayGroup<T>[] {
+export function groupByDay<T extends { id: string; createdAt: string; remindedAt?: string | null; readAt?: string | null }>(rows: T[], now: Date = new Date()): DayGroup<T>[] {
   const groups: DayGroup<T>[] = [];
   const byKey = new Map<string, DayGroup<T>>();
   for (const r of rows) {
-    const t = new Date(r.createdAt);
+    // BOS-3724: a reminded row sits under the day it was last reminded (the feed's order key).
+    const t = new Date(r.remindedAt ?? r.createdAt);
     const valid = !Number.isNaN(t.getTime());
     const key = valid ? dayKey(t) : "unknown";
     let g = byKey.get(key);

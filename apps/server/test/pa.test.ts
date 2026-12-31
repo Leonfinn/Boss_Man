@@ -3,10 +3,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
+import { TOOLS_RETRY_NOTICE, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agentChanges, agents, ownerChatMessages, paAnswers, runners, runs, tickets, wakes } from "../src/db/schema.js";
+import { agentChanges, agents, decisions, ownerChatMessages, paAnswers, runners, runs, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { JUDGEMENT } from "../src/services/pa.js";
 import { expectEveryWriterGuarded } from "./secret-guard-walk.js";
@@ -100,6 +100,36 @@ describe("the CEO's PA (R87)", () => {
     expect(await refused(client.callTool({ name: "wiki", arguments: { action: "list" } }))).toBe(false);
   });
 
+  // BOS-3849: the PA answers the owner from its decisions list, so it must see the card's Why line too.
+  it("its decisions list carries a card's Why line, marked untrusted (BOS-3849)", async () => {
+    const c = await setup();
+    const [card] = await c.db
+      .insert(decisions)
+      .values({ companyId: c.company.id, kind: "question", question: "Use deSEC for DNS?", options: ["Yes", "No"], recommendedOption: "Yes", recommendedWhy: "It is the cheaper of the two.", tier: "owner" })
+      .returning();
+    const { client } = await c.ask("What decisions are waiting?");
+    const raw = textOf(await client.callTool({ name: "decisions", arguments: { action: "list" } }));
+    const rows = JSON.parse(raw) as Array<{ id: string; why?: string }>;
+    const row = rows.find((r) => r.id === card!.id);
+    expect(row?.why).toContain('<untrusted source="decision card why">');
+    expect(row?.why).toContain("Why: It is the cheaper of the two.");
+  });
+
+  it("its decisions list says when a card may be out of date and what changed, marked untrusted (BOS-5038)", async () => {
+    const c = await setup();
+    const card = { companyId: c.company.id, kind: "question" as const, options: ["Yes", "No"], recommendedOption: "Yes", tier: "owner" as const };
+    const [changed, same] = await c.db
+      .insert(decisions)
+      .values([{ ...card, question: "Should the footer be blue?", staleReason: '"Fix the footer" is now in review.', staleAt: new Date() }, { ...card, question: "Should the header be blue?" }])
+      .returning();
+    const { client } = await c.ask("What decisions are waiting?");
+    const rows = JSON.parse(textOf(await client.callTool({ name: "decisions", arguments: { action: "list" } }))) as Array<{ id: string; mayBeOutOfDate?: string }>;
+    const mark = rows.find((r) => r.id === changed!.id)?.mayBeOutOfDate;
+    expect(mark).toContain('<untrusted source="decision card facts">');
+    expect(mark).toContain('"Fix the footer" is now in review.');
+    expect(rows.find((r) => r.id === same!.id)).not.toHaveProperty("mayBeOutOfDate");
+  });
+
   it("posts a reply that cites what it read, with a label", async () => {
     const c = await setup();
     const id = await c.ticket("Add checkout");
@@ -191,10 +221,13 @@ describe("the CEO's PA (R87)", () => {
   it("pa_escalate holds the owner and briefs the CEO, whose answer returns to the PA chat", async () => {
     const c = await setup();
     const id = await c.ticket("Add checkout");
-    const { client } = await c.ask("Is checkout late?");
+    const { start, client } = await c.ask("Is checkout late?");
     await read(client, id);
     expect(textOf(await client.callTool({ name: "pa_escalate", arguments: { summary: "Checkout is in backlog; I can't tell if it's late." } }))).toContain("Passed to the CEO");
     expect((await c.thread(c.pa.id)).at(-1)).toMatchObject({ role: "assistant", text: "Passing this to the CEO." });
+    // BOS-3866: the holding line answers the owner's question, so it carries that run and sends no push.
+    const inRun = await c.db.select().from(ownerChatMessages).where(eq(ownerChatMessages.runId, start.runId));
+    expect(inRun.map((m) => m.text)).toEqual(expect.arrayContaining(["Is checkout late?", "Passing this to the CEO."]));
     const brief = (await ceoThread(c)).at(-1)!.text;
     expect(brief).toContain("The owner asked: Is checkout late?");
     expect(brief).toContain("What the PA found: Checkout is in backlog; I can't tell if it's late.");
@@ -210,6 +243,24 @@ describe("the CEO's PA (R87)", () => {
     // The PA relay posts the CEO's words unchanged; the CEO's own chat reply also gets its what-changed line (BOS-758).
     expect((await c.thread(c.pa.id)).at(-1)).toMatchObject({ role: "assistant", text: "From the CEO:\n\nIt's on track." });
     expect((await ceoThread(c)).at(-1)).toMatchObject({ role: "assistant", text: "It's on track.\n\nNo changes made in this reply." });
+  });
+
+  it("a runner notice sent during the CEO's run is not relayed as the CEO's answer, and the real answer still is (BOS-4870)", async () => {
+    const c = await setup();
+    const { client } = await c.ask("Is checkout late?");
+    await client.callTool({ name: "pa_escalate", arguments: { summary: "Checkout is in backlog." } });
+    c.sent.length = 0;
+    await c.scheduler.tick();
+    const ceoRun = c.sent.find((x): x is Start => x.type === "run.start" && x.agentId === c.ceo.id)!;
+    await c.emit({ type: "run.update", runId: ceoRun.runId, update: { kind: "agent_message", text: TOOLS_RETRY_NOTICE } });
+    await c.settle();
+    expect((await c.thread(c.pa.id)).at(-1)).toMatchObject({ role: "assistant", text: "Passing this to the CEO." });
+    expect((await c.db.select().from(paAnswers)).every((r) => r.ceoRepliedAt === null)).toBe(true);
+
+    await c.emit({ type: "run.update", runId: ceoRun.runId, update: { kind: "agent_message", text: "It's on track." } });
+    await c.settle();
+    expect((await c.thread(c.pa.id)).at(-1)).toMatchObject({ role: "assistant", text: "From the CEO:\n\nIt's on track." });
+    expect((await c.db.select().from(paAnswers)).every((r) => r.ceoRepliedAt !== null)).toBe(true);
   });
 
   it("briefs a follow-up with the earlier unanswered message, and one CEO reply closes both (BOS-1392)", async () => {

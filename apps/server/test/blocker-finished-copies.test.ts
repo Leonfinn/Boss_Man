@@ -8,7 +8,7 @@ import { openPglite } from "../src/db/client.js";
 import { decisions, ticketDependencies, tickets } from "../src/db/schema.js";
 import { closeCardBySystem } from "../src/services/card-validity.js";
 import { cantMoveFor } from "../src/services/agent-wip.js";
-import { ticketBlockerFinished, ticketBlockerOpenSql } from "../src/services/ticket-links.js";
+import { openBlockers, ticketBlockerFinished, ticketBlockerOpenSql } from "../src/services/ticket-links.js";
 
 const SHA = "c".repeat(40);
 
@@ -48,6 +48,25 @@ describe("ticketBlockerOpenSql parity", () => {
           const t = await ctx.db.execute(sql`select ${cantMoveFor(tickets)} as stuck from tickets where id = ${blocked.id}`);
           const stuck = (t as unknown as { rows?: Array<{ stuck: boolean }> }).rows?.[0]?.stuck ?? (t as unknown as Array<{ stuck: boolean }>)[0]?.stuck;
           expect(stuck, `wip ${state} merged=${merged} until=${until}`).toBe(open);
+        }
+      }
+    }
+  });
+
+  it("BOS-4632: a build's own check never holds it, a check of another build does; the function and the SQL agree", async () => {
+    ctx = await setup();
+    const elsewhere = await ctx.ticket({ title: "Another build" });
+    for (const state of ["ready", "in_progress", "blocked", "done"] as const) {
+      for (const until of ["merged", "done"] as const) {
+        for (const own of [true, false]) {
+          const build = await ctx.ticket({ title: "Build" });
+          const check = await ctx.ticket({ systemState: state, title: "Check", checksTicketId: own ? build.id : elsewhere.id });
+          await ctx.link(build.id, check.id, until);
+          const held = !own && state !== "done";
+          const label = `${state} until=${until} own=${own}`;
+          expect((await openBlockers(ctx.db, build.id)).map((b) => b.ticketId), label).toEqual(held ? [check.id] : []);
+          const [t] = await ctx.db.select({ stuck: sql<boolean>`${cantMoveFor(tickets)}` }).from(tickets).where(sql`${tickets.id} = ${build.id}`);
+          expect(t!.stuck, `sql ${label}`).toBe(held);
         }
       }
     }

@@ -13,18 +13,21 @@ import { Runner } from "./settings/Runner";
 import { Credentials } from "./settings/Credentials";
 import { ToolServers, DeployTargets, PenpotSettings } from "./settings/Tools";
 import { Funding, ProjectBudgets } from "./settings/Funding";
-import { BudgetLimits, FundingCards } from "./Funding";
+import { BudgetLimits, FundingCards, WorkOutsideTickets } from "./Funding";
 import { ProjectsPage, ProjectRow, ProjectBrief, ArchiveProject } from "./settings/Projects";
 import { Watchdog } from "./settings/Watchdog";
+import { WorkOutsideTicketsSettings } from "./settings/WorkOutside";
 import { CeoApprovals, CompanyPause, GoalCheck,StandingRules, Chapters, AdviceTimeout, WorkflowRetros, TicketPrefix, PermissionJudgeSetting, AutoTempCleanupSetting } from "./settings/Team";
 import { FenceSetting, SecondOpinionSetting, NudgeCap, RunTimeLimit } from "./settings/Permissions";
-import { WorkspaceDisk, RunLimits, WipLimits, CheckQueueSetting, EmailSetting, MainCiSetting, PrivateDetails, StopAllWork, SelfDeploy, ServerHealth } from "./settings/System";
+import { WakeModels } from "./settings/WakeModels";
+import { WorkspaceDisk, RunLimits, WipLimits, CheckQueueSetting, EmailSetting, MainCiSetting, PrivateDetails, StopAllWork, SelfDeploy, ServerHealth, UpdateImpact } from "./settings/System";
 import { ServerPanel, ThisHost, NetguardAllow } from "./settings/ThisHost";
 import { ServerCompany } from "./settings/ServerCompany";
 import { Devices } from "./settings/Devices";
 import { Account } from "./settings/Account";
 import { NotificationSettings } from "./settings/Notifications";
 import { ExportCompany, ImportCompany } from "./settings/Transfer";
+import { DeleteCompany } from "./settings/DeleteCompany";
 
 export { Section, useAction } from "./settings/shared";
 export { Runner } from "./settings/Runner";
@@ -33,9 +36,10 @@ export { ToolServers, DeployTargets } from "./settings/Tools";
 export { Funding, ProjectBudgets } from "./settings/Funding";
 export { ProjectsPage, ProjectRow, ProjectBrief, ArchiveProject } from "./settings/Projects";
 export { Watchdog } from "./settings/Watchdog";
+export { WorkOutsideTicketsSettings } from "./settings/WorkOutside";
 export { GoalCheck, StandingRules, Chapters, AdviceTimeout, WorkflowRetros, TicketPrefix, PermissionJudgeSetting, AutoTempCleanupSetting } from "./settings/Team";
 export { FenceSetting, SecondOpinionSetting, NudgeCap, RunTimeLimit } from "./settings/Permissions";
-export { WorkspaceDisk, RunLimits, WipLimits, CheckQueueSetting, EmailSetting, PrivateDetails, StopAllWork, SelfDeploy, TrialLines, useNow } from "./settings/System";
+export { WorkspaceDisk, RunLimits, WipLimits, CheckQueueSetting, EmailSetting, PrivateDetails, StopAllWork, SelfDeploy, TrialLines, useNow, UpdateImpact } from "./settings/System";
 export { ServerPanel, ThisHost, NetguardAllow, deployerScriptLine } from "./settings/ThisHost";
 export { Devices } from "./settings/Devices";
 export { Account } from "./settings/Account";
@@ -74,11 +78,13 @@ export const SETTINGS_GROUPS: ReadonlyArray<{ label: string; items: readonly Set
           { id: "advice-timeout-h", label: "Asking the CEO for advice" },
           { id: "nudge-cap-h", label: "Nudges" },
           { id: "run-time-limit-h", label: "Run time limit" },
+          { id: "wake-models-h", label: "A cheaper model for look-only wakes" },
           { id: "retro-h", label: "Workflow retros" },
           { id: "ticket-prefix-h", label: "Ticket references" },
         ],
       },
       { id: "watchdog", label: "Watchdog", hint: "When the Scrum Master steps in", help: "The Scrum Master's watchdog: who it wakes, its limits and its safety cap." },
+      { id: "work-outside", label: "Work outside tickets", hint: "Turn routine work down, and what you lose", help: "Each kind of work outside tickets (alerts, upkeep, reports) with what it cost, and whether an agent does it, Boss Man does a simpler version, or it is off." },
       {
         id: "permissions",
         label: "Permissions",
@@ -125,6 +131,9 @@ export const SETTINGS_GROUPS: ReadonlyArray<{ label: string; items: readonly Set
           { id: "recommended-setup-h", label: "Recommended setup" },
         ],
       },
+      // BOS-3869: here, not under Server and runner: an eighth page there made that group scroll on the owner's 724 px tall
+      // foldable when it is the open group (settings-layout.test.ts, BOS-1655).
+      { id: "delete", label: "Delete a company", hint: "Remove another company and its runner for good", help: "Delete a company you no longer want: its work, its runner and its folder on the server. Your other companies are not touched.", allCompanies: true },
     ],
   },
 ];
@@ -346,8 +355,9 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
       <>
         {company ? (
           <div key={company.id} style={{ display: "contents" }}>
-            <Funding company={company} onChanged={onChanged} />
+            <Funding company={company} onChanged={onChanged} inSettings />
             <FundingCards />
+            <WorkOutsideTickets company={company} />
             <ProjectBudgets company={company} />
             <BudgetLimits companies={companies} />
           </div>
@@ -391,6 +401,7 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
         <AdviceTimeout company={company} onChanged={onChanged} />
         <NudgeCap company={company} onChanged={onChanged} />
         <RunTimeLimit company={company} onChanged={onChanged} />
+        <WakeModels company={company} />
         <WorkflowRetros company={company} />
         <TicketPrefix company={company} onChanged={onChanged} />
       </div>
@@ -398,6 +409,7 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
       line
     ),
     watchdog: company ? <Watchdog key={company.id} company={company} /> : line,
+    "work-outside": company ? <WorkOutsideTicketsSettings key={company.id} company={company} /> : line,
     permissions: company ? (
       <div key={company.id} style={{ display: "contents" }}>
         <div className="embedded-page">{children}</div>
@@ -413,6 +425,7 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
       <>
         <SelfDeploy go={go} />
         <StopAllWork />
+        <UpdateImpact companyId={company?.id} />
         <ServerHealth />
       </>
     ),
@@ -459,6 +472,7 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
         <ImportCompany go={go} onChanged={onChanged} />
       </>
     ),
+    delete: <DeleteCompany companies={companies} current={company ?? undefined} onChanged={onChanged} />,
   };
   if (!current) {
     // The menu itself (BOS-1018 §3): the phone's opening screen, and where a bare #/settings lands.

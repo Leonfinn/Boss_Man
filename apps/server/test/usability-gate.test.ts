@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { AGENT_TEMPLATES, OUTGOING_LINE, REAL_USE_ASK, PLAN_REAL_USE_MISSING, SENIOR_DEV_TEMPLATE, USABILITY_CRITERION, type RunnerCommand, type WorkspaceDiff } from "@boss-man/shared";
+import { AGENT_TEMPLATES, cutPermissionDetail, OUTGOING_LINE, REAL_USE_ASK, PLAN_REAL_USE_MISSING, SENIOR_DEV_TEMPLATE, USABILITY_CRITERION, type RunnerCommand, type WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, decisions, features, reviewRequests, runs, tickets } from "../src/db/schema.js";
@@ -25,6 +25,7 @@ afterEach(async () => {
 });
 
 const WALK = "Real use: day 1 it runs on its own; after a runner update or restart it carries on with no owner step, and a week on there is nothing to repeat.";
+const PREAMBLE = "For the owner: Limit checks now hold up under a burst. You will notice fewer slow moments and nothing else.\n\nOutcome: When this works, the owner sees fewer slow moments.\n\nDesign A (chosen): sliding window.\nDesign B (rejected): fixed bucket.\n\n";
 
 async function setup() {
   const { db, close } = await openPglite();
@@ -189,8 +190,12 @@ describe("plans and review texts carry the gate", () => {
     const refused = await dev.callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan: "Build the worker image and the compose file." } });
     expect(isError(refused)).toBe(true);
     expect(textOf(refused)).toMatch(/Real use:/);
-    const ok = await dev.callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan: `For the owner: Check workers keep running after every update. You will not have to restart them by hand.\n\nOutcome: When this works, the owner never restarts a check worker.\n\nBuild the worker image.\n${WALK}` } });
+    const ok = await dev.callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan: `For the owner: Check workers keep running after every update. You will not have to restart them by hand.\n\nOutcome: When this works, the owner never restarts a check worker.\n\nDesign A (chosen): worker container restarts automatically.\nDesign B (rejected): owner restarts by hand.\n\nBuild the worker image.\n${WALK}` } });
     expect(textOf(ok)).toMatch(/Plan card/);
+    const card = (await c.db.select().from(decisions)).find((d) => (d.context as { plan?: boolean }).plan === true);
+    expect(card).toBeDefined();
+    expect(card!.recommendedOption).toBe("Approve plan");
+    expect(card!.recommendedWhy).toBe("Boss Man's plan checks found nothing missing. It has not judged the plan itself.");
   });
 
   it("a plan-mode card for a gated ticket says when its plan has no walk-through", async () => {
@@ -199,15 +204,32 @@ describe("plans and review texts carry the gate", () => {
       const runId = randomUUID();
       await c.db.insert(runs).values({ id: runId, companyId: c.company.id, agentId: c.worker.id, ticketId, startedAt: new Date() });
       const requestId = randomUUID();
-      await c.decisions.onPermissionRequest({ id: randomUUID(), companyId: c.company.id }, { type: "run.permission_request", runId, requestId, title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once", "reject_once"], detail: `For the owner: Limit checks now hold up under a burst. You will notice fewer slow moments and nothing else.\n\nOutcome: When this works, the owner sees fewer slow moments.\n\n${planText}` } as never);
+      await c.decisions.onPermissionRequest({ id: randomUUID(), companyId: c.company.id }, { type: "run.permission_request", runId, requestId, title: "Approve Plan", kind: "switch_mode", rawInput: {}, optionKinds: ["allow_once", "reject_once"], detail: `${PREAMBLE}${planText}` } as never);
       return (await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `permission:${requestId}`)))[0]!;
     };
     const gated = await c.raw({ featureId: c.feature.id, planFirst: true });
-    expect((await card(gated.id, "Build it.")).question).toContain(PLAN_REAL_USE_MISSING);
+    const missing = await card(gated.id, "Build it.");
+    expect(missing.question).toContain(PLAN_REAL_USE_MISSING);
+    expect(missing.recommendedOption).toBe("Keep planning");
+    expect(missing.recommendedWhy).toBe("the plan doesn't say how this works in real use (day 1, after updates, a week on)");
     const walked = await c.raw({ featureId: c.feature.id, planFirst: true });
-    expect((await card(walked.id, `Build it.\n${WALK}`)).question).not.toContain(PLAN_REAL_USE_MISSING);
+    const good = await card(walked.id, `Build it.\n${WALK}`);
+    expect(good.question).not.toContain(PLAN_REAL_USE_MISSING);
+    expect(good.recommendedOption).toBe("Approve plan");
+    expect(good.recommendedWhy).toBe("Boss Man's plan checks found nothing missing. It has not judged the plan itself.");
     const plain = await c.raw({ planFirst: true });
     expect((await card(plain.id, "Build it.")).question).not.toContain(PLAN_REAL_USE_MISSING);
+    // BOS-4617: a heading with no colon is a walk-through.
+    const headed = await c.raw({ featureId: c.feature.id, planFirst: true });
+    expect((await card(headed.id, `Build it.\n\n## Real use\n\n${WALK.replace("Real use: ", "- ")}`)).question).not.toContain(PLAN_REAL_USE_MISSING);
+    // BOS-4617: a plan too long to send whole keeps its closing walk-through, and one with none is still told.
+    const long = "Build it.\n".repeat(3_000);
+    const sent = async (end: string) => {
+      const t = await c.raw({ featureId: c.feature.id, planFirst: true });
+      return (await card(t.id, cutPermissionDetail(`${PREAMBLE}${long}${end}`).slice(PREAMBLE.length))).question;
+    };
+    expect(await sent(`\n## Real use\n\n${WALK.replace("Real use: ", "- ")}`)).not.toContain(PLAN_REAL_USE_MISSING);
+    expect(await sent("")).toContain(PLAN_REAL_USE_MISSING);
   });
 
   it("the review wake's guidance names the lifecycle and the fail rule, for every company", () => {

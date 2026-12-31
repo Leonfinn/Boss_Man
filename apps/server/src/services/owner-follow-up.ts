@@ -10,6 +10,7 @@ import type { Db } from "../db/client.js";
 import { agents, companies, decisions, runs, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
 import { mergeContext } from "./decision-context.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import type { WarningTicket } from "./host-warnings.js";
 
 const hhmm = (d: Date) => `${d.toISOString().slice(11, 16)} UTC`;
@@ -103,6 +104,7 @@ export function ownerFollowUp(db: Db, deps: { now: () => Date; raise: (input: Re
         .returning({ question: decisions.question });
       if (!done) return "skipped";
       await record(db, { companyId: s.companyId, kind: "decision_withdrawn", summary: `Boss Man closed "${done.question.slice(0, 120)}" by itself: ${note}`, at: t });
+      await notifyCeoPlansCardClosed(db, s.companyId, open.id, { how: "closed by Boss Man", detail: note });
       return "closed";
     }
     if (s.ceoCard.status !== "open") return "skipped"; // answered: an open notice goes by its ceoCardAnswered closer

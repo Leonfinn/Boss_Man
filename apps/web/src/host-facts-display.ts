@@ -68,6 +68,44 @@ export function stagingFaultLine(d: HostFactsView): string | null {
   return `Staging: ${bits.join("; ")}. This doesn't affect your live Boss Man.`;
 }
 
+/**
+ * BOS-4485: add-ons the host reports as `taken_down`: set up before, containers gone on purpose, volumes kept.
+ * Not a warning: the panel shows them as stopped with how to start them again, and raises no alert. `stopped` is
+ * different: containers exist but are not running (a crash), which stays a warning and is not shown here.
+ */
+export function stoppedAddonLine(d: HostFactsView): string | null {
+  const stopped = Object.entries(d.facts)
+    .filter(([k, f]) => k.startsWith("addon.") && f.value.trim().toLowerCase() === "taken_down")
+    .map(([k]) => k.slice("addon.".length))
+    .sort();
+  if (!stopped.length) return null;
+  const label = (a: string) => ({ tailscale: "private-network", ntfy: "phone-notification", penpot: "design-tool (Penpot)" }[a] ?? a);
+  const names = stopped.map(label);
+  const one = names.length === 1;
+  const how = stopped.includes("penpot")
+    ? " To start Penpot again, run its start command on the host from the Boss Man checkout: docker compose -p boss-man-penpot --env-file .env -f deploy/penpot.yml --profile penpot up -d."
+    : " To start it again, start its containers on the host when you need it.";
+  return `The ${names.join(", ")} add-on${one ? " is" : "s are"} stopped (set up before and taken down on purpose), so this isn't a warning and Boss Man has raised no alert.${one ? how : " Start the one you need again with its own start command on the host."}`;
+}
+
+/**
+ * BOS-4485 review: how the reported-facts list shows a fact's value. An add-on's state is shown in words the owner
+ * knows, never as its raw host value (so `addon.penpot = taken_down` reads as "stopped on purpose").
+ */
+export function factDisplayValue(key: string, value: string): string {
+  if (!key.startsWith("addon.")) return value;
+  const state = value.trim().toLowerCase();
+  const words: Record<string, string> = {
+    running: "running",
+    taken_down: "stopped on purpose",
+    stopped: "stopped",
+    needs_login: "waiting for a login",
+    not_set_up: "not set up",
+    unknown: "unknown",
+  };
+  return words[state] ?? value;
+}
+
 /** The flattened value of the named stopped containers (the server writes it; see host-facts.ts). */
 export const STOPPED_CONTAINERS_KEY = "check.container_status.stopped.names";
 
@@ -128,7 +166,7 @@ export function failingCheckText(key: string, d: HostFactsView, names: string[],
 export type HostImpact = { runnersTotal: number; runnersConnected: number; runsGoing: number };
 /** What Boss Man is doing about one warning: watching it, or the CEO was alerted (the server's host-warnings.ts). */
 export type WarningHandling = {
-  state: "watching" | "ceo_told" | "ceo_answered";
+  state: "watching" | "ceo_told" | "ceo_answered" | "owner_told" | "owner_answered";
   reports: number;
   since: string;
   alertedAt?: string;
@@ -171,12 +209,22 @@ export function warningAdvice(key: string, impact: HostImpact | undefined, handl
   if (key in OWNER_FACT_HELP) return { matters, doing: "Nothing to do on Boss Man's side: only you can give this fact.", needs: `Yes: ${OWNER_FACT_HELP[key]!.where}.` };
   const doing = handling?.ticket
     ? `Ticket ${handling.ticket.ref}: ${handling.ticket.title}. ${warningClaim(handling)}`
+    : handling?.state === "owner_told"
+      ? "Sent straight to your Decisions queue (no agent checked it first because “Update and host alerts” is set to “Straight to me”)."
+    : handling?.state === "owner_answered"
+      ? "You answered this warning's card on your Decisions page. There is no ticket for it yet."
     : handling?.state === "ceo_answered"
       ? `${warningClaim(handling)} There is no ticket for it yet.`
     : handling?.state === "ceo_told"
       ? `${warningClaim(handling)} There is no ticket for it yet. If nobody answers within 30 minutes you are told.`
-      :`Boss Man is watching it. If the next host report (in ${reportedGap}) still shows it, the CEO is told straight away.`;
-  return { matters, doing, needs: "No. Boss Man will ask you with a card if that changes." };
+      : `Boss Man is watching it. If the next host report (in ${reportedGap}) still shows it, the CEO is told straight away.`;
+  const needs =
+    handling?.state === "owner_told" && !handling.ticket
+      ? "Yes: check the card on your Decisions page."
+      : handling?.state === "owner_answered" && !handling.ticket
+        ? "No. Boss Man will raise a new card only if this warning clears and comes back."
+        : "No. Boss Man will ask you with a card if that changes.";
+  return { matters, doing, needs };
 }
 
 /** The line the "Worth a look" block adds for a missing fact or a failing check. */

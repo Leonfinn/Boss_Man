@@ -7,14 +7,16 @@
 // the runner's daemon moves that tag on the project's remote to the commit the deploy was asked
 // for, with the merge token. No agent ever names the tag, the refspec or the commit pushed.
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, sql } from "drizzle-orm";
-import { DEPLOY_REF, deployTagNameProblem, findCredential, parseRepoUrl, riskOf, stagingFirst, ticketRef, type ResolveResult, type RUNNER_FEATURES, type RunnerCommand, type TagResult } from "@boss-man/shared";
+import { DEPLOY_REF, cleanRecommendedWhy, deployTagNameProblem, findCredential, parseRepoUrl, riskOf, stagingFirst, ticketRef, type ResolveResult, type RUNNER_FEATURES, type RunnerCommand, type TagResult } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, decisions, deploys, deployTargets, projects, runners as runnersTable, tickets } from "../db/schema.js";
 import { record } from "./activity.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { olderThan } from "./list-page.js";
 import { readyUrgentFor } from "./priority-group.js";
 import type { AlertInput } from "./alert-ladder.js";
 import { ownerActed } from "./stale-requests.js";
+import { NO_RECOMMENDATION } from "./decisions.js";
 import { withStagingLock } from "./staging-lock.js";
 
 export class DeployError extends Error {
@@ -528,11 +530,17 @@ export function deploysService(
       const ids = past.map((d) => d.id);
       if (ids.length) {
         const at = now();
-        const open = await db.select({ id: decisions.id, context: decisions.context }).from(decisions).where(eq(decisions.status, "open"));
+        const note = "The deploy target was removed, so this deploy no longer exists.";
+        const open = await db.select({ id: decisions.id, companyId: decisions.companyId, context: decisions.context }).from(decisions).where(eq(decisions.status, "open"));
         for (const d of open) {
           const ctx = d.context as { type?: string; deployId?: string };
           if (ctx.type !== "deploy" || !ctx.deployId || !ids.includes(ctx.deployId)) continue;
-          await db.update(decisions).set({ status: "withdrawn", answeredAt: at, dedupeKey: null, context: sql`${decisions.context} || ${JSON.stringify({ withdrawn: { by: "system", note: "The deploy target was removed, so this deploy no longer exists.", at: at.toISOString() } })}::jsonb` }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
+          const [closed] = await db
+            .update(decisions)
+            .set({ status: "withdrawn", answeredAt: at, dedupeKey: null, context: sql`${decisions.context} || ${JSON.stringify({ withdrawn: { by: "system", note, at: at.toISOString() } })}::jsonb` })
+            .where(and(eq(decisions.id, d.id), eq(decisions.status, "open")))
+            .returning({ id: decisions.id });
+          if (closed) await notifyCeoPlansCardClosed(db, d.companyId, d.id, { how: "closed by Boss Man", detail: note });
         }
       }
       const rows = await db.delete(deployTargets).where(eq(deployTargets.id, id)).returning({ id: deployTargets.id, companyId: deployTargets.companyId, name: deployTargets.name });
@@ -628,7 +636,8 @@ export function deploysService(
         kind: "approval",
         question: `${ready ? `${ready.heading}.\n\n` : ""}${again ? "You asked to" : `${agent?.name ?? "An agent"} wants to`} ${again ? "deploy again" : "deploy"} ${again ? `${short(resolved.commit)} (the version from ${again.of.finishedAt?.toISOString().slice(0, 10) ?? "earlier"})` : input.ref}${again ? "" : ships} to ${t.name}${t.isProduction ? " (production)" : ""}.${input.notes ? ` Notes: ${input.notes}` : ""}${tagNote}`,
         options: ["Approve", "Reject"],
-        recommendedOption: "Approve",
+        recommendedOption: input.notes?.trim() ? "Approve" : NO_RECOMMENDATION,
+        ...(input.notes?.trim() ? { recommendedWhy: cleanRecommendedWhy(again ? `this version deployed to ${t.name} successfully before` : `${agent?.name ?? "An agent"} asked for this; their notes are above`) } : {}),
         raisedByAgentId: actor.agentId,
         tier: "owner",
         context: { type: "deploy", deployId: d!.id, ...(resolved.commit ? { commit: resolved.commit } : {}), ...(ready ? { urgent: ready } : {}) },
@@ -667,7 +676,7 @@ export function deploysService(
       const t = await target(d.targetId);
       if (approved) {
         const row = await startWhenApproved(d, t);
-        if (d.ticketId) await ownerActed(db, { companyId: d.companyId, ticketIds: [d.ticketId], reason: `the owner approved deploying ${d.ref} to ${t.name}`, wake, now: now() });
+        if (d.ticketId) await ownerActed(db, { companyId: d.companyId, ticketIds: [d.ticketId], reason: `the owner approved deploying ${d.ref} to ${t.name}`, now: now() });
         return row;
       }
       const [row] = await db
@@ -676,7 +685,7 @@ export function deploysService(
         .where(eq(deploys.id, id))
         .returning();
       if (d.agentId && wake) await wake({ agentId: d.agentId, ticketId: d.ticketId, reason: "deploy rejected", note: `The owner rejected deploying ${d.ref} to ${t.name}. Don't deploy it; raise a decision if you need another way forward.` });
-      if (d.ticketId) await ownerActed(db, { companyId: d.companyId, ticketIds: [d.ticketId], reason: `the owner rejected deploying ${d.ref} to ${t.name}`, wake, now: now() });
+      if (d.ticketId) await ownerActed(db, { companyId: d.companyId, ticketIds: [d.ticketId], reason: `the owner rejected deploying ${d.ref} to ${t.name}`, now: now() });
       return row!;
     },
 
@@ -707,7 +716,7 @@ export function deploysService(
         .returning();
       if (row!.tagResult === "pending") void queueTag(d.id, d.targetId);
       if (input.outcome === "succeeded" && d.ticketId) await deps.onShipped?.(d.ticketId);
-      if (d.ticketId && input.outcome === "succeeded") await ownerActed(db, { companyId: d.companyId, ticketIds: [d.ticketId], reason: `the deploy of ${d.ref} went live`, wake, now: now() });
+      if (d.ticketId && input.outcome === "succeeded") await ownerActed(db, { companyId: d.companyId, ticketIds: [d.ticketId], reason: `the deploy of ${d.ref} went live`, now: now() });
       return row!;
     },
 

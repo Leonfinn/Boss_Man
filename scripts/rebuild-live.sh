@@ -89,9 +89,10 @@ mkdir -p "$BACKUP_DIR"
 (set -o pipefail; umask 077; docker compose exec -T db pg_dump -U bossman bossman | gzip >"$backup.partial") || { rm -f "$backup.partial"; die "the backup failed; nothing was changed."; }
 { [[ -s $backup.partial ]] && gzip -t "$backup.partial"; } || { rm -f "$backup.partial"; die "the backup is empty or damaged; nothing was changed."; }
 mv "$backup.partial" "$backup"
-# Same retention as deploy.sh and the host deployer: only rebuild-*.sql.gz, newest 14 kept.
-old="$(find "$BACKUP_DIR" -maxdepth 1 -type f -name 'rebuild-*.sql.gz' -printf '%T@ %p\n' | sort -rn | tail -n +15 | cut -d' ' -f2-)"
-[[ -z $old ]] || while IFS= read -r f; do rm -f -- "$f"; done <<<"$old"
+# BOS-4053: unified retention and byte-ceiling prune across bossman-*, rebuild-* and daily/*.
+if [[ -f scripts/prune-backups.sh && ! -L scripts/prune-backups.sh ]]; then
+  BOSSMAN_BACKUP_DIR="$BACKUP_DIR" bash scripts/prune-backups.sh || true
+fi
 ls -l "$backup"
 
 step "2/5 Build server-$colour"
@@ -123,7 +124,8 @@ while :; do
   fi
   if [[ $role == standby ]] && { ((sent < 0)) || ((SECONDS - sent >= 30)); }; then
     echo "server-$colour is waiting; telling it to take charge."
-    docker compose kill -s SIGUSR2 "server-$colour" >/dev/null 2>&1 || true; sent=$SECONDS
+    # Sent from inside (BOS-4814): after `compose kill` Docker no longer restarts the container, on a crash or a reboot.
+    docker compose exec -T "server-$colour" sh -c 'kill -USR2 1' >/dev/null 2>&1 || true; sent=$SECONDS
   fi
   ((SECONDS < end)) || break
   sleep "$POLL_SECONDS"
@@ -137,4 +139,4 @@ else
 fi
 docker compose logs --tail 200 "server-$colour" 2>&1 | grep LEADER | tail -5 || true
 logtail="$(docker compose logs --no-color --tail 20 "server-$colour" 2>&1 | cut -c1-300 || true)"
-die "server-$colour didn't take charge at ${commit:0:7} within ${WAIT_SECONDS}s. Last state seen: $last_role. To tell it to take charge by hand: docker compose kill -s SIGUSR2 server-$colour. If the other copy of the server is running, it may still be in charge: docker compose ps. Backup: $backup"$'\n\nLast 20 lines of the server-'"$colour"$' log:\n'"$logtail"
+die "server-$colour didn't take charge at ${commit:0:7} within ${WAIT_SECONDS}s. Last state seen: $last_role. To tell it to take charge by hand: docker compose exec -T server-$colour sh -c 'kill -USR2 1'. If the other copy of the server is running, it may still be in charge: docker compose ps. Backup: $backup"$'\n\nLast 20 lines of the server-'"$colour"$' log:\n'"$logtail"

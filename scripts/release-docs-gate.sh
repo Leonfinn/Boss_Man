@@ -32,6 +32,8 @@
 #    BOS-3203: the line is read from main's newest commit (RELEASE_DOCS_RECORD_REF, default origin/main), not from the commit
 #    being released. Read from the released commit, the line had to be in it, and other code always merged between the
 #    check and the line's own merge, so no commit was ever covered (release #8). Rules 1 and 2 still read the released commit.
+#    BOS-5090: when main's line names a commit the released one does not hold (a check recorded after QA walked it), the
+#    newest earlier value of the line that it does hold is used, with the same rule.
 # 4. Known issues. The public known-issues page (apps/site/src/guides/known-issues.md) must exist with one
 #    "checked: YYYY-MM-DD" line in its front matter, and when there is a previous release, that date may not be older than
 #    the previous release's commit date. Re-checking the list is part of the Monday docs-vs-code check and every release
@@ -118,17 +120,34 @@ known_issues_checked() {
   echo "$date"
 }
 
+# The newest check main's record line has ever named that commit $1 holds; prints it, or returns 1.
+earlier_check() {
+  local c full
+  while read -r c; do
+    full="$(git rev-parse --verify -q "$c^{commit}")" || continue
+    git merge-base --is-ancestor "$full" "$1" || continue
+    echo "$full"
+    return 0
+  done < <(git log --first-parent -m -p --format= -G'Docs checked up to' "$(record_ref "$1")" -- "$CHANGELOG" \
+    | sed -nE 's/^\+<!-- Docs checked up to ([0-9a-f]{7,40}) -->$/\1/p')
+  return 1
+}
+
 cmd_covered() {
-  local sha="${1:?commit}" checked full bad="" f
+  local sha="${1:?commit}" checked full older bad="" f
   checked="$(checked_sha "$sha")" || return 1
   full="$(git rev-parse --verify -q "$checked^{commit}")" || { echo "the docs-checked sha $checked is not in this repository's history" >&2; return 1; }
   if ! git merge-base --is-ancestor "$full" "$sha"; then
-    if git merge-base --is-ancestor "$sha" "$full"; then
+    # BOS-5090: a commit QA walked is older than any check recorded after the walk, so the check it was walked under counts.
+    if older="$(earlier_check "$sha")"; then
+      full="$older"
+    elif git merge-base --is-ancestor "$sha" "$full"; then
       echo "docs were checked up to ${full:0:12}, which is newer than ${sha:0:12}" >&2
+      return 1
     else
       echo "the docs-checked sha ${full:0:12} is not an ancestor of ${sha:0:12}" >&2
+      return 1
     fi
-    return 1
   fi
   while IFS= read -r f; do
     [ -n "$f" ] || continue
@@ -266,8 +285,15 @@ cmd_check() {
     # Release Manager records a check first.
     # The suggested commit must also pass the image label gate, or the next press is refused there (1 Dec 2026: the
     # recorded check named a commit from before the week's labels landed).
-    local ok label="$HERE/changelog-label.sh"
-    if ok="$(cmd_newest_covered 2>/dev/null)" && [ "$ok" != "$sha" ]; then
+    local ok label="$HERE/changelog-label.sh" walked
+    # BOS-5090: with a QA pass only the walked commit can be released, so no newer one is ever offered.
+    if walked="$("$HERE/release-qa-gate.sh" commit "$version" 2>/dev/null)"; then
+      if [ "$walked" = "$sha" ]; then
+        todo=" QA passed this commit for $version, so no other will do: the Release Manager must compare the docs with ${sha:0:12} itself and record that (the \"Docs checked up to\" line in $CHANGELOG), then press Release again with the commit box blank."
+      else
+        todo=" QA passed ${walked:0:12} for $version: run Release again with the commit box blank, which takes that commit."
+      fi
+    elif ok="$(cmd_newest_covered 2>/dev/null)" && [ "$ok" != "$sha" ]; then
       if [ -x "$label" ] && ! RELEASE_NOTES_FILE="$CHANGELOG" "$label" check "$version" "$prev" "$ok" >/dev/null 2>&1; then
         todo=" The newest commit whose docs were checked, ${ok:0:12}, does not hold the \"In image $version\" labels. $RECORD_HINT (Record it on a commit that holds the labels.)"
       else
@@ -304,7 +330,8 @@ cmd_prev() {
   local repo tag sha
   repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY}"
   # BOS-4141: both reads retry a GitHub 429, 5xx or timeout (retry-external.sh); a refusal fails at once.
-  tag="$("$HERE/retry-external.sh" --label "gh release list" -- gh release list --limit 1 --json tagName --jq '.[0].tagName // ""')" || die "could not list the releases"
+  # BOS-4148: never a draft. A rehearsal's throwaway draft is the newest entry while it exists (or after a killed run).
+  tag="$("$HERE/retry-external.sh" --label "gh release list" -- gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // ""')" || die "could not list the releases"
   [ -n "$tag" ] || return 0
   sha="$("$HERE/retry-external.sh" --label "gh api release $tag" -- gh api "repos/$repo/releases/tags/$tag" --jq .target_commitish)" || die "could not read $tag"
   if [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then echo "$sha"; fi

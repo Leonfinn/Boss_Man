@@ -4,7 +4,7 @@
 // then: BOS-3963) AUTO_WRAPUP_TELL_LEAD_MIN before the trial ends, and it lifts by itself when the update is in, fails,
 // is cancelled or the trial is switched back.
 import { randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -12,8 +12,9 @@ import { eq } from "drizzle-orm";
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, checkJobs, projects, runners, runs, settings, tickets, wakes } from "../src/db/schema.js";
+import { agents, checkJobs, companies, decisions, notifications, projects, runners, runs, settings, tickets, wakes } from "../src/db/schema.js";
 import { AUTO_WRAP_EVERY_MS, getHold, WRAP_UP_ASKED, WRAP_UP_AUTO, WRAPUP_HOLD_REASON } from "../src/services/maintenance.js";
+import { updateHoldHistory } from "../src/services/update-hold-history.js";
 import { activeWaits, AUTO_WRAPUP_QUEUED_GRACE_MIN, AUTO_WRAPUP_TELL_LEAD_MIN } from "../src/services/update-waits.js";
 
 const MIN = 60_000;
@@ -78,15 +79,25 @@ async function setup() {
     put("deploy_wait", { decisionId: ID, commit: "b".repeat(40), fromCommit: "a".repeat(40), approvedAt: new Date(clock().getTime() - 5 * MIN).toISOString(), phase: "window", windowUntil: trialEnd.toISOString(), deadline: trialEnd.toISOString(), minutes: 30, origin: "approve" });
   /** The owner's Build and update runners press, queued behind the trial (BOS-1086). */
   const queueRunner = (trialEnd: Date) => put("self_deploy_runner_due", { commit: "b".repeat(40), fromCommit: "a".repeat(40), after: trialEnd.toISOString(), offer: true, pressed: clock().toISOString() });
-  const report = (s: { id: string; target: string; result: string }) =>
-    writeFile(path.join(dir, "outbox", "status.json"), JSON.stringify({ ...s, message: "", from_commit: "a".repeat(40), to_commit: "b".repeat(40), started: clock().toISOString(), ended: s.result === "running" ? "" : clock().toISOString() }));
+  const report = (s: { id: string; target: string; result: string; message?: string; replayed?: string }) =>
+    writeFile(path.join(dir, "outbox", "status.json"), JSON.stringify({ ...s, message: s.message ?? "", from_commit: "a".repeat(40), to_commit: "b".repeat(40), started: clock().toISOString(), ended: s.result === "running" ? "" : clock().toISOString() }));
+  const replayedFile = (s: { id: string; target: string; result: string; message?: string; replayed?: string }) =>
+    writeFile(path.join(dir, "outbox", "replayed.json"), JSON.stringify({ ...s, message: s.message ?? "", from_commit: "a".repeat(40), to_commit: "b".repeat(40), started: clock().toISOString(), ended: clock().toISOString() }));
   const drainFile = (reason?: string) => writeFile(path.join(dir, "inbox", "drain.json"), JSON.stringify({ by: "update-runner.sh", ...(reason ? { reason } : {}) }));
   /** A drain pass after the auto-wrap read interval, so the chain is read on it. */
   const pass = async () => {
     advance(AUTO_WRAP_EVERY_MS);
     await built.maintenance.step();
   };
-  return { ...built, db, close, dir, req, co, ceo, commands, messages, endRun, ticket, worker, advance, maint, put, onTrial, queueRunner, report, drainFile, pass, restart, now: clock };
+  /** The merge order that blocked the runner update on 24 Dec: the live commit is an earlier merge than a runner-update fix. */
+  const runnerFixMerged = async (number: number, liveCommit: string, fixCommit: string) => {
+    await db.update(companies).set({ ticketPrefix: "BOS" }).where(eq(companies.id, co.id));
+    const [p] = await db.insert(projects).values({ companyId: co.id, name: "Development" }).returning();
+    await db.insert(tickets).values({ companyId: co.id, projectId: p!.id, title: "Earlier merge", number: number - 1, mergeCommit: liveCommit, mergedAt: new Date(clock().getTime() - MIN) });
+    await db.insert(tickets).values({ companyId: co.id, projectId: p!.id, title: "Fix update-runner.sh", number, mergeCommit: fixCommit, mergedAt: clock(), touchesRunnerUpdate: true });
+    await put(`live_release:${co.id}`, { old: liveCommit, new: liveCommit });
+  };
+  return { ...built, db, close, dir, req, co, ceo, commands, messages, endRun, ticket, worker, advance, maint, put, onTrial, queueRunner, report, replayedFile, drainFile, pass, restart, runnerFixMerged, now: clock };
 }
 
 describe("Boss Man's own wrap-up for a runner update queued behind a trial (BOS-2786)", () => {
@@ -181,6 +192,69 @@ describe("Boss Man's own wrap-up for a runner update queued behind a trial (BOS-
     await c.maintenance.step();
     expect(await getHold(c.db)).toBeNull();
     expect((await c.maint()).last).toMatchObject({ title: "Wrap-up lifted: the runner update was cancelled" });
+  });
+
+  // BOS-5101: the update is live on trial, a repeat request is refused as "already handled", and the runner update is
+  // queued behind the trial. That replay refusal says nothing about the update: one wrap-up, no "update failed", and
+  // the runner update goes to the host once the trial ends.
+  it("a repeat request refused as already handled is not a failed update: one wrap-up, no false failure, no false unchanged wake, and the runner update starts after the trial", async () => {
+    const c = (ctx = await setup());
+    const trialEnd = new Date(c.now().getTime() + 14 * MIN);
+    await c.onTrial(trialEnd);
+    await c.queueRunner(trialEnd);
+    const avail = { checkedAt: c.now().toISOString(), deployed: "b".repeat(40), tip: "b".repeat(40), commits: [], paths: [], infraPaths: [], runnerChanged: false, changedServices: [], pendingServices: [] };
+    await writeFile(path.join(c.dir, "outbox", "available.json"), JSON.stringify(avail));
+    // The owner's approved update card, for the commit the live server already runs.
+    await c.db.insert(decisions).values({ id: ID, companyId: c.co.id, kind: "approval", question: "Deploy Boss Man?", options: ["Deploy"], recommendedOption: "Deploy", status: "answered", answer: "Deploy", answeredAt: c.now(), context: { type: "self_deploy", target: "server", commit: "b".repeat(40), fromCommit: "a".repeat(40) } } as never);
+    await c.report({ id: ID, target: "server", result: "rejected", message: "Rejected: this request was already handled." });
+    await c.pass();
+    expect(await getHold(c.db)).toMatchObject({ kind: "wrapup", auto: expect.any(Object), forUpdate: "runner" });
+    // The sync pass sees the live server already on the approved commit and the replay refusal: no "did not change" wake.
+    await c.selfDeploy.sync();
+    const wakesNow = await c.db.select().from(wakes);
+    expect(wakesNow.filter((w) => /did not change/.test(w.note ?? ""))).toHaveLength(0);
+    // More passes keep the same one wrap-up: no lift, no second record, and no failed-update notice.
+    await c.pass();
+    await c.pass();
+    expect(await getHold(c.db)).toMatchObject({ kind: "wrapup" });
+    expect(await updateHoldHistory(c.db, c.now).list(10)).toHaveLength(1);
+    const notices = await c.db.select().from(notifications);
+    expect(notices.filter((n) => /update failed/i.test(n.title ?? "") || /still on the earlier version/i.test(n.body ?? "") || /update refused/i.test(n.title ?? ""))).toHaveLength(0);
+    expect((await c.maint()).last?.title ?? "").not.toMatch(/update failed/i);
+    // The trial ends; the queued runner update goes to the host and the wrap-up stays one record until its drain.
+    c.advance(14 * MIN);
+    await c.db.delete(settings).where(eq(settings.key, "deploy_wait"));
+    await c.put("self_deploy_runner_due", { commit: "b".repeat(40), fromCommit: "a".repeat(40), after: new Date(Date.now() - 1000).toISOString(), offer: true, pressed: c.now().toISOString() });
+    await c.selfDeploy.syncPass(null, avail);
+    const req = JSON.parse(await readFile(path.join(c.dir, "inbox", "request.json"), "utf8")) as { target: string; commit: string };
+    expect(req).toMatchObject({ target: "runner", commit: "b".repeat(40) });
+    await c.maintenance.step();
+    expect(await getHold(c.db)).toMatchObject({ kind: "wrapup", tie: { runner: { stage: "building" } } });
+    expect(await updateHoldHistory(c.db, c.now).list(10)).toHaveLength(1);
+  });
+
+  it("new host shape: status.json keeps the real deployed result and replayed.json holds the replay refusal: one wrap-up and no false failure", async () => {
+    const c = (ctx = await setup());
+    const trialEnd = new Date(c.now().getTime() + 14 * MIN);
+    await c.onTrial(trialEnd);
+    await c.queueRunner(trialEnd);
+    const avail = { checkedAt: c.now().toISOString(), deployed: "b".repeat(40), tip: "b".repeat(40), commits: [], paths: [], infraPaths: [], runnerChanged: false, changedServices: [], pendingServices: [] };
+    await writeFile(path.join(c.dir, "outbox", "available.json"), JSON.stringify(avail));
+    await c.db.insert(decisions).values({ id: ID, companyId: c.co.id, kind: "approval", question: "Deploy Boss Man?", options: ["Deploy"], recommendedOption: "Deploy", status: "answered", answer: "Deploy", answeredAt: c.now(), context: { type: "self_deploy", target: "server", commit: "b".repeat(40), fromCommit: "a".repeat(40) } } as never);
+    // The real result is the deployed update; the later re-send was refused into its own replayed.json.
+    await c.report({ id: ID, target: "server", result: "deployed", message: "Deployed aaaaaaaa to bbbbbbbb." });
+    await c.replayedFile({ id: ID, target: "server", result: "rejected", message: "Rejected: this request was already handled.", replayed: "true" });
+    await c.pass();
+    expect(await getHold(c.db)).toMatchObject({ kind: "wrapup", auto: expect.any(Object), forUpdate: "runner" });
+    await c.selfDeploy.sync();
+    const wakesNow = await c.db.select().from(wakes);
+    expect(wakesNow.filter((w) => /did not change/.test(w.note ?? ""))).toHaveLength(0);
+    await c.pass();
+    await c.pass();
+    expect(await getHold(c.db)).toMatchObject({ kind: "wrapup" });
+    expect(await updateHoldHistory(c.db, c.now).list(10)).toHaveLength(1);
+    const notices = await c.db.select().from(notifications);
+    expect(notices.filter((n) => /update failed/i.test(n.title ?? "") || /still on the earlier version/i.test(n.body ?? "") || /update refused/i.test(n.title ?? ""))).toHaveLength(0);
   });
 
   it("drain cap: the runner update is still only queued well after the trial's end, so the wrap-up gives up and work restarts", async () => {
@@ -458,5 +532,98 @@ describe("Boss Man's own wrap-up for a runner update queued behind a trial (BOS-
     await c.queueRunner(new Date(c.now().getTime() - MIN));
     await c.pass();
     expect(await getHold(c.db)).toBeNull();
+  });
+
+  // BOS-4751: 24 Dec. The runner update was queued behind the server update's trial, but a merged change to
+  // scripts/update-runner.sh was newer than the live server commit, so the runner update could not start at all.
+  // Boss Man wrapped up, held checks and asked agents to finish for an update that could never run, then gave up silently.
+  it("a merged update-runner.sh change that is not live: no wrap-up hold or ask, and the owner is told once with the ticket its Updates panel shows (BOS-4751)", async () => {
+    const c = (ctx = await setup());
+    await c.scheduler.wake({ agentId: c.ceo.id, reason: "woken by owner" });
+    await c.scheduler.tick();
+    const trialEnd = new Date(c.now().getTime() + 14 * MIN);
+    await c.onTrial(trialEnd);
+    await c.queueRunner(trialEnd);
+    await c.runnerFixMerged(1717, "b".repeat(40), "c".repeat(40));
+    await c.pass();
+    expect(await getHold(c.db)).toBeNull();
+    c.advance(5 * MIN);
+    await c.maintenance.step();
+    expect(c.messages).toHaveLength(0);
+    // The sync pass tells the owner once, in plain words, naming the ticket that must go live and that nothing is needed.
+    await c.selfDeploy.sync();
+    const notices = async () => (await c.db.select().from(notifications)).filter((n) => n.title === "Runner update is waiting");
+    expect(await notices()).toHaveLength(1);
+    const body = (await notices())[0]!.body;
+    expect(body).toContain("BOS-1717 to go live");
+    expect(body).toContain("You don't need to do anything for the runner update");
+    // The Updates panel carries the same reason (the web renders `blocked` in the same sentence).
+    const queue = (await c.selfDeploy.overview()).runnerQueue!;
+    expect(queue.blocked).toContain("BOS-1717 to go live");
+    expect(queue.why).toBe(queue.blocked);
+    await c.selfDeploy.syncPass(null, null);
+    expect(await notices()).toHaveLength(1);
+  });
+
+  it("when Boss Man's wrap-up gives up, the lifted notice and hold record name the update-script blocker (BOS-4751)", async () => {
+    const c = (ctx = await setup());
+    const trialEnd = new Date(c.now().getTime() + 5 * MIN);
+    await c.onTrial(trialEnd);
+    await c.queueRunner(trialEnd);
+    await c.pass();
+    expect(await getHold(c.db)).not.toBeNull();
+    // The runner-update fix lands during the trial, after Boss Man's wrap-up already started.
+    await c.runnerFixMerged(1717, "b".repeat(40), "c".repeat(40));
+    c.advance(5 * MIN + AUTO_WRAPUP_QUEUED_GRACE_MIN * MIN + 2 * MIN);
+    await c.db.delete(settings).where(eq(settings.key, "deploy_wait"));
+    await c.maintenance.step();
+    expect(await getHold(c.db)).toBeNull();
+    expect((await c.maint()).last?.body).toContain("BOS-1717 to go live");
+    const rec = (await updateHoldHistory(c.db, c.now).list(5))[0]!;
+    expect(rec.endBody).toContain("BOS-1717 to go live");
+    expect(rec.events.map((e) => e.text).join(" ")).toContain("BOS-1717 to go live");
+  });
+
+  it("the owner's wrap-up pressed before go-live, with the queued runner update blocked by an unlive update-script change: lifts at go-live and names the blocker, so work restarts (BOS-4751)", async () => {
+    const c = (ctx = await setup());
+    const approvedAt = c.now().toISOString();
+    await c.put("deploy_wait", { decisionId: ID, commit: "b".repeat(40), fromCommit: "a".repeat(40), approvedAt, phase: "waiting", deadline: new Date(c.now().getTime() + 30 * MIN).toISOString(), minutes: 30, origin: "approve", thenRunners: true });
+    expect((await c.req("POST", "/api/maintenance/wrapup", {})).statusCode).toBeLessThan(300);
+    expect(await getHold(c.db)).toMatchObject({ kind: "wrapup", tie: { server: { stage: "approved", joinedLive: false }, runner: { stage: "queued" } } });
+    // The server update goes live on its trial; the runner update queued behind it is blocked because a merged fix to
+    // scripts/update-runner.sh is newer than what now runs, so it cannot start at the trial's end.
+    c.advance(5 * MIN);
+    const trialEnd = new Date(c.now().getTime() + 15 * MIN);
+    await c.runnerFixMerged(1717, "b".repeat(40), "c".repeat(40));
+    await c.put("deploy_wait", { decisionId: ID, commit: "b".repeat(40), fromCommit: "a".repeat(40), approvedAt, phase: "window", windowUntil: trialEnd.toISOString(), deadline: trialEnd.toISOString(), minutes: 30, origin: "approve", thenRunners: true });
+    await c.queueRunner(trialEnd);
+    await c.maintenance.step();
+    expect(await getHold(c.db)).toBeNull();
+    expect((await c.maint()).last).toMatchObject({ title: "Wrap-up lifted: the runner update did not start", body: expect.stringContaining("BOS-1717 to go live") });
+    expect((await c.maint()).last.body).toContain("Work has restarted.");
+    // Work starts again at once instead of waiting out the trial or the queued grace.
+    const zed = await c.worker("Zed");
+    const t1 = await c.ticket(1, { assigneeAgentId: zed });
+    await c.scheduler.wake({ agentId: zed, reason: "assigned", ticketId: t1 });
+    expect(await c.scheduler.tick()).toMatchObject({ launched: 1 });
+  });
+
+  it("when Boss Man's wrap-up gives up, another blocker (a server update waiting for the host) is named too (BOS-4751)", async () => {
+    const c = (ctx = await setup());
+    const trialEnd = new Date(c.now().getTime() + 5 * MIN);
+    await c.onTrial(trialEnd);
+    await c.queueRunner(trialEnd);
+    await c.pass();
+    expect(await getHold(c.db)).not.toBeNull();
+    // Another lasting blocker: a server update already waiting for the host.
+    await writeFile(path.join(c.dir, "inbox", "request.json"), JSON.stringify({ id: "11111111-2222-4333-8444-555555555555", target: "server", commit: "d".repeat(40) }));
+    c.advance(5 * MIN + AUTO_WRAPUP_QUEUED_GRACE_MIN * MIN + 2 * MIN);
+    await c.db.delete(settings).where(eq(settings.key, "deploy_wait"));
+    await c.maintenance.step();
+    expect(await getHold(c.db)).toBeNull();
+    expect((await c.maint()).last?.body).toContain("already waiting for the host");
+    const rec = (await updateHoldHistory(c.db, c.now).list(5))[0]!;
+    expect(rec.endBody).toContain("already waiting for the host");
+    expect(rec.events.map((e) => e.text).join(" ")).toContain("already waiting for the host");
   });
 });

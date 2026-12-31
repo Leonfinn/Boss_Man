@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 600" width="1160" height="600" role="img" aria-labelledby="rl-title rl-desc">
-  <title id="rl-title">From review to live: reviews by risk level, your sign-off for high-risk work, the merge line, the merge check, the merge, then go-live and the after-merge checks</title>
-  <desc id="rl-desc">A ticket's path after the agent asks for review. First it is reviewed by risk level: trivial and low work by the CEO, medium, high and critical work by a senior developer, and every review the ticket needs must approve. High and critical work also needs your sign-off on a card. Approved work joins the merge line, where urgent work goes first and then the longest wait. Boss Man runs the merge check you chose for the ticket. If it fails, the work has conflicts or nothing changed, the ticket goes back to the agent, who fixes it and asks for review again. If it passes, the branch is merged or a pull request is opened. After the merge the change must go live: the server update, and the runner rebuild if runner code changed. While it waits, the ticket sits in Blocked. Once the change is live, the after-merge checks run and the ticket is done when each has been reported. A ticket with no after-merge checks is done at the merge.</desc>
+  <title id="rl-title">From review to live: reviews by risk level, your sign-off for high-risk work, the merge queue, the merge check, the merge, then go-live and the after-merge checks</title>
+  <desc id="rl-desc">A ticket's path after the agent asks for review. First it is reviewed by risk level: trivial and low work by the CEO, medium, high and critical work by a senior developer, and every review the ticket needs must approve. High and critical work also needs your sign-off on a card. Approved work joins the merge queue, where urgent work goes first and then the longest wait. Boss Man runs the merge check you chose for the ticket. If it fails, the work has conflicts or nothing changed, the ticket goes back to the agent, who fixes it and asks for review again. If it passes, the branch is merged or a pull request is opened. After the merge the change must go live: the server update, and the runner rebuild if runner code changed. While it waits, the ticket sits in Watching. Once the change is live, the after-merge checks run and the ticket is done when each has been reported. A ticket with no after-merge checks is done at the merge.</desc>
   <defs>
     <style>
       .d { font-family: "Archivo Variable", "Archivo", "IBM Plex Sans", Arial, sans-serif; font-stretch: 112%; font-weight: 750; }
@@ -32,7 +32,7 @@
 
   <rect x="480" y="64" width="200" height="190" rx="10" fill="#f7f9fb" stroke="#c3cbd6" stroke-width="1.5"/>
   <rect x="480" y="64" width="200" height="34" rx="10" fill="#17202c"/><rect x="480" y="86" width="200" height="12" fill="#17202c"/>
-  <text x="494" y="87" class="d" font-size="16" fill="#eef2f6">3. Merge line</text>
+  <text x="494" y="87" class="d" font-size="16" fill="#eef2f6">3. Merge queue</text>
   <g class="b" font-size="13" fill="#17202c"><text x="494" y="124">Approved, merging.</text><text x="494" y="146">Urgent work goes first,</text><text x="494" y="164">then the longest wait.</text></g>
   <text x="494" y="198" class="bb" font-size="13" fill="#17202c">See it under Merge queue</text><text x="494" y="216" class="bb" font-size="13" fill="#17202c">in the sidebar.</text>
 
@@ -67,7 +67,7 @@
   <rect x="0" y="380" width="200" height="34" rx="10" fill="#17202c"/><rect x="0" y="402" width="200" height="12" fill="#17202c"/>
   <text x="14" y="403" class="d" font-size="16" fill="#eef2f6">6. Go-live</text>
   <g class="b" font-size="13" fill="#17202c"><text x="14" y="440">The change must be running:</text><text x="14" y="458">the server update, and the</text><text x="14" y="476">runner rebuild if runner</text><text x="14" y="494">code changed.</text></g>
-  <rect x="14" y="512" width="172" height="52" rx="8" fill="#f0b75c"/><text x="26" y="533" class="bb" font-size="13" fill="#17202c">The ticket waits in</text><text x="26" y="551" class="bb" font-size="13" fill="#17202c">Blocked until then.</text>
+  <rect x="14" y="512" width="172" height="52" rx="8" fill="#f0b75c"/><text x="26" y="533" class="bb" font-size="13" fill="#17202c">The ticket waits in</text><text x="26" y="551" class="bb" font-size="13" fill="#17202c">Watching until then.</text>
 
   <rect x="240" y="380" width="200" height="200" rx="10" fill="#f7f9fb" stroke="#c3cbd6" stroke-width="1.5"/>
   <rect x="240" y="380" width="200" height="34" rx="10" fill="#17202c"/><rect x="240" y="402" width="200" height="12" fill="#17202c"/>

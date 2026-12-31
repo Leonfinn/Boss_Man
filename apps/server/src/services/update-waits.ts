@@ -16,8 +16,13 @@
 import { eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { settings } from "../db/schema.js";
-import { DEPLOY_WAIT_KEY } from "./deploy-wait-hold.js";
 import type { AutoWrap, WrapTie } from "./update-chain.js";
+
+/**
+ * The settings key of a server update's wait (deploy-wait.ts). Defined here, not in deploy-wait-hold.ts, so the soft hold
+ * can take its end from `serverWaitOf` below without an import cycle (BOS-4330); deploy-wait-hold.ts re-exports it.
+ */
+export const DEPLOY_WAIT_KEY = "deploy_wait";
 
 /** What can be started while an update waits. The same list names what a wait counts and what its hold stops. */
 export type WorkClass = "agent-run" | "chat" | "update-alert" | "quick-check-runner" | "quick-check-worker" | "merge-check" | "full-check" | "merge-landing";
@@ -77,7 +82,7 @@ export const WAIT_RULES: Record<WaitKind, WaitRule> = {
   "runner-queued": { forUpdate: "runner", waitsFor: [], blocks: [], expectedMin: 60, endMin: 180, atEnd: "give-up", words: "the update in front of it" },
   "runner-building": { forUpdate: "runner", waitsFor: [], blocks: ["agent-run", ...ALL_CHECKS], expectedMin: 15, endMin: 45, atEnd: "give-up", words: "the new runner image to be built" },
   "runner-drain": { forUpdate: "runner", waitsFor: ["agent-run", "chat", "quick-check-runner", "merge-check", "full-check"], blocks: ["agent-run", "quick-check-runner", "merge-check", "full-check"], expectedMin: 30, endMin: 60, atEnd: "go-ahead", words: "running agents and checks to finish" },
-  "runner-landing": { forUpdate: "runner", waitsFor: ["merge-landing"], blocks: ["merge-landing"], expectedMin: 10, endMin: 20, atEnd: "go-ahead", words: "a merge that is being pushed to main" },
+  "runner-landing": { forUpdate: "runner", waitsFor: ["merge-landing"], blocks: ["merge-landing"], expectedMin: 10, endMin: 20, atEnd: "go-ahead", words: "a merge that is going into main" },
   "runner-settle": { forUpdate: "runner", waitsFor: [], blocks: ["agent-run"], expectedMin: 3, endMin: 5, atEnd: "go-ahead", words: "a scheduling pass to end" },
   "runner-launcher": { forUpdate: "runner", waitsFor: [], blocks: ["agent-run"], expectedMin: 5, endMin: 15, atEnd: "give-up", words: "the runner launcher to answer" },
   "runner-reconnect": { forUpdate: "runner", waitsFor: [], blocks: ["agent-run"], expectedMin: 3, endMin: 5, atEnd: "go-ahead", words: "the new runner to connect" },
@@ -90,8 +95,9 @@ export const WAIT_RULES: Record<WaitKind, WaitRule> = {
 /** BOS-2058: a merge landing counts as "being pushed" for at most this long. Past it the swap goes ahead (DR-014: a restart fails an in-flight merge at once, and the gate retries it). */
 export const LANDING_END_MS = WAIT_RULES["runner-landing"].endMin * 60_000;
 /**
- * Which running landings a runner swap still waits on, before the heartbeat test (merge-status.ts landingMergeIds).
- * BOS-2479: one positive rule. A landing counts only while its call that can push to main is going (`pushingSince`, set by
+ * Which running landings a runner swap waits on for their push, before the heartbeat test (merge-status.ts countedLandings).
+ * BOS-4360 added one more kind beside it, on purpose and bounded: a check that has just passed (justPassedLandings below).
+ * BOS-2479: one positive rule. A landing counts here only while its call that can push to main is going (`pushingSince`, set by
  * merge-rounds.ts whilePushing), and for at most LANDING_END_MS from that call's start. Everything before the push (a train
  * seat, a landing turn, a check slot, the check, GitHub CI) is not counted: the swap's own hold can stall each of those, so
  * waiting for them made the swap wait on a merge that waited on the swap. This replaces the list of exceptions that grew one
@@ -102,6 +108,28 @@ export function landingsThatCount(ids: string[], facts: { pushingSince: (id: str
   return ids.filter((id) => {
     const since = facts.pushingSince(id);
     return since !== undefined && !(facts.now - since > LANDING_END_MS);
+  });
+}
+
+/**
+ * BOS-4360: how long a running landing whose merge check has just passed holds a runner swap before its push has begun. The gate
+ * reads the job row every few seconds (CHECK_JOB_POLL_MS) and then starts the push, which landingsThatCount counts. In that gap
+ * nothing counted: on 17 Dec 04:49 UTC a setting-change recreate came 3 s after BOS-4331's full check passed and cut its push
+ * off. Short on purpose: a passed head normally pushes within seconds, and a member behind it, or one waiting for GitHub CI,
+ * stops holding the swap after this (BOS-2479: the swap must not wait on merges its own hold stalls).
+ *
+ * This takes back part of BOS-2479, whose rule was "only a push holds the swap": a passed merge that then waits for its turn
+ * now holds it too, but for these 5 minutes from its pass at most, never the 20 that BOS-2479 fixed. The hold stops new
+ * checks from starting, so no new passes can keep it going. It holds a forced swap ("update now", or the drain's own end)
+ * as well, and that is intended: a push does the same (BOS-1645), and 5 minutes costs less than a check of 30 minutes or more
+ * run again with every merge behind it.
+ */
+export const PASS_TO_PUSH_MS = 5 * 60_000;
+/** BOS-4360: the running landings whose merge check passed less than PASS_TO_PUSH_MS ago (passedAt: the job's end, from check_jobs). */
+export function justPassedLandings(ids: string[], facts: { passedAt: (id: string) => number | undefined; now: number }): string[] {
+  return ids.filter((id) => {
+    const at = facts.passedAt(id);
+    return at !== undefined && facts.now - at < PASS_TO_PUSH_MS;
   });
 }
 
@@ -180,8 +208,27 @@ export type ActiveWait = {
 const plus = (since: string, min: number) => new Date(Date.parse(since) + min * 60_000).toISOString();
 const hhmm = (iso: string) => `${iso.slice(11, 16)} UTC`;
 
-export function describeWait(kind: WaitKind, since: string, detail?: string, endsAtOverride?: string, forUpdateOverride?: ActiveWait["forUpdate"]): ActiveWait {
-  const r = WAIT_RULES[kind];
+/**
+ * BOS-4330: what happens at the end of a server update's quiet wait, which its rule alone can't say (deploy-wait.ts step):
+ *  - "go-ahead": an approved update with only checks or runs in the way is sent then.
+ *  - "if-memory": an approved update while memory is short (or the host has not reported): it is sent only if that has
+ *    cleared by then, else it is marked "Not sent" and the hold lifts.
+ *  - "by-hand": the owner applies it by hand. Boss Man never sends it, so the hold just lifts.
+ */
+export type QuietWaitEnd = "go-ahead" | "if-memory" | "by-hand";
+
+/** Is anything but running checks and runs in the way: memory short, or a host that has not reported? The update is not sent then. */
+export const memoryInTheWay = (why: string[]): boolean => why.some((x) => !/merge checks? (is|are) running|runs are going/.test(x));
+
+/** How the wait a server update is in now ends; undefined past the quiet wait (the build, the trial and the hand-over end as their rules say). */
+export function quietWaitEnd(deploy: DeployWaitRow): QuietWaitEnd | undefined {
+  if (deploy.phase === "sent" || deploy.phase === "window" || deploy.phase === "handover") return undefined;
+  return deploy.origin === "hand" ? "by-hand" : memoryInTheWay(deploy.quiet?.why ?? []) ? "if-memory" : "go-ahead";
+}
+
+export function describeWait(kind: WaitKind, since: string, detail?: string, endsAtOverride?: string, forUpdateOverride?: ActiveWait["forUpdate"], endsBy?: QuietWaitEnd): ActiveWait {
+  const rule = WAIT_RULES[kind];
+  const r = endsBy && endsBy !== "go-ahead" ? { ...rule, atEnd: "give-up" as const } : rule;
   const endsAt = endsAtOverride ?? plus(since, r.endMin);
   return {
     kind,
@@ -191,12 +238,27 @@ export function describeWait(kind: WaitKind, since: string, detail?: string, end
     expectedAt: plus(since, r.expectedMin),
     endsAt,
     atEnd: r.atEnd,
-    endsWords: r.atEnd === "go-ahead" ? `goes ahead at ${hhmm(endsAt)} at the latest` : `ends at ${hhmm(endsAt)} and the hold is lifted`,
+    endsWords: endsBy === "if-memory" ? `at ${hhmm(endsAt)} it goes ahead only if the machine reports enough free memory; if not, it is not sent and the hold is lifted` : r.atEnd === "go-ahead" ? `goes ahead at ${hhmm(endsAt)} at the latest` : `ends at ${hhmm(endsAt)} and the hold is lifted`,
   };
 }
 
 /** The shape of the two settings rows this reads; only the fields it needs. */
-type DeployWaitRow = { phase?: string; approvedAt?: string; sentAt?: string; windowUntil?: string; handoverSince?: string; quiet?: { why?: string[] } };
+export type DeployWaitRow = { phase?: string; origin?: string; approvedAt?: string; sentAt?: string; windowUntil?: string; handoverSince?: string; quiet?: { why?: string[] } };
+
+/**
+ * BOS-4330: the wait a server update's row is in now, when it began and when it ends, from WAIT_RULES. The one place this is
+ * worked out: activeWaits (Settings, server_status updateWaits) and the soft hold's `until` (the merge queue banner, runLimits)
+ * both read it. On 16 Dec the banner said 20:42 (the start plus the soft hold's 3-hour cap) while updateWaits said the same
+ * wait went ahead at 18:42 (its own 60 minutes).
+ */
+export function serverWaitOf(deploy: DeployWaitRow): { kind: WaitKind; since: string; endsAt: string } | null {
+  if (!deploy.approvedAt) return null;
+  const kind: WaitKind = deploy.phase === "sent" ? "server-build" : deploy.phase === "window" ? "server-window" : deploy.phase === "handover" ? "server-handover" : "server-quiet";
+  // The window's own end is the trial's end; it began endMin before that.
+  if (kind === "server-window" && deploy.windowUntil) return { kind, since: plus(deploy.windowUntil, -WAIT_RULES[kind].endMin), endsAt: new Date(Date.parse(deploy.windowUntil)).toISOString() };
+  const since = kind === "server-build" ? (deploy.sentAt ?? deploy.approvedAt) : kind === "server-handover" ? (deploy.handoverSince ?? deploy.approvedAt) : deploy.approvedAt;
+  return { kind, since, endsAt: plus(since, WAIT_RULES[kind].endMin) };
+}
 type HoldRow = { kind?: string; since?: string; deadline?: string; swapWhenDoneAt?: string; force?: boolean; ignoreChecks?: boolean; swapWhenDone?: boolean; wrapSince?: string; forUpdate?: string; settleSince?: string; launcherDownSince?: string; tie?: WrapTie; auto?: AutoWrap };
 
 /**
@@ -286,14 +348,12 @@ export async function activeWaits(db: Db, opts: { landingSince?: string | null; 
   const deploy = rows.find((r) => r.key === DEPLOY_WAIT_KEY)?.value as DeployWaitRow | undefined;
   const hold = rows.find((r) => r.key === "maintenance")?.value as HoldRow | undefined;
   const out: ActiveWait[] = [];
-  let serverEndsAt: string | undefined;
-  if (deploy?.approvedAt) {
+  const server = deploy ? serverWaitOf(deploy) : null;
+  // BOS-4476: a wrap-up tied to the server update ends no earlier than the server wait's own end.
+  const serverEndsAt = server?.endsAt;
+  if (deploy && server) {
     const why = deploy.quiet?.why?.join("; ");
-    const kind: WaitKind = deploy.phase === "sent" ? "server-build" : deploy.phase === "window" ? "server-window" : deploy.phase === "handover" ? "server-handover" : "server-quiet";
-    const since = kind === "server-build" ? (deploy.sentAt ?? deploy.approvedAt) : kind === "server-window" ? (deploy.windowUntil ? plus(deploy.windowUntil, -WAIT_RULES["server-window"].endMin) : deploy.approvedAt) : kind === "server-handover" ? (deploy.handoverSince ?? deploy.approvedAt) : deploy.approvedAt;
-    const wait = describeWait(kind, since, kind === "server-quiet" ? why : undefined);
-    serverEndsAt = wait.endsAt;
-    out.push(wait);
+    out.push(describeWait(server.kind, server.since, server.kind === "server-quiet" ? why : undefined, server.endsAt, undefined, quietWaitEnd(deploy)));
   }
   if (hold?.since) {
     const isWrap = hold.kind === "wrapup";

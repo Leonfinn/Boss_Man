@@ -11,10 +11,11 @@ import { checkNow, serverDown, subscribeServer } from "./server-watch";
 import { Auth } from "./pages/Auth";
 import { lazyPage, PageSuspense } from "./lazy-page";
 import { SETTINGS_PAGE_TITLES, settingsRedirect, type SettingsPage } from "./pages/settings-redirect";
-import { wrapUpWords, type WrapTieView } from "@boss-man/shared";
+import { wrapUpWords, type Purpose, type WrapTieView } from "@boss-man/shared";
 import { atTime, drainTiming, updateWaitExtras, waitingFor, wrapUpBannerText, type RunnerCheckView, type WorkerCheckView } from "./pages/settings/updates";
 import { inLineOf, MergesStuckAlarmFor, MergesStuckBannerFor } from "./components/MergesStuckBanner";
 import { useStartBlock } from "./components/StartBlock";
+import { plainText } from "./components/MessageText";
 import { SearchPalette } from "./components/SearchPalette";
 import { Shortcuts } from "./components/Shortcuts";
 import { PinnedProvider, ShortcutGone } from "./pinned-pages";
@@ -73,24 +74,37 @@ export function SkipToMain({ target }: { target: RefObject<HTMLElement | null> }
 const notifySupported = () => typeof window !== "undefined" && "Notification" in window;
 
 /**
+ * BOS-3724: which feed rows are new, or whose reminder count rose since the last poll, so a reminded card's
+ * existing row alerts the browser again. Exported for a unit test.
+ */
+export function freshFeedNotices(seen: Map<string, string>, items: NoticeFeed["items"]): NoticeFeed["items"] {
+  const fresh: NoticeFeed["items"] = [];
+  for (const n of items) {
+    const key = `${n.remindedCount ?? 0}:${n.remindedAt ?? ""}`;
+    if (seen.get(n.id) !== key) fresh.push(n);
+    seen.set(n.id, key);
+  }
+  return fresh;
+}
+
+/**
  * Shows flags, pages and asks from the notifications feed as browser notifications while no
  * Boss Man tab is visible (R44). The first load only records what's already there, so opening
  * the app never sets off a burst.
  */
 function useFeedNotifications(feed: NoticeFeed | null) {
-  const seen = useRef<Set<string> | null>(null);
+  const seen = useRef<Map<string, string> | null>(null);
   useEffect(() => {
     if (!feed) return;
     if (seen.current === null) {
-      seen.current = new Set(feed.items.map((n) => n.id));
+      seen.current = new Map(feed.items.map((n) => [n.id, `${n.remindedCount ?? 0}:${n.remindedAt ?? ""}`]));
       return;
     }
-    const fresh = feed.items.filter((n) => !seen.current!.has(n.id));
-    for (const n of fresh) seen.current.add(n.id);
+    const fresh = freshFeedNotices(seen.current, feed.items);
     const loud = fresh.filter((n) => n.level !== "note" && !n.readAt);
     if (!loud.length || document.visibilityState === "visible" || !notifySupported() || Notification.permission !== "granted") return;
     const top = loud[0]!;
-    const n = new Notification(loud.length === 1 ? top.title : `${loud.length} new notifications`, { body: loud.length === 1 ? (top.body ?? "") : top.title, tag: "boss-man" });
+    const n = new Notification(loud.length === 1 ? top.title : `${loud.length} new notifications`, { body: loud.length === 1 ? plainText(top.body ?? "") : top.title, tag: "boss-man" });
     n.onclick = () => {
       window.focus();
       window.location.hash = loud.length === 1 ? top.link : "#/notifications";
@@ -411,7 +425,8 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
   // expanded. A saved choice wins. The menu is a bar on a phone, so that width has no strip.
   const narrow = useMediaQuery("(max-width: 1180px)");
   const [collapsed, setCollapsed] = useState<boolean>(collapsedByDefault);
-  const inRoute = COMPANY_SCREENS.has(page) && list.some((c) => c.id === route[1]) ? route[1]! : null;
+  // #/agents/<id> names an agent, so its company comes from the agent: a link to an agent of another company opens it (BOS-4727).
+  const inRoute = page === "agents" ? (list.find((c) => c.agents?.some((a) => a.id === route[1]))?.id ?? null) : COMPANY_SCREENS.has(page) && list.some((c) => c.id === route[1]) ? route[1]! : null;
   const current = list.find((c) => c.id === (inRoute ?? chosen)) ?? list[0];
   // An old bare address such as #/funding carries no company, so the redirect uses the company already
   // selected (BOS-1044), not only the one in the address. It waits for the company list, or it would send
@@ -430,7 +445,9 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
   );
   useEffect(() => {
     if (inRoute && inRoute !== chosen) remember(inRoute, setChosen);
-  }, [inRoute, chosen]);
+    // Only when the address's company changes: picking another company sets `chosen` a moment before the address follows,
+    // and running on that would put the old company straight back (BOS-4727).
+  }, [inRoute]);
   // The browser tab names the page (WCAG 2.4.2, BOS-3806), so tabs and history can be told apart.
   usePageTitle(rawRoute, current?.name);
   // The Decisions menu badge (BOS-969): what needs the owner now, from the server's one count (the
@@ -462,6 +479,13 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
     60_000,
     `setup-open-${current?.id}`,
   );
+  // BOS-4987 review: the sidebar poll stays at 60 s on every page; wizard saves reload it straight away, and leaving
+  // the setup page re-reads it in case a step turned done without a save (the runner connecting).
+  const wasSetupPage = useRef(page === "setup");
+  useEffect(() => {
+    if (wasSetupPage.current && page !== "setup") setupOpen.reload();
+    wasSetupPage.current = page === "setup";
+  }, [page, setupOpen.reload]);
   // (BOS-1485) The company switcher's figure for every company: the same tally call, once per company.
   const companyIds = (companies.data ?? []).map((c) => c.id);
   const companyTallies = usePoll(
@@ -478,11 +502,14 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
     remember(id, setChosen);
     if (COMPANY_SCREENS.has(page)) go(`${page}/${id}`);
     else if (page === "board" || page === "tickets") go("board");
+    else if (page === "agents" && route[1]) go("agents");
   };
-  const createCompany = async (name: string) => {
-    const { company } = await api<{ company: Company }>("/api/companies", { method: "POST", body: { name } });
+  const createCompany = async (name: string, purpose?: Purpose) => {
+    const { company } = await api<{ company: Company }>("/api/companies", { method: "POST", body: { name, ...(purpose ? { purpose } : {}) } });
     companies.reload();
     remember(company.id, setChosen);
+    // BOS-3864: go to the company's first screen (its board), where the purpose prompt and the starter team live, before
+    // any project question, so a new owner approves the team in the same path they created the company.
     go("board");
   };
   const mine = current ? [current] : [];
@@ -589,7 +616,7 @@ function Signed({ onLogout, username, initialPreferences }: { onLogout: () => vo
         ) : page === "shortcut-gone" && route[1] ? (
           <ShortcutGone id={route[1]} />
         ) : page === "setup" ? (
-          <Setup companies={list} go={go} onChanged={companies.reload} />
+          <Setup companies={list} go={go} onChanged={companies.reload} onSetupChanged={() => setupOpen.reload()} />
         ) : page === "decisions" ? (
           <Decisions decisions={(decisions.data ?? []).filter((d) => !current || d.companyId === current.id)} elsewhere={list.filter((c) => c.id !== current?.id).map((c) => ({ id: c.id, name: c.name, count: companyTallies.data?.[c.id]?.open ?? (decisions.data ?? []).filter((d) => d.companyId === c.id && !d.waiting).length })).filter((c) => c.count)} onPickCompany={pick} companies={mine} loaded={decisions.data !== null} loadError={decisions.error !== null} agentsWorking={runs.data?.length ?? 0} advised={(advised.data ?? []).filter((a) => !current || a.companyId === current.id)} withTeam={(teamAlerts.data ?? []).filter((a) => !current || a.companyId === current.id)} closedNotices={(closedNotices.data ?? []).filter((a) => !current || a.companyId === current.id)} onAnswered={() => { decisions.reload(); decisionsTally.reload(); }} tally={decisionsTally.data} startBlock={startBlock} banner={(place: boolean | "alarm") => (place === "alarm" ? <MergesStuckAlarmFor companyId={current?.id} /> : <>{place ? null : <MergesStuckAlarmFor companyId={current?.id} />}<MergesStuckBannerFor companyId={current?.id} /><PageSuspense fallback={null}><SetupChecklist companyId={current?.id} go={go} folded={place} /></PageSuspense></>)} />
         ) : (

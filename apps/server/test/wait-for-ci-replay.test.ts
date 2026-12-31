@@ -18,7 +18,7 @@ import { checkQueue, QUICK_STARVE_MS } from "../src/services/check-queue.js";
 import { ciStep } from "../src/services/merge-ci-step.js";
 import type { MergeAttempt } from "../src/services/merge-attempt.js";
 import type { CiStop } from "../src/services/ci-publish.js";
-import { setWaitForCi } from "../src/services/merge-status.js";
+import { gatesMerges } from "@boss-man/shared";
 import { resetTrains } from "../src/services/merge-train.js";
 import { reviewContext, type ReviewDeps } from "../src/services/review-ctx.js";
 import type { ReviewSelf } from "../src/services/review.js";
@@ -182,7 +182,7 @@ describe("24-hour live replay: unticking Wait for GitHub CI (15-16 Dec, BOS-4325
     const [co] = await db.insert(companies).values({ name: "CI Replay Co" }).returning();
     const [proj] = await db
       .insert(projects)
-      .values({ companyId: co!.id, name: "Main", repoUrl: "https://github.com/example/app.git", verifyCommand: "pnpm test" })
+      .values({ companyId: co!.id, name: "Main", repoUrl: "https://github.com/example/app.git", verifyCommand: "pnpm test", githubCi: "every_merge" })
       .returning();
     const [dev] = await db.insert(agents).values({ companyId: co!.id, name: "Dev", role: "worker", agentKind: "claude", title: "Developer" }).returning();
 
@@ -248,8 +248,17 @@ describe("24-hour live replay: unticking Wait for GitHub CI (15-16 Dec, BOS-4325
 
     let rctx = makeCtx();
     const fakeSelf = { startLanding: () => undefined, releaseHolds: async () => 0 } as unknown as ReviewSelf;
-    // Start the day with "Wait for GitHub CI before merging" ticked ON (as on 16 Dec before 15:30 UTC).
-    await setWaitForCi.call(fakeSelf, rctx, true);
+    // BOS-4370: the company switch is folded into the project's GitHub CI setting. "Ticked" is "Every merge"; "unticked" is what
+    // the migration maps an unticked switch to, "Only before review of CI and image changes" (review_only).
+    const setMode = async (mode: "every_merge" | "review_only") => {
+      await db.update(projects).set({ githubCi: mode }).where(eq(projects.id, proj!.id));
+    };
+    const wanted = async () => {
+      const [row] = await db.select({ value: projects.githubCi }).from(projects).where(eq(projects.id, proj!.id));
+      return gatesMerges(row?.value);
+    };
+    // Start the day on "Every merge" (as on 16 Dec before 15:30 UTC, with the switch ticked).
+    await setMode("every_merge");
     let commitSeq = 1;
     const nextSha = () => (commitSeq++).toString(16).padStart(40, "0");
 
@@ -275,6 +284,7 @@ describe("24-hour live replay: unticking Wait for GitHub CI (15-16 Dec, BOS-4325
         landing: "merge" as const,
         gitHost: "github" as const,
         gitApiBase: "https://api.github.com",
+        githubCi: "every_merge",
         touch: async () => undefined,
         inReview: async () => true,
         leftReview: async () => false,
@@ -333,15 +343,15 @@ describe("24-hour live replay: unticking Wait for GitHub CI (15-16 Dec, BOS-4325
     };
 
     for (const row of DEC16_LINE) {
-      // Cross the 15:30 UTC owner untick: flip wait_for_ci = false in Postgres and wake all in-flight CI waits.
+      // Cross the 15:30 UTC owner untick: change the project's GitHub CI setting (BOS-4370) and wake all in-flight CI waits.
       if (phase === "before" && row.at >= DEC16_WINDOW.untickAt) {
         phase = "stopping";
-        await setWaitForCi.call(fakeSelf, rctx, false);
-        expect(await rctx.waitForCi()).toBe(false);
+        await setMode("review_only");
+        expect(await wanted()).toBe(false);
         for (const a of active.values()) {
           if (a.inFlight) {
-            // Mirrors merge-rounds.ts trainCi watch poll: re-read waitForCi() live and set disabled + stopped.
-            if (!(await rctx.waitForCi())) {
+            // Mirrors merge-rounds.ts trainCi watch poll: re-read the project's setting live (ciWantedNow) and set disabled + stopped.
+            if (!(await wanted())) {
               await stopInFlight(a, true);
             }
           }
@@ -355,7 +365,7 @@ describe("24-hour live replay: unticking Wait for GitHub CI (15-16 Dec, BOS-4325
         active.clear();
         rctx = makeCtx();
         stats.takeovers++;
-        expect(await rctx.waitForCi()).toBe(false);
+        expect(await wanted()).toBe(false);
         continue;
       }
 
@@ -433,7 +443,7 @@ describe("24-hour live replay: unticking Wait for GitHub CI (15-16 Dec, BOS-4325
     expect(stats.ghReadsAfter).toBe(0);
 
     // Re-ticking the setting takes effect live without a restart.
-    await setWaitForCi.call(fakeSelf, rctx, true);
+    await setMode("every_merge");
     const reEnabled = await startAttempt("C", DEC16_WINDOW.to);
     expect(await reEnabled.step.ciNow()).not.toBeNull();
   }, 60_000);

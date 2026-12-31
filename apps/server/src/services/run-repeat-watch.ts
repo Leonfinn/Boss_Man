@@ -12,7 +12,7 @@
 //
 // The thresholds are fixed constants for now. The owner's Settings ceiling (item 2 of the feature) comes after two weeks
 // of these notes; every crossing is kept as an activity row (kind RUN_REPEAT_KIND) with its figures as that evidence.
-import { and, eq, gte, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gte, isNull, lt, sql } from "drizzle-orm";
 import { recordsPlanCost, ticketRef, untrusted, UNTRUSTED_NOTE } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { activity, agents, checkJobs, companies, costEvents, fundingSources, runnerEvents, runs, settings, tickets } from "../db/schema.js";
@@ -51,7 +51,7 @@ const MIN = 60_000;
 const DAY_MS = 86_400_000;
 
 /** One tool call of the run, folded from its start and update events. */
-export type ToolCall = { id: string; title: string | null; toolKind: string | null; input: string | null; status: string | null; result: string | null; firstAt: number; lastAt: number };
+export type ToolCall = { id: string; title: string | null; toolKind: string | null; input: string | null; inputHash?: string | null; status: string | null; result: string | null; firstAt: number; lastAt: number };
 
 export type RunFacts = {
   now: number;
@@ -115,7 +115,9 @@ export function evaluateRun(f: RunFacts): RepeatFindings | null {
   for (const c of counted) {
     const what = [c.title, c.input].filter(Boolean).join(": ");
     if (!what) continue;
-    const key = `${c.toolKind ?? ""}\u0000${c.title ?? ""}\u0000${c.input ?? ""}`;
+    // The input digest covers the whole raw input (BOS-4739), so different edits of one file are different calls;
+    // an older runner that sends none falls back to the short input summary as before.
+    const key = `${c.toolKind ?? ""}\u0000${c.title ?? ""}\u0000${c.inputHash ?? c.input ?? ""}`;
     const e = byInput.get(key) ?? { what, count: 0 };
     e.count++;
     byInput.set(key, e);
@@ -199,6 +201,7 @@ async function toolCalls(db: Db, runId: string): Promise<ToolCall[]> {
       toolKind: sql<string | null>`${runnerEvents.payload}->'update'->>'toolKind'`,
       status: sql<string | null>`${runnerEvents.payload}->'update'->>'status'`,
       input: sql<string | null>`${runnerEvents.payload}->'update'->>'inputSummary'`,
+      inputHash: sql<string | null>`${runnerEvents.payload}->'update'->>'inputHash'`,
       result: sql<string | null>`${runnerEvents.payload}->'update'->>'resultSummary'`,
       at: runnerEvents.occurredAt,
     })
@@ -210,16 +213,61 @@ async function toolCalls(db: Db, runId: string): Promise<ToolCall[]> {
   for (const r of rows) {
     if (!r.id) continue;
     const at = new Date(r.at).getTime();
-    const c = calls.get(r.id) ?? { id: r.id, title: null, toolKind: null, input: null, status: null, result: null, firstAt: at, lastAt: at };
+    const c = calls.get(r.id) ?? { id: r.id, title: null, toolKind: null, input: null, inputHash: null, status: null, result: null, firstAt: at, lastAt: at };
     c.title = r.title || c.title;
     c.toolKind = r.toolKind || c.toolKind;
     c.input = r.input || c.input;
+    c.inputHash = r.inputHash || c.inputHash;
     c.status = r.status || c.status;
     c.result = r.result || c.result;
     c.lastAt = at;
     calls.set(r.id, c);
   }
   return [...calls.values()];
+}
+
+export type RepeatWatchRow = {
+  id: string;
+  at: string;
+  ticket: string | null;
+  agent: string | null;
+  runId: string | null;
+  sent: boolean;
+  summary: string;
+  repeat: RepeatFindings["repeat"];
+  error: RepeatFindings["error"];
+  idle: RepeatFindings["idle"];
+};
+
+/** The watch's activity rows in [from, to) for one company, newest first, with each crossing's signals and figures. */
+export async function repeatWatchRows(db: Db, companyId: string, from: Date, to: Date, limit: number, offset: number): Promise<RepeatWatchRow[]> {
+  const rows = await db
+    .select({ id: activity.id, at: activity.at, detail: activity.detail, summary: activity.summary, number: tickets.number, prefix: companies.ticketPrefix, agent: agents.name })
+    .from(activity)
+    .leftJoin(tickets, eq(tickets.id, activity.ticketId))
+    .leftJoin(companies, eq(companies.id, activity.companyId))
+    .leftJoin(agents, eq(agents.id, activity.agentId))
+    .where(and(eq(activity.companyId, companyId), eq(activity.kind, RUN_REPEAT_KIND), gte(activity.at, from), lt(activity.at, to)))
+    .orderBy(desc(activity.at), desc(activity.id))
+    .limit(limit)
+    .offset(offset);
+  return rows.map((r) => {
+    const d = (r.detail ?? {}) as Partial<RepeatFindings> & { runId?: string; sent?: boolean };
+    return {
+      id: r.id,
+      at: r.at.toISOString(),
+      ticket: ticketRef(r.prefix, r.number),
+      agent: r.agent ?? null,
+      runId: d.runId ?? null,
+      sent: d.sent === true,
+      summary: r.summary,
+      // The repeated call's title/input and the repeated error's output are written by an agent or a tool (web page,
+      // command output), so they reach the reader inside an untrusted block, clipped as the CEO's note does (BOS-4548).
+      repeat: d.repeat ? { ...d.repeat, what: untrusted("run's repeated tool call", clip(d.repeat.what, 120)) } : null,
+      error: d.error ? { ...d.error, text: untrusted("run's repeated tool output", clip(d.error.text, 120)) } : null,
+      idle: d.idle ?? null,
+    };
+  });
 }
 
 export function runRepeatWatch(db: Db, deps: RunRepeatDeps) {
@@ -271,10 +319,13 @@ export function runRepeatWatch(db: Db, deps: RunRepeatDeps) {
     for (const r of live) {
       // The CEO is the one told: a note about its own run would wake the run's own agent about itself.
       if (!r.agentId || r.agentRole === "ceo") continue;
+      // Keyed on the run id, with a generous time margin rather than `at >= startedAt`: the marker is stamped with the
+      // sweep pass's start time, which can be earlier than a run that started while that pass was running (BOS-4548).
+      // The margin keeps the lookup bounded; the partial index activity_repeat_watch covers it.
       const [marked] = await db
         .select({ id: activity.id })
         .from(activity)
-        .where(and(eq(activity.companyId, r.companyId), gte(activity.at, r.startedAt), eq(activity.kind, RUN_REPEAT_KIND), sql`${activity.detail}->>'runId' = ${r.id}`))
+        .where(and(eq(activity.companyId, r.companyId), eq(activity.kind, RUN_REPEAT_KIND), gte(activity.at, new Date(r.startedAt.getTime() - DAY_MS)), sql`${activity.detail}->>'runId' = ${r.id}`))
         .limit(1);
       if (marked) continue;
       const progressFrom = Math.max(r.startedAt.getTime(), r.stateChangedAt.getTime(), r.progressAt?.getTime() ?? 0);

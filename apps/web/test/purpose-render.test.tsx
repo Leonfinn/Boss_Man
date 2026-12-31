@@ -55,11 +55,11 @@ const company: Company = {
   mission: null,
   paused: false,
   purpose: "documents",
-  purposeToggles: { setupCodeSteps: false, hireRolesFirst: ["Writer", "Researcher"], documentsCloseWithoutRepo: true, usabilityGateNoCode: true, codeRules: false, codeLessonSkills: false, homelabSkills: false, infraReviewOffered: false, decisionRecords: false, mergeTrain: false },
+  purposeToggles: { setupCodeSteps: false, hireRolesFirst: ["Writer", "Researcher"], documentsCloseWithoutRepo: true, usabilityGateNoCode: true, codeRules: false, codeLessonSkills: false, homelabSkills: false, mergeTrain: false },
   agents: [],
 } as Company;
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="card" style="padding:16px"><h1>Settings</h1>${renderToStaticMarkup(<PurposeSetting company={company} onChanged={() => {}} />)}</div></main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><div class="card" style="padding:16px"><h1>Settings</h1>${renderToStaticMarkup(<PurposeSetting company={company} onChanged={() => {}} />)}</div></main></body></html>`;
 
 type Box = { left: number; right: number; top: number; bottom: number; width: number; height: number };
 const read = () => {
@@ -84,7 +84,7 @@ const devices = [
 // BOS-3941: the owner's case: Purpose not set, merge train on. The boxes show what the company really does, each with its
 // source line, and nothing runs off the page at the three devices.
 const unsetCompany: Company = { id: "c2", name: "Fernleaf Studio", mission: null, paused: false, mergeTrainOn: true, agents: [] } as Company;
-const unsetHtml = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main"><div class="card" style="padding:16px"><h1>Settings</h1>${renderToStaticMarkup(<PurposeSetting company={unsetCompany} onChanged={() => {}} />)}</div></main></body></html>`;
+const unsetHtml = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main"><div class="card" style="padding:16px"><h1>Settings</h1>${renderToStaticMarkup(<PurposeSetting company={unsetCompany} onChanged={() => {}} />)}</div></main></body></html>`;
 
 describe.skipIf(!browser)("Purpose not set, merge train on, in a real browser (BOS-3941)", () => {
   for (const d of devices) {
@@ -103,7 +103,7 @@ describe.skipIf(!browser)("Purpose not set, merge train on, in a real browser (B
         const train = got.rows.find((r) => r.text.includes("Merge approved work in order"))!;
         expect(train.checked).toBe(true);
         expect(train.text).toContain("Limits and checks");
-        expect(got.rows).toHaveLength(9);
+        expect(got.rows).toHaveLength(7);
         for (const r of got.rows) {
           expect(r.height).toBeGreaterThan(0);
           expect(r.right).toBeLessThanOrEqual(got.mainWidth + 1);

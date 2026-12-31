@@ -11,7 +11,7 @@ import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { sharedDatabase } from "./helpers/shared-server.js";
 import { activity, checkJobs, tickets } from "../src/db/schema.js";
-import { clashWords, leftLineSince, lineEvent, MERGE_LINE_KIND, recordCancelled, type MergeLineEvent } from "../src/services/merge-line.js";
+import { clashWords, leftLineSince, lineEvent, MERGE_LINE_KIND, newestSeatHold, recordCancelled, type MergeLineEvent } from "../src/services/merge-line.js";
 import { buildBrief } from "../src/services/brief.js";
 import { approveAndWait } from "./helpers.js";
 import { CHECK_JOBS, playQueue, QUEUE_PREPARED, type CheckAnswer } from "./helpers/queue-runner.js";
@@ -203,7 +203,7 @@ describe("the merge line's timeline (BOS-769)", () => {
     await approveAndWait(c.req, c.ticket.id);
     expect((await c.line()).length).toBeGreaterThan(0);
     const brief = await buildBrief(c.db, { companyId: c.company.id, agentId: c.worker.id, role: "worker", since: null, now: new Date() });
-    expect(brief).not.toContain("Merge line:");
+    expect(brief).not.toContain("Merge queue:");
   });
 
   // The worker brief above only lists open tickets, so it would pass even with no filter. The CEO brief lists every
@@ -216,7 +216,7 @@ describe("the merge line's timeline (BOS-769)", () => {
     await c.db.insert(activity).values({ companyId: c.company.id, ticketId: c.ticket.id, kind: "state", summary: "Moved to in_progress by the owner", at: new Date() });
     const brief = await buildBrief(c.db, { companyId: c.company.id, agentId: c.worker.id, role: "ceo", since: null, now: new Date() });
     expect(brief).toContain("Moved to in_progress by the owner");
-    expect(brief).not.toContain("Merge line:");
+    expect(brief).not.toContain("Merge queue:");
   });
 });
 
@@ -232,7 +232,7 @@ describe("recordCancelled (BOS-3542)", () => {
     const rows = await c.line();
     expect(rows.map((r) => r.detail.event)).toEqual(["attempt", "left"]);
     expect(rows[1]!.detail).toMatchObject({ event: "left", to: "cancelled", by: sayWho });
-    expect(rows[1]!.summary).toBe(`Merge line: the merge attempt was stopped by ${sayWho}; it gave up its place in line`);
+    expect(rows[1]!.summary).toBe(`Merge queue: the merge attempt was stopped by ${sayWho}; it gave up its place in the merge queue`);
     expect(await leftLineSince(c.db, t.id, begun)).toBe(true);
     // A fresh attempt begun after the stop is not ended by it.
     const later = new Date(begun.getTime() + 60 * 60_000);
@@ -249,6 +249,61 @@ describe("recordCancelled (BOS-3542)", () => {
     await recordCancelled(c.db, t, sayWho);
     expect(await leftLineSince(c.db, t.id, begun)).toBe(true);
     expect((await c.line()).map((r) => r.detail)).toEqual([{ event: "left", to: "cancelled", by: sayWho }]);
+  });
+});
+
+// BOS-4217: a seat hold now carries why it is happening, so newestSeatHold reads it back for the Merge queue page and the
+// reading; a wait that changes cause (slots full → update hold → restart) is a new hold row, not the same one kept open.
+describe("seat wait reasons on the merge line (BOS-4217)", () => {
+  it("records the reason on the hold and reads it back while it is the newest row", async () => {
+    const c = await setup({ handQueue: true });
+    const t = { id: c.ticket.id, companyId: c.company.id };
+    const at0 = new Date(Date.now() + 1_000);
+    const at1 = new Date(at0.getTime() + 5 * 60_000);
+    const at2 = new Date(at1.getTime() + 5 * 60_000);
+    await lineEvent(c.db, t, { event: "attempt", by: "Boss Man" }, new Date(at0.getTime() - 1_000));
+    await lineEvent(c.db, t, { event: "hold_started", hold: "train", why: "slots_full", note: "waiting for a place in the merge queue" }, at0);
+    expect(await newestSeatHold(c.db, t.id)).toMatchObject({ reason: "slots_full", detail: null });
+    const rows = await c.line();
+    expect(rows.at(-1)!.detail).toMatchObject({ event: "hold_started", hold: "train", why: "slots_full" });
+    // An update hold is a different hold: the first one ends and a new row carries the new reason.
+    await lineEvent(c.db, t, { event: "hold_started", hold: "train", why: "update_hold", note: "waiting for a place in the merge queue" }, at1);
+    const after = await c.line();
+    expect(after.map((r) => r.detail.event)).toEqual(["attempt", "hold_started", "hold_ended", "hold_started"]);
+    expect(after.at(-1)!.detail).toMatchObject({ event: "hold_started", why: "update_hold" });
+    expect(await newestSeatHold(c.db, t.id)).toMatchObject({ reason: "update_hold" });
+    // Once it is seated (a check starts), the newest row is not a seat hold any more.
+    await lineEvent(c.db, t, { event: "check_queued", check: "pnpm test", way: "gate" }, at2);
+    expect(await newestSeatHold(c.db, t.id)).toBeNull();
+  });
+
+  it("keeps an 'other' reason's own words so the page can show them", async () => {
+    const c = await setup({ handQueue: true });
+    const t = { id: c.ticket.id, companyId: c.company.id };
+    await lineEvent(c.db, t, { event: "attempt", by: "Boss Man" }, new Date(Date.now() - 1_000));
+    await lineEvent(c.db, t, { event: "hold_started", hold: "train", why: "other", whyText: "the fix for a broken main is landing first" }, new Date());
+    expect(await newestSeatHold(c.db, t.id)).toMatchObject({ reason: "other", detail: "the fix for a broken main is landing first" });
+  });
+
+  it("records the interruption reason for a merge the restart cap holds, and ends it when its attempt starts", async () => {
+    const c = await setup({ handQueue: true });
+    const t = { id: c.ticket.id, companyId: c.company.id };
+    const at0 = new Date(Date.now() + 1_000);
+    const at1 = new Date(at0.getTime() + 5 * 60_000);
+    await lineEvent(c.db, t, { event: "attempt", by: "Boss Man" }, new Date(at0.getTime() - 1_000));
+    await lineEvent(c.db, t, { event: "hold_started", hold: "train", why: "interrupted", note: "waiting to restart after the server restart, a few restarts at a time" }, at0);
+    expect(await newestSeatHold(c.db, t.id)).toMatchObject({ reason: "interrupted" });
+    // A repeat of the same hold while the cap still holds it is not written again.
+    await lineEvent(c.db, t, { event: "hold_started", hold: "train", why: "interrupted", note: "waiting to restart after the server restart, a few restarts at a time" }, new Date(at0.getTime() + 60_000));
+    expect((await c.line()).filter((r) => (r.detail as { event?: string }).event === "hold_started")).toHaveLength(1);
+    // Starting again (the attempt row) means the newest row is no longer the hold, and the check starting ends the hold; a
+    // later wait is not read as an interruption either.
+    await lineEvent(c.db, t, { event: "attempt", by: "Boss Man" }, at1);
+    expect(await newestSeatHold(c.db, t.id)).toBeNull();
+    await lineEvent(c.db, t, { event: "check_queued", check: "pnpm test", way: "gate" }, new Date(at1.getTime() + 1_000));
+    expect(await newestSeatHold(c.db, t.id)).toBeNull();
+    const events = (await c.line()).map((r) => (r.detail as { event: string }).event);
+    expect(events).toEqual(["attempt", "hold_started", "attempt", "hold_ended", "check_queued"]);
   });
 });
 

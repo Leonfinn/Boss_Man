@@ -188,6 +188,9 @@ describe("after-merge criteria: a never-merged ticket holds every unreported cri
     // A ticket with changes waiting to merge, or one already merged, keeps the after-merge rule.
     expect(await holdableUnreported(db, { id: t.id, mergeCommit: t.mergeCommit, criteria: t.acceptanceCriteria, note: t.stateNote }, true)).toBe(false);
     expect(await holdableUnreported(db, { id: t.id, mergeCommit: "a".repeat(40), criteria: t.acceptanceCriteria, note: t.stateNote }, false)).toBe(false);
+    // BOS-4626: a no-code ticket whose approved work landed is landed too, with no merge commit.
+    const noCode = await made({ noCode: true, mergeCommit: null, mergedAt: new Date(), acceptanceCriteria: [BEFORE, LIVE], stateNote: note });
+    expect(await holdableUnreported(db, { id: noCode.id, mergeCommit: noCode.mergeCommit, noCode: noCode.noCode, mergedAt: noCode.mergedAt, criteria: noCode.acceptanceCriteria, note: noCode.stateNote }, false)).toBe(false);
     // Every criterion reported: nothing to hold.
     expect(await holdableUnreported(db, { id: t.id, mergeCommit: null, criteria: [LIVE], note: `${LIVE.text} pass` }, false)).toBe(false);
     // A check ticket tied to it settles that criterion: the close is allowed, as it always was (BOS-2417).
@@ -263,6 +266,23 @@ describe("after-merge criteria", () => {
     expect(note).toContain("[not reported]");
     expect(note).toContain("checked after merge");
     expect(note).toMatch(/approve with the after-merge ones still unreported/);
+  });
+
+  // BOS-4604: the BOS-4576 note gave "1 pass" for a before-merge criterion and restated the after-merge one's
+  // words in the same sentence. At the move to review that sentence must not record the after-merge one as passed.
+  it("a numbered pass does not record a shared-words after-merge criterion as passed at the move to review", async () => {
+    const C1 = "The start and end of the trial, runner build, drain and swap can each be read after an update: a test shows any new record, and the ticket says where to read each of the four";
+    const C2 = { text: "On the next real server update with a runner update, the minutes spent in trial, runner build, drain and swap are written on this ticket", after: "merge" as const };
+    const NOTE = "1 pass: start, end and minutes of trial, runner build, drain and swap are kept on the update's record; new tests pass and the ticket says where to read each. 2 is checked after merge, on the next real server and runner update.";
+    const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [C1, C2] });
+    const c = await ctx.agent(ctx.dev.id);
+    const r = await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "review", summary: NOTE } });
+    expect(textOf(r)).toContain("is now review");
+    const row = await ctx.row(t.id);
+    expect(readVerdicts([C1, C2], row.stateNote).map((v) => v.verdict)).toEqual(["pass", null]);
+    const note = (await ctx.db.select().from(wakes)).filter((w) => w.agentId === ctx.co.ceo.id && w.reason === "review requested").at(-1)?.note ?? "";
+    expect(note).toContain(`[pass] ${C1}`);
+    expect(note).toContain(`[not reported] ${C2.text}`);
   });
 
   it("still refuses review while a before-merge criterion is unreported", async () => {
@@ -381,7 +401,7 @@ describe("after-merge criteria", () => {
 
     // The assignee puts the live check in front of the owner; the owner answers the card.
     const c = await ctx.agent(dev.id);
-    const asked = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "Does it answer from your Tailscale name on your machine?", options: ["Yes, it works", "No, it does not"], recommended: "Yes, it works", triedFirst: "Deployed it and checked from my own shell; only the owner's host can reach it.", blocksTicketId: t.id, criterion: 2, optionVerdicts: { "Yes, it works": "pass", "No, it does not": "fail" } } }));
+    const asked = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "Does it answer from your Tailscale name on your machine?", options: ["Yes, it works", "No, it does not"], recommended: "Yes, it works", recommendedWhy: "the owner's answer settles whether the live check passes", triedFirst: "Deployed it and checked from my own shell; only the owner's host can reach it.", blocksTicketId: t.id, criterion: 2, optionVerdicts: { "Yes, it works": "pass", "No, it does not": "fail" } } }));
     expect(asked).toMatch(/decision/i);
     const [card] = await db.select().from(decisions).where(eq(decisions.question, "Does it answer from your Tailscale name on your machine?"));
     expect((await req("POST", `/api/decisions/${card!.id}/answer`, { answer: "Yes, it works" })).statusCode).toBe(200);
@@ -406,7 +426,7 @@ describe("after-merge criteria", () => {
   const verdictsFor = (options: string[]) => Object.fromEntries(options.map((o, i) => [o, i === 0 ? "pass" : i === 1 ? "fail" : "none"]));
   const raiseFor = async (ticketId: string, question: string, options: string[], criterion?: number | string) => {
     const c = await ctx.agent(ctx.dev.id);
-    const asked = textOf(await c.callTool({ name: "raise_decision", arguments: { question, options, recommended: options[0]!, triedFirst: "Took the screenshot myself; only the owner's own screen shows their true width.", blocksTicketId: ticketId, criterion: criterion ?? 2, optionVerdicts: verdictsFor(options) } }));
+    const asked = textOf(await c.callTool({ name: "raise_decision", arguments: { question, options, recommended: options[0]!, recommendedWhy: "the owner's answer settles whether the check passes", triedFirst: "Took the screenshot myself; only the owner's own screen shows their true width.", blocksTicketId: ticketId, criterion: criterion ?? 2, optionVerdicts: verdictsFor(options) } }));
     expect(asked).toMatch(/decision/i);
     return (await ctx.db.select().from(decisions).where(and(eq(decisions.question, question), eq(decisions.companyId, ctx.co.company.id))))[0]!;
   };
@@ -421,6 +441,76 @@ describe("after-merge criteria", () => {
     // And the ticket closes on that answer alone.
     const c = await ctx.agent(ctx.dev.id);
     expect(textOf(await c.callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "done", summary: "Closed on the owner's answer." } }))).toContain("is now done");
+  });
+
+  // BOS-4264: on BOS-3970 the owner answered a pass-mapped option with "it's changed but still wrong, ..." and the
+  // criterion was recorded as passed and the ticket closed while the problem remained. The owner's words win.
+  it("a pass-mapped option whose answer says it is still wrong records a fail, not a pass, and wakes the assignee", async () => {
+    const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BEFORE, SHOT], systemState: "watching", mergeCommit: "f".repeat(40), stateNote: "Health check returns 200 pass" });
+    const card = await raiseFor(t.id, SHOT_Q, ["Pass - the screenshot meets the criterion", "Fail - it doesn't"]);
+    // The owner presses the passing option but their words say the problem remains.
+    expect((await ctx.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Pass - the screenshot meets the criterion", note: "it's changed but still wrong, the account is $0 at the moment" })).statusCode).toBe(200);
+    const recorded = await ctx.row(t.id);
+    const verdict = readVerdicts(readCriteria(recorded.acceptanceCriteria), recorded.stateNote).find((r) => r.criterion === SHOT.text)?.verdict;
+    expect(verdict).toBe("fail");
+    // The note says why a pass-mapped option recorded a fail.
+    expect(recorded.stateNote).toMatch(/own words say the problem is still there/i);
+    // The assignee is woken on the ticket, with the owner's words in the note.
+    const w = (await ctx.db.select().from(wakes).where(eq(wakes.agentId, ctx.dev.id))).filter((x) => x.reason === "decision answered" && x.ticketId === t.id);
+    expect(w.length).toBeGreaterThanOrEqual(1);
+    expect(w.some((x) => (x.note ?? "").includes("still wrong"))).toBe(true);
+  });
+
+  // BOS-4264 review: a card raised with alsoBlocks (BOS-1591) releases those tickets too, so `freed` settles both
+  // without reading any historical card from the database.
+  it("a still-wrong answer on a two-ticket card records a fail on both tickets", async () => {
+    const t1 = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BEFORE, SHOT], systemState: "watching", mergeCommit: "f".repeat(40), stateNote: "Health check returns 200 pass" });
+    const t2 = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BEFORE, SHOT], systemState: "watching", mergeCommit: "f".repeat(40), stateNote: "Health check returns 200 pass" });
+    const c = await ctx.agent(ctx.dev.id);
+    const asked = textOf(await c.callTool({ name: "raise_decision", arguments: { question: SHOT_Q, options: ["Pass - the screenshot meets the criterion", "Fail - it doesn't"], recommended: "Pass - the screenshot meets the criterion", recommendedWhy: "the owner's answer settles whether the screenshot meets the check", triedFirst: "Took the screenshot myself; only the owner's own screen shows their true width.", blocksTicketId: t1.id, alsoBlocks: [t2.id] } }));
+    expect(asked).toMatch(/decision/i);
+    const [card] = await ctx.db.select().from(decisions).where(and(eq(decisions.question, SHOT_Q), eq(decisions.companyId, ctx.co.company.id)));
+    expect(card).toBeDefined();
+    expect((await ctx.req("POST", `/api/decisions/${card!.id}/answer`, { answer: "Pass - the screenshot meets the criterion", note: "it's changed but still wrong, the account is $0 at the moment" })).statusCode).toBe(200);
+    for (const id of [t1.id, t2.id]) {
+      const recorded = await ctx.row(id);
+      expect(readVerdicts(readCriteria(recorded.acceptanceCriteria), recorded.stateNote).find((r) => r.criterion === SHOT.text)?.verdict, id).toBe("fail");
+    }
+  });
+
+  // BOS-4264 review: a free-typed answer on a card not tied to criteria by index keeps the old "records no verdict"
+  // path, so a passing phrase like "no change to the plan" never becomes a recorded fail.
+  it("free text on a card without criterion indexes records no verdict even when it reads like a complaint", async () => {
+    const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BEFORE, SHOT], systemState: "watching", mergeCommit: "f".repeat(40), stateNote: "Health check returns 200 pass" });
+    const c = await ctx.agent(ctx.dev.id);
+    const asked = textOf(await c.callTool({ name: "raise_decision", arguments: { question: SHOT_Q, options: ["Yes, looks right", "No, something is off"], recommended: "Yes, looks right", recommendedWhy: "the owner's answer settles whether the check looks right", triedFirst: "Took the screenshot myself; only the owner's own screen shows their true width.", blocksTicketId: t.id } }));
+    expect(asked).toMatch(/decision/i);
+    const [card] = await ctx.db.select().from(decisions).where(and(eq(decisions.question, SHOT_Q), eq(decisions.companyId, ctx.co.company.id)));
+    expect((await ctx.req("POST", `/api/decisions/${card!.id}/answer`, { answer: "no change to the plan", custom: true })).statusCode).toBe(200);
+    const recorded = await ctx.row(t.id);
+    expect(recorded.stateNote).toMatch(/records no verdict/i);
+    expect(readVerdicts(readCriteria(recorded.acceptanceCriteria), recorded.stateNote).find((r) => r.criterion === SHOT.text)?.verdict).toBeNull();
+  });
+
+  it("the same answer without the still-wrong words records the mapped pass as before", async () => {
+    const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BEFORE, SHOT], systemState: "watching", mergeCommit: "f".repeat(40), stateNote: "Health check returns 200 pass" });
+    const card = await raiseFor(t.id, SHOT_Q, ["Pass - the screenshot meets the criterion", "Fail - it doesn't"]);
+    expect((await ctx.req("POST", `/api/decisions/${card.id}/answer`, { answer: "Pass - the screenshot meets the criterion", note: "Looks right now, the figure reads $12." })).statusCode).toBe(200);
+    const recorded = await ctx.row(t.id);
+    expect(readVerdicts(readCriteria(recorded.acceptanceCriteria), recorded.stateNote).find((r) => r.criterion === SHOT.text)?.verdict).toBe("pass");
+  });
+
+  // BOS-4264: a "none"-mapped option normally records nothing; with the owner's words saying the problem remains it must
+  // still record a fail. The option's map is the only thing that turns an answer into a verdict (BOS-1155), but the words
+  // overrule it, or a "still wrong" on a "can't tell" option would leave the criterion unreported.
+  it("a none-mapped option whose note says it is still wrong records a fail, and the note says why", async () => {
+    const THREE = ["Pass - the screenshot meets the criterion", "Fail - it doesn't", "I can't tell from this screenshot"];
+    const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BEFORE, SHOT], systemState: "watching", mergeCommit: "f".repeat(40), stateNote: "Health check returns 200 pass" });
+    const card = await raiseFor(t.id, SHOT_Q, THREE);
+    expect((await ctx.req("POST", `/api/decisions/${card.id}/answer`, { answer: THREE[2], note: "it's still broken, the warning is the same problem as before" })).statusCode).toBe(200);
+    const recorded = await ctx.row(t.id);
+    expect(readVerdicts(readCriteria(recorded.acceptanceCriteria), recorded.stateNote).find((r) => r.criterion === SHOT.text)?.verdict).toBe("fail");
+    expect(recorded.stateNote).toMatch(/own words say the problem is still there/i);
   });
 
   // BOS-3922: a criterion card from an agent with no owner steps goes to the CEO first (card 23a84405 asked the owner
@@ -534,7 +624,7 @@ describe("after-merge criteria", () => {
     it("a criterion card marked ownerOnly (a real sign-off) stays on the owner's queue", async () => {
       const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BEFORE, SHOT], systemState: "in_progress", mergeCommit: "f".repeat(40), stateNote: "Health check returns 200 pass" });
       const c = await ctx.agent(ctx.dev.id);
-      const asked = textOf(await c.callTool({ name: "raise_decision", arguments: { question: SHOT_Q, options: OPTIONS, recommended: OPTIONS[0]!, triedFirst: "Took the screenshot myself; only the owner can sign this off.", blocksTicketId: t.id, criterion: 2, optionVerdicts: verdictsFor(OPTIONS), ownerOnly: "signoff" } }));
+      const asked = textOf(await c.callTool({ name: "raise_decision", arguments: { question: SHOT_Q, options: OPTIONS, recommended: OPTIONS[0]!, recommendedWhy: "the owner's answer settles whether the check passes", triedFirst: "Took the screenshot myself; only the owner can sign this off.", blocksTicketId: t.id, criterion: 2, optionVerdicts: verdictsFor(OPTIONS), ownerOnly: "signoff" } }));
       expect(asked).toMatch(/is in the owner's queue/);
       const [card] = await ctx.db.select().from(decisions).where(and(eq(decisions.question, SHOT_Q), eq(decisions.companyId, ctx.co.company.id)));
       expect(card!.tier).toBe("owner");
@@ -559,21 +649,21 @@ describe("after-merge criteria", () => {
   it("raise_decision says when a card on a merged ticket can't be tied to an after-merge criterion", async () => {
     const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BEFORE, SHOT], systemState: "in_progress", mergeCommit: "f".repeat(40), stateNote: "Health check returns 200 pass" });
     const c = await ctx.agent(ctx.dev.id);
-    const r = await c.callTool({ name: "raise_decision", arguments: { question: "How did the whole ticket go for you?", options: ["Fine", "Not fine"], recommended: "Fine", triedFirst: "Ran the checks and the app myself; only the owner can say how it felt to use.", blocksTicketId: t.id } });
+    const r = await c.callTool({ name: "raise_decision", arguments: { question: "How did the whole ticket go for you?", options: ["Fine", "Not fine"], recommended: "Fine", recommendedWhy: "the owner's answer says how the work feels in real use", triedFirst: "Ran the checks and the app myself; only the owner can say how it felt to use.", blocksTicketId: t.id } });
     const said = textOf(r);
     // The card is still raised (it may be a real question), but the raiser is told the answer won't record a criterion.
     expect(said).toMatch(/decision/i);
     expect(said).toMatch(/won't record|cannot record|can't record|not record/i);
     expect(said).toContain("Screenshot of the conflict message");
     // And a card that does name the criterion gets no such warning.
-    const ok = textOf(await c.callTool({ name: "raise_decision", arguments: { question: SHOT.text + ": does it pass?", options: ["Pass - the screenshot meets the criterion", "Fail - it doesn't"], recommended: "Pass - the screenshot meets the criterion", triedFirst: "Took the screenshot myself; only the owner's own screen shows their true width.", blocksTicketId: t.id } }));
+    const ok = textOf(await c.callTool({ name: "raise_decision", arguments: { question: SHOT.text + ": does it pass?", options: ["Pass - the screenshot meets the criterion", "Fail - it doesn't"], recommended: "Pass - the screenshot meets the criterion", recommendedWhy: "the owner's answer settles whether the screenshot meets the check", triedFirst: "Took the screenshot myself; only the owner's own screen shows their true width.", blocksTicketId: t.id } }));
     expect(ok).not.toMatch(/won't record|cannot record|can't record|not record/i);
     // Naming the criterion by its number also avoids the warning, and refuses one that isn't an after-merge check.
-    const byNumber = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "All good now?", options: ["Yes", "No"], recommended: "Yes", triedFirst: "Ran the checks and the app myself; only the owner can say how it looked on their screen.", blocksTicketId: t.id, criterion: 2, optionVerdicts: { Yes: "pass", No: "fail" } } }));
+    const byNumber = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "All good now?", options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "the owner's answer settles whether this works on their own screen", triedFirst: "Ran the checks and the app myself; only the owner can say how it looked on their screen.", blocksTicketId: t.id, criterion: 2, optionVerdicts: { Yes: "pass", No: "fail" } } }));
     expect(byNumber).not.toMatch(/won't record|cannot record|can't record|not record/i);
-    const beforeMerge = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "Does the health check still pass?", options: ["Yes", "No"], recommended: "Yes", triedFirst: "Ran the checks myself; the host only answers to the owner.", blocksTicketId: t.id, criterion: 1, optionVerdicts: { Yes: "pass", No: "fail" } } }));
+    const beforeMerge = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "Does the health check still pass?", options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "the owner's answer settles whether the check passes on their host", triedFirst: "Ran the checks myself; the host only answers to the owner.", blocksTicketId: t.id, criterion: 1, optionVerdicts: { Yes: "pass", No: "fail" } } }));
     expect(beforeMerge).toMatch(/checked before merge/i);
-    const notThere = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "Anything else?", options: ["Yes", "No"], recommended: "No", triedFirst: "Ran the checks and the app myself; only the owner can say how it felt.", blocksTicketId: t.id, criterion: 9, optionVerdicts: { Yes: "pass", No: "fail" } } }));
+    const notThere = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "Anything else?", options: ["Yes", "No"], recommended: "No", recommendedWhy: "there is nothing else the owner needs to say right now", triedFirst: "Ran the checks and the app myself; only the owner can say how it felt.", blocksTicketId: t.id, criterion: 9, optionVerdicts: { Yes: "pass", No: "fail" } } }));
     expect(notThere).toMatch(/No criterion/i);
   });
 
@@ -581,7 +671,7 @@ describe("after-merge criteria", () => {
   it("raise_decision refuses a criterion card unless every option is mapped to pass, fail or none", async () => {
     const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BEFORE, SHOT], systemState: "in_progress", mergeCommit: "f".repeat(40), stateNote: "Health check returns 200 pass" });
     const c = await ctx.agent(ctx.dev.id);
-    const args = { question: "Close it on the tests?", options: ["Close it on the tests", "Keep it open"], recommended: "Close it on the tests", triedFirst: "Ran the tests myself; only the owner can say whether they are enough.", blocksTicketId: t.id, criterion: 2 };
+    const args = { question: "Close it on the tests?", options: ["Close it on the tests", "Keep it open"], recommended: "Close it on the tests", recommendedWhy: "the tests are enough to settle the check", triedFirst: "Ran the tests myself; only the owner can say whether they are enough.", blocksTicketId: t.id, criterion: 2 };
     expect(textOf(await c.callTool({ name: "raise_decision", arguments: args }))).toMatch(/needs optionVerdicts/);
     expect(textOf(await c.callTool({ name: "raise_decision", arguments: { ...args, optionVerdicts: { "Close it on the tests": "pass" } } }))).toMatch(/no pass, fail or none for "Keep it open"/);
     expect(textOf(await c.callTool({ name: "raise_decision", arguments: { ...args, optionVerdicts: { "Close it on the tests": "pass", "Keep it open": "none", "Other": "fail" } } }))).toMatch(/not an option/);
@@ -595,7 +685,7 @@ describe("after-merge criteria", () => {
     const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: [BEFORE, SHOT], systemState: "in_progress", mergeCommit: "f".repeat(40), stateNote: "Health check returns 200 pass" });
     const c = await ctx.agent(ctx.dev.id);
     const ask = async (q: string, answer: string) => {
-      await c.callTool({ name: "raise_decision", arguments: { question: q, options: ["Close it on the tests", "Keep it open", "It failed"], recommended: "Keep it open", triedFirst: "Ran the tests myself; only the owner can say whether they are enough.", blocksTicketId: t.id, criterion: 2, optionVerdicts: { "Close it on the tests": "pass", "Keep it open": "none", "It failed": "fail" } } });
+      await c.callTool({ name: "raise_decision", arguments: { question: q, options: ["Close it on the tests", "Keep it open", "It failed"], recommended: "Keep it open", recommendedWhy: "keeping it open leaves the check for the owner's final say", triedFirst: "Ran the tests myself; only the owner can say whether they are enough.", blocksTicketId: t.id, criterion: 2, optionVerdicts: { "Close it on the tests": "pass", "Keep it open": "none", "It failed": "fail" } } });
       const [d] = await ctx.db.select().from(decisions).where(and(eq(decisions.question, q), eq(decisions.companyId, ctx.co.company.id)));
       await ctx.decisions.answer(d!.id, answer);
       return ctx.row(t.id);
@@ -642,18 +732,18 @@ describe("after-merge criteria", () => {
     const SIX = [...SLOTS.slice(0, 4), LIVE, { text: "Claude Max 2 shows the 2 line on the Funding page", after: "merge" as const }];
     const t = await ctx.ticket({ assigneeAgentId: ctx.dev.id, acceptanceCriteria: SIX, systemState: "in_progress", mergeCommit: "f".repeat(40), stateNote: "1 pass; 2 pass; 3 pass; 4 pass" });
     const c = await ctx.agent(ctx.dev.id);
-    const asked = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "Does the Funding page show the 2 line?", options: ["Pass - it shows the 2 line", "Fail - it doesn't"], recommended: "Pass - it shows the 2 line", triedFirst: "Ran the checks; only the owner's live plan shows their own allowance.", blocksTicketId: t.id, criterion: "6", optionVerdicts: { "Pass - it shows the 2 line": "pass", "Fail - it doesn't": "fail" } } }));
+    const asked = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "Does the Funding page show the 2 line?", options: ["Pass - it shows the 2 line", "Fail - it doesn't"], recommended: "Pass - it shows the 2 line", recommendedWhy: "the owner's answer settles whether the page shows the line", triedFirst: "Ran the checks; only the owner's live plan shows their own allowance.", blocksTicketId: t.id, criterion: "6", optionVerdicts: { "Pass - it shows the 2 line": "pass", "Fail - it doesn't": "fail" } } }));
     expect(asked).toMatch(/decision/i);
     expect(asked).not.toMatch(/No criterion/);
     const card = (await ctx.db.select().from(decisions).where(and(eq(decisions.question, "Does the Funding page show the 2 line?"), eq(decisions.companyId, ctx.co.company.id))))[0]!;
     expect((card.context as { criterionIndexes?: number[] }).criterionIndexes).toEqual([5]);
     // The refusals still stand for a string number: out of range, and pointing at a before-merge check.
-    const past = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "Anything else?", options: ["Yes", "No"], recommended: "No", triedFirst: "Ran the checks and the app myself; only the owner can say how it felt.", blocksTicketId: t.id, criterion: "9", optionVerdicts: { Yes: "pass", No: "fail" } } }));
+    const past = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "Anything else?", options: ["Yes", "No"], recommended: "No", recommendedWhy: "there is nothing else the owner needs to say right now", triedFirst: "Ran the checks and the app myself; only the owner can say how it felt.", blocksTicketId: t.id, criterion: "9", optionVerdicts: { Yes: "pass", No: "fail" } } }));
     expect(past).toMatch(/No criterion 9 on this ticket/i);
-    const before = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "Does the health check still pass?", options: ["Yes", "No"], recommended: "Yes", triedFirst: "Ran the checks myself; the host only answers to the owner.", blocksTicketId: t.id, criterion: "1", optionVerdicts: { Yes: "pass", No: "fail" } } }));
+    const before = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "Does the health check still pass?", options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "the owner's answer settles whether the check passes on their host", triedFirst: "Ran the checks myself; the host only answers to the owner.", blocksTicketId: t.id, criterion: "1", optionVerdicts: { Yes: "pass", No: "fail" } } }));
     expect(before).toMatch(/checked before merge/i);
     // And without a ticket to attach to, the reason is given rather than a card raised.
-    const noTicket = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "Anything else?", options: ["Yes", "No"], recommended: "No", triedFirst: "Ran the checks and the app myself; only the owner can say how it felt.", criterion: "6" } }));
+    const noTicket = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "Anything else?", options: ["Yes", "No"], recommended: "No", recommendedWhy: "there is nothing else the owner needs to say right now", triedFirst: "Ran the checks and the app myself; only the owner can say how it felt.", criterion: "6" } }));
     expect(noTicket).toMatch(/goes with blocksTicketId set to that ticket/i);
   });
 
@@ -662,13 +752,13 @@ describe("after-merge criteria", () => {
     const c = await ctx.agent(ctx.dev.id);
     // Exactly what `tickets read` shows on the criterion line, suffix and all.
     const shown = `${LIVE.text} (checked after merge; don't fail the review on it)`;
-    const asked = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "Is BOS-373 answered on the real host?", options: ["Pass - the host answers", "Fail - it doesn't"], recommended: "Pass - the host answers", triedFirst: "Asked the host myself and it refused; only the owner's tailnet reaches it here.", blocksTicketId: t.id, criterion: shown, optionVerdicts: { "Pass - the host answers": "pass", "Fail - it doesn't": "fail" } } }));
+    const asked = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "Is BOS-373 answered on the real host?", options: ["Pass - the host answers", "Fail - it doesn't"], recommended: "Pass - the host answers", recommendedWhy: "the owner's answer settles whether the host answers", triedFirst: "Asked the host myself and it refused; only the owner's tailnet reaches it here.", blocksTicketId: t.id, criterion: shown, optionVerdicts: { "Pass - the host answers": "pass", "Fail - it doesn't": "fail" } } }));
     expect(asked).toMatch(/decision/i);
     expect(asked).not.toMatch(/No criterion/);
     const [card] = await ctx.db.select().from(decisions).where(and(eq(decisions.question, "Is BOS-373 answered on the real host?"), eq(decisions.companyId, ctx.co.company.id)));
     expect((card!.context as { criterionIndexes?: number[] }).criterionIndexes).toEqual([1]);
     // Case and runs of spacing don't stop it matching either.
-    const loose = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "And now, on the host?", options: ["Pass", "Fail"], recommended: "Pass", triedFirst: "Asked the host myself and it refused; only the owner's tailnet reaches it here.", blocksTicketId: t.id, alsoOpen: "A second raise on one ticket, to test how a spaced-out criterion matches (BOS-3181).", criterion: `  ${LIVE.text.toUpperCase().replace(/ /g, "   ")}  `, optionVerdicts: { Pass: "pass", Fail: "fail" } } }));
+    const loose = textOf(await c.callTool({ name: "raise_decision", arguments: { question: "And now, on the host?", options: ["Pass", "Fail"], recommended: "Pass", recommendedWhy: "the owner's answer settles whether the host answers", triedFirst: "Asked the host myself and it refused; only the owner's tailnet reaches it here.", blocksTicketId: t.id, alsoOpen: "A second raise on one ticket, to test how a spaced-out criterion matches (BOS-3181).", criterion: `  ${LIVE.text.toUpperCase().replace(/ /g, "   ")}  `, optionVerdicts: { Pass: "pass", Fail: "fail" } } }));
     expect(loose).not.toMatch(/No criterion/);
     const [second] = await ctx.db.select().from(decisions).where(and(eq(decisions.question, "And now, on the host?"), eq(decisions.companyId, ctx.co.company.id)));
     expect((second!.context as { criterionIndexes?: number[] }).criterionIndexes).toEqual([1]);
@@ -952,10 +1042,10 @@ describe("after-merge criteria", () => {
       const t = await source();
       const r = await close(t.id, "1 fail: the name doesn't resolve from the owner's phone", { followUps: [{ title: "Make the Tailscale name resolve", assignee: "CEO", why: "The live check failed: the name doesn't resolve.", criterion: 1, size: 2 }] });
       expect(r).toContain("is now done");
-      // The hand-on, plus the check ticket that carries its long watch (BOS-2417); no "Follow-up to" ticket.
+      // The hand-on only (BOS-4460: its check ticket opens when the hand-on merges); no "Follow-up to" ticket.
       const made = (await inProject()).filter((x) => x.id !== t.id);
       const handOn = made.find((x) => x.title === "Make the Tailscale name resolve")!;
-      expect(made.map((x) => x.checksTicketId ?? x.id)).toEqual([handOn.id, handOn.id]);
+      expect(made.map((x) => x.id)).toEqual([handOn.id]);
       expect(made.some((x) => x.title.startsWith("Follow-up to"))).toBe(false);
       expect(r).toContain(`open ticket ${await refOf(handOn.id)} (#/tickets/${handOn.id}) already checks it, a follow-up of this ticket that carries the criterion`);
       expect(r).not.toMatch(/An after-merge check failed/);

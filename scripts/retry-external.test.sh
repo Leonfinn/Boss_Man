@@ -16,6 +16,7 @@ transient_lines=(
   'ERROR: Head "https://registry-1.docker.io/v2/moby/buildkit/manifests/buildx-stable-1": Get "https://auth.docker.io/token": net/http: TLS handshake timeout' # BOS-3376
   'failed to push ghcr.io/example/x: denied: permission_denied: unable to connect to authzd server: twirp error internal: circuit breaker rejected the call' # BOS-3478
   'error calling Provenance: failed to copy: httpReadSeeker: failed open'                                         # BOS-3988
+  'unknown: blob unknown to registry - sha256:0'                                                                  # BOS-5240
   'signing digest: Post "https://rekor.sigstore.dev/api/v1/log/entries": POST https://rekor.sigstore.dev/api/v1/log/entries giving up after 4 attempt(s)' # BOS-4128
   'docker: Error response from daemon: Head "https://registry-1.docker.io/v2/library/registry/manifests/2.8.3": received unexpected HTTP status: 500 Internal Server Error' # BOS-4213
   'Error: signing [ghcr.io/x@sha256:0]: [POST /api/v1/log/entries][503] createLogEntryDefault'
@@ -217,7 +218,7 @@ if grep -q 'retry-external.sh' "$pub"; then
 fi
 # The scripts the workflows run: every outside call goes through retry-external.sh ($RETRY), or is marked
 # "# retry-checked" where the script classifies each failure itself.
-for s in publish-images.sh release-pick.sh release-docs-gate.sh release-create.sh; do
+for s in publish-images.sh release-pick.sh release-docs-gate.sh release-create.sh release-publish.sh; do
   bare="$(grep -nE "$outside" "$here/$s" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -vE 'RETRY|retry-external' | grep -v '# retry-checked' || true)"
   [ -z "$bare" ] || fail "scripts/$s makes an outside call without retry-external.sh: $bare"
 done

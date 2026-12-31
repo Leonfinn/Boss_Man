@@ -2,12 +2,13 @@
 // in it works with no git login, reading from the shared repo. For both kinds of copy (worktree and clone), and for
 // copies made before the change.
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { type AddressInfo, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { addGitConfig } from "../src/fence.js";
+import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { hasCredential, isClone, NO_PUSH_URL, Workspaces } from "../src/workspace.js";
 
 const ID = { NAME: "t", EMAIL: "t@t" };
@@ -108,6 +109,48 @@ for (const copies of ["clone"] as const) {
       expect(sessionGit(ws, dir, "fetch").code).toBe(0);
     });
 
+    it("prunes a branch deleted upstream from refs/remotes/origin and the origin view (BOS-4458)", async () => {
+      const { url, ws, spec, dir, repo } = await setup();
+      git(url, "checkout", "-q", "-b", "bossman-ci/old");
+      commitUpstream(url, "old work");
+      git(url, "checkout", "-q", "main");
+      await ws.ensure(spec);
+      expect(git(repo, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/")).toContain("refs/remotes/origin/bossman-ci/old");
+      expect(git(dir, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/")).toContain("refs/remotes/origin/bossman-ci/old");
+      expect(readFileSync(path.join(ws.originViewDir(repo), "packed-refs"), "utf8")).toContain("refs/heads/bossman-ci/old");
+      expect(sessionGit(ws, dir, "ls-remote", "--heads", "origin").out).toContain("refs/heads/bossman-ci/old");
+
+      git(url, "branch", "-D", "bossman-ci/old");
+      await ws.ensure(spec);
+      const refs = git(repo, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/");
+      expect(refs).not.toContain("refs/remotes/origin/bossman-ci/old");
+      expect(refs).toContain("refs/remotes/origin/main");
+      expect(git(dir, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/")).not.toContain("refs/remotes/origin/bossman-ci/old");
+      const view = readFileSync(path.join(ws.originViewDir(repo), "packed-refs"), "utf8");
+      expect(view).not.toContain("refs/heads/bossman-ci/old");
+      expect(view).toContain("refs/heads/main");
+      expect(sessionGit(ws, dir, "ls-remote", "--heads", "origin").out).not.toContain("refs/heads/bossman-ci/old");
+    });
+
+    it("keeps origin's refs and the origin view when the fetch fails (BOS-4458)", async () => {
+      const { url, ws, spec, dir, repo } = await setup();
+      git(url, "checkout", "-q", "-b", "bossman-ci/keep");
+      commitUpstream(url, "keep");
+      git(url, "checkout", "-q", "main");
+      await ws.ensure(spec);
+      const refsBefore = git(repo, "for-each-ref", "--format=%(objectname) %(refname)", "refs/remotes/origin/");
+      expect(refsBefore).toContain("refs/remotes/origin/bossman-ci/keep");
+      const viewBefore = readFileSync(path.join(ws.originViewDir(repo), "packed-refs"), "utf8");
+      renameSync(url, `${url}.gone`);
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      await ws.ensure(spec);
+      expect(git(repo, "for-each-ref", "--format=%(objectname) %(refname)", "refs/remotes/origin/")).toBe(refsBefore);
+      expect(git(dir, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/")).toContain("refs/remotes/origin/bossman-ci/keep");
+      expect(readFileSync(path.join(ws.originViewDir(repo), "packed-refs"), "utf8")).toBe(viewBefore);
+      expect(existsSync(path.join(ws.originViewDir(repo), "HEAD"))).toBe(true);
+      expect(sessionGit(ws, dir, "ls-remote", "--heads", "origin").out).toContain("refs/heads/bossman-ci/keep");
+    });
+
     it("cuts off an upstream that hangs, so the run starts within the time limit with the copy's origin/main", async () => {
       const { ws, spec, dir } = await setup();
       const before = git(dir, "rev-parse", "refs/remotes/origin/main");
@@ -170,7 +213,7 @@ for (const copies of ["clone"] as const) {
     it("gives a copy made before BOS-853 (no origin view yet) the same on its next run, with no manual step", async () => {
       const { url, ws, spec, dir, repo } = await setup();
       // What today's code leaves: the copy's origin is the upstream address and there is no origin view.
-      rmSync(ws.originViewDir(repo), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      await retryRemoveFolder(ws.originViewDir(repo));
       expect(ws.copyGitConfig(ids.project)).toEqual([]);
       const tip = commitUpstream(url, "v2");
       await ws.ensure(spec);

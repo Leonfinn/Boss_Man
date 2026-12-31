@@ -23,7 +23,7 @@ export function forgetRunTrace(runId: string) {
  * silently: it is either a read (add it here) or a change (add a case in changeTrace).
  */
 export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
-  "agent_instructions", "agent_setup", "board", "devices", "features", "list_my_work", "model_options", "open_attachment", "owner_answers",
+  "agent_instructions", "agent_setup", "board", "devices", "features", "figures_reading", "list_my_work", "model_options", "open_attachment", "owner_answers",
   "server_status", "sizing_guide", "tickets", "whats_new",
 ]);
 
@@ -90,9 +90,11 @@ async function changeTrace(name: string, input: Record<string, unknown>, ref: (i
         ? `wrote the wiki page "${s(input.title || input.slug)}"`
         : action === "restore"
           ? `restored the wiki page "${s(input.slug)}"`
-          : action === "attach"
-            ? "attached something to a ticket"
-            : null;
+          : action === "edit_lesson"
+            ? "corrected a saved lesson"
+            : action === "attach"
+              ? "attached something to a ticket"
+              : null;
     case "update_instructions":
       return `changed ${s(input.agent)}'s instructions`;
     case "rename_agent":

@@ -3,13 +3,12 @@
 // that merges are moving again when it clears. The jam is read from the Merge queue screen's own view,
 // so the alert can never disagree with what the owner sees there. A jam a card already covers is not
 // this sweep's business: the card has its own notification.
-import { figureText } from "@boss-man/shared";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { companies, notifications, settings } from "../db/schema.js";
 import type { MergeQueueView } from "./merge-queue.js";
 import type { EstimateObservation } from "./merge-estimates.js";
-import { mergeLineHealth, slowText, startBrakeText, type MergeLineHealth, type StuckLine } from "./merge-line-health.js";
+import { mergeLineHealth, slowText, startBrakeText, stuckWords, type MergeLineHealth, type StuckLine } from "./merge-line-health.js";
 
 /** The loud reminder comes this long after the first alert, never sooner. */
 export const JAM_REMINDER_MS = 60 * 60_000;
@@ -90,12 +89,8 @@ export function mergeJamService(
 
   /** The stuck verdict in the alert's words: what is stuck, why, and the one step that fixes it, then how many wait behind it. */
   function stuckLine(s: StuckLine): { title: string; body: string } {
-    const end = (t: string) => (/[.!?]$/.test(t) ? t : `${t}.`);
-    return {
-      title: s.title,
-      // R43: the banner's own words for this figure (mergeQueue.behindIt).
-      body: `${end(s.reason)} Fix: ${end(s.fix)}${s.others > 0 ? ` ${figureText("mergeQueue.behindIt", s.others)}.` : ""}`,
-    };
+    // BOS-4386: one function for the banner's words, so the CEO's brief reads exactly what the owner sees.
+    return stuckWords(s);
   }
 
   /**
@@ -160,7 +155,7 @@ export function mergeJamService(
         companyId,
         ticketId: first.ticketId,
         reason: BRAKE_OFF_REASON,
-        note: `${startBrakeText(warn)}. The merge line has grown for an hour and new starts are not held. The owner sets the limit in Settings → "Hold new starts while this many merges are waiting"; ask them to, with the suggested number. This is the one wake for this stretch.`,
+        note: `${startBrakeText(warn)}. The merge queue has grown for an hour and new starts are not held. The owner sets the limit in Settings → "Hold new starts while this many merges are waiting"; ask them to, with the suggested number. This is the one wake for this stretch.`,
       })
       .catch(() => undefined);
   }
@@ -211,7 +206,7 @@ export function mergeJamService(
           if (!episode) continue;
           if (episode.ownerTold !== false) {
             const link = `#/merge-queue/${companyId}`;
-            await deps.notify({ companyId, level: "note", title: "Merges are moving again", body: "The merge line is clear: nothing is stuck any more.", link });
+            await deps.notify({ companyId, level: "note", title: "Merges are moving again", body: "The merge queue is clear: nothing is stuck any more.", link });
             if (episode.notificationIds.length) {
               await db
                 .update(notifications)

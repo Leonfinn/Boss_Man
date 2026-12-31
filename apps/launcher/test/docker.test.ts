@@ -71,6 +71,29 @@ describe("docker removeVolume", () => {
   });
 });
 
+describe("docker hostInfo memory limits (BOS-5070)", () => {
+  const serveInfo = (info: unknown) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-dock-info-"));
+    const sock = path.join(dir, "d.sock");
+    const server = http.createServer((req, res) => {
+      res.statusCode = 200;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(info));
+    });
+    server.listen(sock);
+    cleanup.push(() => {
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    return sock;
+  };
+  it("reads MemoryLimit from /info, or a no-memory-limit warning when the field is absent", async () => {
+    expect(await dockerClient(serveInfo({ ServerVersion: "27.0.1", OSType: "linux", MemoryLimit: false })).hostInfo()).toEqual({ dockerVersion: "27.0.1", osType: "linux", memoryLimit: false });
+    expect(await dockerClient(serveInfo({ ServerVersion: "27.0.1", OSType: "linux", Warnings: ["WARNING: No memory limit support"] })).hostInfo()).toEqual({ dockerVersion: "27.0.1", osType: "linux", memoryLimit: false });
+    expect(await dockerClient(serveInfo({ ServerVersion: "27.0.1", OSType: "linux", Warnings: ["WARNING: No swap limit support"] })).hostInfo()).toEqual({ dockerVersion: "27.0.1", osType: "linux" });
+  });
+});
+
 /** A Docker socket that answers every call with one status and message, and records the calls and bodies. */
 function fixedSocket(status: number, message?: string) {
   const dir = mkdtempSync(path.join(tmpdir(), "bm-dock-net-"));
@@ -250,5 +273,48 @@ describe("docker wait for the Claude pack installer (BOS-972)", () => {
     const res = await dockerClient(f.sock, { pollMs: 2, maxMs: 5000 }).wait("c1", 30);
     expect(res).toEqual({ stopped: false, exitCode: null });
     expect(f.polls()).toBe(3);
+  });
+});
+
+// BOS-4103: what the server and database use: the cgroup's memory less its reclaimable file cache.
+describe("docker memoryUse", () => {
+  function statsSocket(body: unknown, status = 200) {
+    const dir = mkdtempSync(path.join(tmpdir(), "bm-dock-"));
+    const sock = path.join(dir, "d.sock");
+    const seen: string[] = [];
+    const server = http.createServer((req, res) => {
+      seen.push(`${req.method} ${req.url}`);
+      res.statusCode = status;
+      res.end(JSON.stringify(body));
+    });
+    server.listen(sock);
+    cleanup.push(() => {
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    return { sock, seen };
+  }
+
+  it("takes the file cache off the usage (cgroup v2 inactive_file) and asks for one reading, not a stream", async () => {
+    const f = statsSocket({ memory_stats: { usage: 1_500_000_000, limit: 2_147_483_648, stats: { inactive_file: 500_000_000 } } });
+    expect(await dockerClient(f.sock).memoryUse("boss-man-db-1")).toEqual({ usedBytes: 1_000_000_000, limitBytes: 2_147_483_648 });
+    expect(f.seen).toEqual(["GET /containers/boss-man-db-1/stats?stream=false&one-shot=true"]);
+  });
+
+  it("takes off the active file cache too, on either cgroup version: a big table just read is not memory in use", async () => {
+    const v2 = statsSocket({ memory_stats: { usage: 1900, limit: 2000, stats: { inactive_file: 100, active_file: 900 } } });
+    expect(await dockerClient(v2.sock).memoryUse("a")).toEqual({ usedBytes: 900, limitBytes: 2000 });
+    const v1 = statsSocket({ memory_stats: { usage: 1900, limit: 2000, stats: { total_inactive_file: 100, total_active_file: 900 } } });
+    expect(await dockerClient(v1.sock).memoryUse("a")).toEqual({ usedBytes: 900, limitBytes: 2000 });
+  });
+
+  it("reads the cgroup v1 name for the cache, and counts none when neither is there", async () => {
+    expect(await dockerClient(statsSocket({ memory_stats: { usage: 900, limit: 1000, stats: { total_inactive_file: 100 } } }).sock).memoryUse("a")).toEqual({ usedBytes: 800, limitBytes: 1000 });
+    expect(await dockerClient(statsSocket({ memory_stats: { usage: 900, limit: 1000 } }).sock).memoryUse("a")).toEqual({ usedBytes: 900, limitBytes: 1000 });
+  });
+
+  it("gives null, not a guess, when Docker has no figure or the container is gone", async () => {
+    expect(await dockerClient(statsSocket({ memory_stats: {} }).sock).memoryUse("a")).toBeNull();
+    expect(await dockerClient(statsSocket({ message: "no such container" }, 404).sock).memoryUse("a")).toBeNull();
   });
 });

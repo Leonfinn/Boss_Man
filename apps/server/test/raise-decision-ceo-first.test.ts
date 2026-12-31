@@ -11,6 +11,7 @@ import { agents, companies, decisions, tickets, wakes } from "../src/db/schema.j
 import { issueRunToken } from "../src/mcp.js";
 import { ceoAnswerRefusal, CEO_QUESTION_HANDOVER_MINUTES, OWNER_ONLY_KINDS, routeAgentCard } from "../src/services/decisions.js";
 import { phoneApprovable } from "../src/services/phone-approve.js";
+import { ownerActed } from "../src/services/stale-requests.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 
 let ctx: Awaited<ReturnType<typeof setup>>;
@@ -57,7 +58,7 @@ const row = async (id: string) => (await ctx.db.select().from(decisions).where(e
 let n = 0;
 async function ask(as: string, args: Record<string, unknown> = {}) {
   const c = await ctx.mcp(as);
-  return c.callTool({ name: "raise_decision", arguments: { question: `Housekeeping question ${++n}?`, options: ["Close it", "Keep it open"], recommended: "Close it", triedFirst: "Read the ticket and its branch; nothing needs the owner", ...args } });
+  return c.callTool({ name: "raise_decision", arguments: { question: `Housekeeping question ${++n}?`, options: ["Close it", "Keep it open"], recommended: "Close it", recommendedWhy: "closing it changes nothing and the work is done", triedFirst: "Read the ticket and its branch; nothing needs the owner", ...args } });
 }
 const ctxOf = (d: { context: unknown }) => d.context as { ladder?: { rung: string; minutes?: number; ticketId: string | null }; ownerOnly?: string; triedFirst?: string };
 
@@ -83,6 +84,19 @@ describe("where a raise_decision card goes (BOS-1318)", () => {
     expect(ctxOf(d).ladder).toBeUndefined();
     expect(ctxOf(d).ownerOnly).toBe(kind);
     expect((await ctx.db.select().from(wakes).where(eq(wakes.agentId, ctx.ceo.id))).length).toBe(0);
+  });
+
+  // BOS-3852/BOS-3855: an agent's two-button card must say why its answer is recommended, and the line names whose view it is.
+  it("refuses a two-button card with no recommendedWhy, and saves the reason with the asking agent's view", async () => {
+    const c = await ctx.mcp(ctx.dev.id);
+    const refused = await c.callTool({ name: "raise_decision", arguments: { question: "Keep or drop the footer?", options: ["Keep", "Drop"], recommended: "Keep", triedFirst: "Read the ticket and its history." } });
+    expect(refused.isError).toBe(true);
+    expect(textOf(refused)).toContain("recommendedWhy");
+    const r = await ask(ctx.dev.id, { recommendedWhy: "keeping keeps the fix that is already made" });
+    expect(r.isError).not.toBe(true);
+    const d = await row(idOf(textOf(r)));
+    expect(d.recommendedWhy).toBe("keeping keeps the fix that is already made");
+    expect(ctxOf(d)).toMatchObject({ whyView: "Developer" });
   });
 
   it("owner_choice needs a one-line reason, and keeps it", async () => {
@@ -229,6 +243,38 @@ describe("the handover to the owner (BOS-1318)", () => {
     expect(after.tier).toBe("owner");
     expect(ctxOf(after).triedFirst).toContain("Looked at the ticket");
     expect(ctxOf(after).triedFirst).toContain("Tried by the CEO first");
+  });
+
+  it("BOS-3682: an owner action on its ticket neither hides the card nor wakes anyone to re-read it, and the card still climbs at its deadline", async () => {
+    const d = await row(idOf(textOf(await ask(ctx.dev.id, { blocksTicketId: ctx.ticket.id }))));
+    ctx.advance(10);
+    // The owner writes on the ticket (and later a ticket it is about merges). Before BOS-3682 this put the card into
+    // "being re-checked" (hidden from the owner, staleAt set) and booked a "checking an old card" wake for its author.
+    await ownerActed(ctx.db, { companyId: ctx.companyId, ticketIds: [ctx.ticket.id], reason: "the owner wrote on this ticket", now: ctx.advance(0) });
+    await ownerActed(ctx.db, { companyId: ctx.companyId, ticketIds: [ctx.ticket.id], reason: "a ticket it is about merged", now: ctx.advance(1) });
+    expect(await row(d.id)).toMatchObject({ status: "open", tier: "ceo", staleAt: null, recheckStage: null });
+    expect(await ctx.db.select().from(wakes).where(eq(wakes.reason, "checking an old card"))).toEqual([]);
+    // Its own deadline still moves it on: 60 minutes after it was raised it reaches the owner.
+    ctx.advance(48);
+    expect((await ctx.alerts.sweep()).moved).toBe(0);
+    ctx.advance(2);
+    expect((await ctx.alerts.sweep()).moved).toBe(1);
+    expect(await row(d.id)).toMatchObject({ status: "open", tier: "owner", staleAt: null });
+    expect(await ctx.db.select().from(wakes).where(eq(wakes.reason, "checking an old card"))).toEqual([]);
+  });
+
+  it.each(["author", "ceo", "lapsed"])("BOS-3984: a card left in a re-check (%s) from an older version keeps its deadline: it climbs to the owner after 60 minutes, open, unanswered, with its options", async (stage) => {
+    const d = await row(idOf(textOf(await ask(ctx.dev.id, { blocksTicketId: ctx.ticket.id }))));
+    const at = ctx.advance(10);
+    await ctx.db.update(decisions).set({ staleAt: at, staleReason: "the owner wrote on this ticket", recheckStage: stage, recheckStageAt: at }).where(eq(decisions.id, d.id));
+    ctx.advance(49);
+    expect((await ctx.alerts.sweep()).moved).toBe(0);
+    ctx.advance(2);
+    expect((await ctx.alerts.sweep()).moved).toBe(1);
+    expect(await row(d.id)).toMatchObject({ status: "open", tier: "owner", answer: null, options: d.options, recommendedOption: d.recommendedOption });
+    const listed = (await ctx.decisions.queue({ companyId: ctx.companyId })).find((q) => q.id === d.id) as { waiting?: string } | undefined;
+    expect(listed).toBeDefined();
+    expect(listed!.waiting).toBeUndefined();
   });
 
   it("Approve from the phone is never offered for a CEO-rung card, nor for one handed over to the owner", async () => {

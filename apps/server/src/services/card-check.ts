@@ -9,6 +9,7 @@ import { type CompanyFacts, fillCompanyFacts } from "./company-facts.js";
 import { type OwnerRecordFacts, fillOwnerSetupTokens, usesOwnerSetupToken } from "./owner-record.js";
 import type { Addon, AddonFacts } from "./addons.js";
 import type { DecisionContext } from "./decisions.js";
+import { type WorkflowRed, workflowRedFindings } from "./workflow-red-lint.js";
 
 /** The opening of a card with steps (BOS-1660): why and minutes come from the agent, where is generated from the steps. */
 export type CardOpening = { why: string; minutes: number; where: string[] };
@@ -64,14 +65,15 @@ export function fillCardText(f: { question?: string; options?: string[]; triedFi
  * `serverHost` is the name the host deployer reports for the server itself (BOS-774): a card that names another host
  * is refused, a block with no host label gets this name, and `{{host}}` is filled from it; with no report yet a
  * named host is only warned about, and `{{host}}` is refused because there is nothing to fill.
- * `newHost` (DR-046) names the host a CEO-raised card is setting up, which the record has none for yet: only the CEO
- * may pass it, and only that one name may be unrecorded on the card.
+ * `newHost` (DR-046, BOS-4483) names the host a card is setting up, which the record has none for yet: only that one
+ * name may be unrecorded on the card. A non-CEO agent's card is accepted and marked `newHostUnconfirmed` so raise_decision
+ * keeps it on the CEO's tier for the CEO to confirm and reissue; only a CEO-confirmed card reaches the owner naming it.
  * `addons` are the add-on facts for R9 (DR-023); a route that has them passes them, and `setsUp` names the
  * add-on this card sets up, so its own setup steps aren't refused for it not running yet.
  * `proof` says how host commands were proven (R11, DR-024); a malformed one is refused before the lint runs,
  * and a good one is kept on the card for its banner.
  */
-export function checkAsk(a: { ownerSetup?: OwnerRecordFacts; triedFirst: string; /** BOS-1660: the owner-visible text, filled and checked like the steps. */ question?: string; /** BOS-1660: one line on what the owner gets, or what breaks if they skip it; required with steps. */ why?: string; /** BOS-1660: a whole number of minutes; required with steps. */ minutes?: number; ownerMustDo?: boolean; steps?: string[]; options?: string[]; lintOverride?: LintOverrideInput; byCeo?: boolean; hosts?: HostFacts[]; serverHost?: string | null; newHost?: string; hostValues?: Record<string, string>; addons?: AddonFacts; setsUp?: Addon; selfDeploy?: SelfDeployFacts; proof?: string; company?: CompanyFacts; images?: Record<string, string>; mismatchedSites?: Record<string, string>; /** BOS-3262: another company's product names (otherProducts). */ products?: readonly string[] }): { error: string; lint?: undefined; steps?: undefined; stepSources?: undefined; question?: undefined; options?: undefined; triedFirst?: undefined; opening?: undefined } | { error: null; lint?: CardLint; steps?: string[]; stepSources?: Array<StepSource | null>; /** The text as the owner reads it, host tokens filled (BOS-1660). */ question?: string; options?: string[]; triedFirst?: string; /** The card's opening: why and minutes from the agent, where generated from the steps (BOS-1660). */ opening?: CardOpening } {
+export function checkAsk(a: { ownerSetup?: OwnerRecordFacts; triedFirst: string; /** BOS-1660: the owner-visible text, filled and checked like the steps. */ question?: string; /** BOS-4557: an existing card's question (escalate), read by R19d without host-token filling. */ cardQuestion?: string; /** BOS-1660: one line on what the owner gets, or what breaks if they skip it; required with steps. */ why?: string; /** BOS-1660: a whole number of minutes; required with steps. */ minutes?: number; ownerMustDo?: boolean; steps?: string[]; options?: string[]; lintOverride?: LintOverrideInput; byCeo?: boolean; /** BOS-4483: true when the calling tool accepts a newHost input (raise_decision, reissue). */ canPassNewHost?: boolean; hosts?: HostFacts[]; serverHost?: string | null; newHost?: string; hostValues?: Record<string, string>; addons?: AddonFacts; setsUp?: Addon; selfDeploy?: SelfDeployFacts; proof?: string; company?: CompanyFacts; images?: Record<string, string>; mismatchedSites?: Record<string, string>; /** BOS-3262: another company's product names (otherProducts). */ products?: readonly string[]; /** BOS-3680: the company's project names (projectNames); "Projects → X" must name one (R8). */ projects?: readonly string[]; /** R88 (BOS-4205): open failure tickets of main's GitHub workflows with no green run since (openWorkflowReds). */ workflowReds?: readonly WorkflowRed[] }): { error: string; lint?: undefined; steps?: undefined; stepSources?: undefined; question?: undefined; options?: undefined; triedFirst?: undefined; opening?: undefined; newHostUnconfirmed?: undefined } | { error: null; lint?: CardLint; steps?: string[]; stepSources?: Array<StepSource | null>; /** The text as the owner reads it, host tokens filled (BOS-1660). */ question?: string; options?: string[]; triedFirst?: string; /** The card's opening: why and minutes from the agent, where generated from the steps (BOS-1660). */ opening?: CardOpening; /** BOS-4483: the unrecorded host a non-CEO's card named; the card is kept for the CEO to confirm and reissue. */ newHostUnconfirmed?: string } {
   const t = a.triedFirst.trim();
   if (t.length < 20 || t.split(/\s+/).length < 4 || /^(n\/?a|none|nothing|no|nil|-+)\W*$/i.test(t)) {
     return { error: "triedFirst is too thin. Say what you tried yourself and why an agent can't do this (no host access, a secret only the owner can grant, owner sign-off). Try again once you have, or do it yourself." };
@@ -91,7 +93,17 @@ export function checkAsk(a: { ownerSetup?: OwnerRecordFacts; triedFirst: string;
   // on every card, the CEO's included, and quoted back with the ruling. Not overridable: the owner has already ruled.
   const settled = settledFactRefusal([shown.question, ...(shown.options ?? []), shown.triedFirst, ...(a.steps ?? [])]);
   if (settled) return { error: settled };
-  if (!a.steps?.length) return { error: null, ...shown };
+  // DR-046, BOS-4483: a card that sets up a new host may name that one host, which isn't in the record yet, as a plain
+  // name (the same shape a fence line accepts). A non-CEO's card is accepted but stays unconfirmed until the CEO reissues it.
+  const newHost = a.newHost?.trim() || undefined;
+  const newHostUnconfirmed = newHost !== undefined && !a.byCeo ? newHost : undefined;
+  if (newHost !== undefined) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(newHost)) return { error: "newHost must be a plain host name (letters, digits, dot, dash, underscore), like the fence line's host." };
+    // The new host's own name, where it is recorded, is the same as naming another host: refuse it, so a move card
+    // can't quietly point at a host that already has a record under a different name.
+    if (a.hosts?.some((h) => h.name.toLowerCase() === newHost.toLowerCase())) return { error: `newHost names "${newHost}", which Boss Man already has a record for, so the card can name it as host="${a.hosts.find((h) => h.name.toLowerCase() === newHost.toLowerCase())!.name}" directly.` };
+  }
+  if (!a.steps?.length) return { error: null, ...shown, ...(newHostUnconfirmed ? { newHostUnconfirmed } : {}) };
   const proof = a.proof?.trim() ? parseProof(a.proof) : undefined;
   if (typeof proof === "string") return { error: `The ${proof}.` };
   // `{{host.…}}` tokens (DR-008): filled from the recorded host facts before the lint, so the lint reads what the owner
@@ -112,16 +124,6 @@ export function checkAsk(a: { ownerSetup?: OwnerRecordFacts; triedFirst: string;
     if (filled.missing.length) return { error: `These steps use worker facts Boss Man doesn't have: ${filled.missing.map((k) => `{{checkWorkers.${k}}}`).join(", ")}. Known: added, everConnected, online.` };
     steps = filled.steps;
   }
-  // DR-046: a card that sets up a new host may name that one host, which isn't in the record yet. Only the CEO can
-  // mark it, and only as a plain name (the same shape a fence line accepts).
-  const newHost = a.newHost?.trim() || undefined;
-  if (newHost !== undefined) {
-    if (!a.byCeo) return { error: "Only the CEO can pass newHost: a host Boss Man has no record for may be named only on the card the CEO raises to set it up. Write host=\"{{host}}\" for the server Boss Man runs on, or leave the host out." };
-    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(newHost)) return { error: "newHost must be a plain host name (letters, digits, dot, dash, underscore), like the fence line's host." };
-    // The new host's own name, where it is recorded, is the same as naming another host: refuse it, so a move card
-    // can't quietly point at a host that already has a record under a different name.
-    if (a.hosts?.some((h) => h.name.toLowerCase() === newHost.toLowerCase())) return { error: `newHost names "${newHost}", which Boss Man already has a record for, so the card can name it as host="${a.hosts.find((h) => h.name.toLowerCase() === newHost.toLowerCase())!.name}" directly.` };
-  }
   // BOS-774: a block that names the account but leaves the host out runs on the server Boss Man runs on, so the
   // reported name is filled in rather than a default. A block that names no host and no account is left for R6.
   // DR-046: `{{host}}` names that same server, filled from the report; with no report it can't be filled, so say so
@@ -132,11 +134,14 @@ export function checkAsk(a: { ownerSetup?: OwnerRecordFacts; triedFirst: string;
   }
   steps = fillServerHost(steps, a.serverHost);
   const compose = composeFactsFrom(a.hostValues);
-  const lint0 = lintOwnerSteps(steps, { ...(compose ? { compose } : {}), ...(a.options ? { options: a.options } : {}), ...(a.hosts ? { hosts: a.hosts } : {}), ...(a.serverHost ? { serverHost: a.serverHost } : {}), ...(newHost ? { newHost } : {}), ...(a.addons ? { addons: a.addons, setsUp: a.setsUp } : {}), ...(a.selfDeploy ? { selfDeploy: a.selfDeploy } : {}), ...(a.images ? { images: a.images } : {}), ...(a.mismatchedSites ? { mismatchedSites: a.mismatchedSites } : {}), ...(a.products?.length ? { products: a.products } : {}) }, proof);
+  const cardQuestion = shown.question ?? a.cardQuestion;
+  const lint0 = lintOwnerSteps(steps, { ...(compose ? { compose } : {}), ...(a.options ? { options: a.options } : {}), ...(a.hosts ? { hosts: a.hosts } : {}), ...(a.serverHost ? { serverHost: a.serverHost } : {}), ...(newHost ? { newHost } : {}), ...(a.canPassNewHost ? { newHostMode: a.byCeo ? "ceo" : "agent" } : {}), ...(a.addons ? { addons: a.addons, setsUp: a.setsUp } : {}), ...(a.selfDeploy ? { selfDeploy: a.selfDeploy } : {}), ...(a.images ? { images: a.images } : {}), ...(a.mismatchedSites ? { mismatchedSites: a.mismatchedSites } : {}), ...(a.products?.length ? { products: a.products } : {}), ...(a.projects?.length ? { projects: a.projects } : {}), ...(cardQuestion !== undefined ? { question: cardQuestion } : {}), triedFirst: shown.triedFirst }, proof);
   // BOS-4093: run the step-location check (R21) inside the same refuse/soft pipeline as the other rules, so a refusal
   // is recorded against those steps and a CEO lintOverride matches it instead of reporting "nothing was refused".
   const place = placeFindings(steps, a.serverHost);
-  const refuse = [...company.findings, ...lint0.refuse, ...place.findings];
+  // R88 (BOS-4205): a step that sends the owner to a GitHub workflow Boss Man holds an open failure ticket for, with no
+  // green run since, is refused like any soft finding, so the CEO's lintOverride covers it and the owner reads the reason.
+  const refuse = [...company.findings, ...lint0.refuse, ...place.findings, ...workflowRedFindings(steps, a.workflowReds)];
   const warn = lint0.warn;
   const hard = refuse.filter((f) => NOT_OVERRIDABLE.has(f.rule));
   const soft = refuse.filter((f) => !NOT_OVERRIDABLE.has(f.rule));
@@ -155,7 +160,7 @@ export function checkAsk(a: { ownerSetup?: OwnerRecordFacts; triedFirst: string;
   // BOS-1665: the checker read the tags above; the owner's steps leave here without them, and the source of each step
   // is kept beside them for the muted "Written from…" line. No screen or push has to remember to strip a tag.
   const owner = splitOwnerSteps(steps, a.images);
-  return { error: null, ...shown, opening: { why: a.why!.trim(), minutes: a.minutes!, where: place.where }, steps: owner.steps, ...(owner.stepSources ? { stepSources: owner.stepSources } : {}), ...(lint.warn.length || lint.override || lint.proof ? { lint } : {}) };
+  return { error: null, ...shown, ...(newHostUnconfirmed ? { newHostUnconfirmed } : {}), opening: { why: a.why!.trim(), minutes: a.minutes!, where: place.where }, steps: owner.steps, ...(owner.stepSources ? { stepSources: owner.stepSources } : {}), ...(lint.warn.length || lint.override || lint.proof ? { lint } : {}) };
 }
 
 /**
@@ -172,8 +177,10 @@ export type OwnerOnlyKind = (typeof OWNER_ONLY_KINDS)[number];
  * with none of those it goes to the CEO first, who answers with the reading or passes it on; only the owner's own
  * answer records a verdict on the criterion.
  */
-export function routeAgentCard(c: { ownerOnly?: OwnerOnlyKind; ownerMustDo?: boolean; steps?: string[]; setsUp?: unknown; criterionIndexes?: number[]; raiserRole: string | null; ceoAvailable: boolean; recordSays?: boolean }): { tier: "owner" | "ceo"; why: string } {
+export function routeAgentCard(c: { ownerOnly?: OwnerOnlyKind; ownerMustDo?: boolean; steps?: string[]; setsUp?: unknown; criterionIndexes?: number[]; raiserRole: string | null; ceoAvailable: boolean; recordSays?: boolean; straightToOwner?: boolean }): { tier: "owner" | "ceo"; why: string } {
   if (c.ownerOnly) return { tier: "owner", why: `owner-only: ${c.ownerOnly}` };
+  // BOS-5039: "Cards and your answers" set to "Straight to me": new cards start with the owner and no CEO run starts.
+  if (c.straightToOwner) return { tier: "owner", why: "cards and your answers is set to “Straight to me”" };
   // BOS-1797: the card asks something Boss Man's record has a value for (raised anyway with stillNeeded, or the record
   // is stale). The CEO checks it against the record first, even when it has steps, so the owner isn't asked what
   // Boss Man may know. Not an after-merge check: only the owner's answer may record that.
@@ -264,6 +271,7 @@ export const OWNER_ONLY_ANSWER_TYPES = new Set([
   "rename",
   "standing_rules",
   "model_change",
+  "skill_removal",
   "team_plan",
   "risk_review",
   "budget_limit",
@@ -279,6 +287,8 @@ export const OWNER_ONLY_ANSWER_TYPES = new Set([
   "feature_portal_hold",
   // BOS-3690: a report the owner asked for is done; only they read it, and the CEO must not clear it from their queue.
   "report_ready",
+  // BOS-3538: the owner chose to get requests from other companies themselves; the CEO must not clear them.
+  "engagement_step",
 ]);
 
 /** Files for a card, cut at whole names with a count of the rest, so a long list never looks complete. */

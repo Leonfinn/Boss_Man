@@ -64,8 +64,8 @@ export function expiryQuestion(t: TokenExpiryCandidate, now: Date): string {
   const when = days < 0 ? "this date has passed, so it may already have stopped working" : days === 0 ? "today" : days === 1 ? "tomorrow" : `in ${days} days`;
   return [
     `Your ${KIND_NOUN(t.kind)} **${t.name}** ends ${endsOnDay(t.expiresAt)} (${when}). Once it ends, runs and work that use it will fail until it is replaced.`,
-    `Two steps: 1. Make a new token (${MAKE(t)}). 2. Paste it under ${WHERE(t)}, and give it an end date so the next reminder comes on time.`,
-    "This card closes by itself once a new value is saved for this token. You get one card, not one every day.",
+    `Two steps: 1. Make a new token (${MAKE(t)}). 2. Paste it under ${WHERE(t)}, tick "The new value expires" and give it an end date so the next reminder comes on time.`,
+    "This card closes by itself once a new value is saved for this token or its end date changes. You get one card, not one every day.",
   ].join("\n\n");
 }
 
@@ -92,7 +92,7 @@ export function tokenExpiryService(db: Db, deps: TokenExpiryDeps) {
           from: "owner",
           why: "only the owner can make a new token and paste it in",
           dedupeKey: key,
-          clearWhen: [{ kind: "secretReplaced", secretId: s.id, version: s.version }],
+          clearWhen: [{ kind: "secretReplaced", secretId: s.id, version: s.version, expiresAt: s.expiresAt }],
           context: { tokenExpiry: { secretId: s.id, name: s.name, kind: s.kind, expiresAt: s.expiresAt, version: s.version } },
         });
         if (card) {

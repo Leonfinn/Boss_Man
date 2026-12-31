@@ -80,13 +80,15 @@ export async function startVite(): Promise<Server | null> {
     return null;
   }
   try {
-    const server = await vite.createServer({ configFile: new URL("../vite.config.ts", import.meta.url).pathname, server: { port: 0, host: "127.0.0.1" }, logLevel: "silent" });
+    const host = "127.0.0.1";
+    const server = await vite.createServer({ configFile: new URL("../vite.config.ts", import.meta.url).pathname, server: { port: 0, host, allowedHosts: [host] }, logLevel: "silent" });
     await server.listen();
-    if (!server.resolvedUrls?.local[0]) {
-      why("vite listening but no local url");
+    const url = server.resolvedUrls?.local[0];
+    if (!url) {
+      why("vite listening but no url");
       return null;
     }
-    return { resolvedUrls: { local: server.resolvedUrls.local }, close: async () => { await server.close(); } };
+    return { resolvedUrls: { local: [url] }, close: async () => { await server.close(); } };
   } catch (e) {
     why("vite failed to start", e);
     return null;

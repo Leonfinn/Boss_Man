@@ -10,15 +10,18 @@ import type { Db } from "../db/client.js";
 import { agents, checkWorkers, companies, decisions, runnerEvents, runs, settings, tickets } from "../db/schema.js";
 import { CANCEL_RUNNER_UPDATE, CANCEL_UPDATE, DEADLINE_WAIT_MINUTES, STOP_AND_UPDATE, STOP_CHECKS_UPDATE_NOW, STOP_THESE_CARRY_ON, SWAP_WHEN_DONE, WAIT_TEN_MORE } from "./decisions.js";
 import type { NotifyInput } from "./notifications.js";
+import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { expectRestart } from "./runner-restarts.js";
-import { untrusted, wrapUpEndWords, wrapUpWords, type WrapEnd, type WrapTieView } from "@boss-man/shared";
+import { cleanRecommendedWhy, untrusted, wrapUpEndWords, wrapUpWords, type WrapEnd, type WrapTieView } from "@boss-man/shared";
 import { autoWrapDue, autoWrapStuck, EMPTY_CHAIN, forUpdateOf, handsOverAtGoLive, stepTie, tieView, type AutoWrap, type UpdateChain, type WrapTie } from "./update-chain.js";
-import { chatRunsByCompany, runnerBusy, runnerChecks, runsByCompany, updateWaitCountsRun, workerChecks, type RunnerCheck } from "./runner-busy.js";
+import { chatRunsByCompany, checkJobsByCompany, runnerBusy, runnerChecks, runsByCompany, serverWaitCheckList, updateWaitCountsRun, workerChecks, type RunnerCheck } from "./runner-busy.js";
 import { TEXT_MAX as HOLD_EVENT_TEXT_MAX, updateHoldHistory } from "./update-hold-history.js";
 import { runnerImageCommit } from "./runner-image.js";
 import { oldestCompany, serverCompany } from "./server-company.js";
 import { wakeUpdateWatchers, type WatchNotify } from "./watch-triggers.js";
+import { switchText } from "./update-stages.js";
 import { AUTO_WRAPUP_QUEUED_GRACE_MIN, AUTO_WRAPUP_TELL_LEAD_MIN, drainEndsAt, runnerHoldWait, STANDALONE_WRAPUP_MS, SWAP_WHEN_DONE_CAP_MINUTES, WAIT_RULES } from "./update-waits.js";
+import { isStraightToOwner, raiseStraightCard } from "./work-kind-settings.js";
 
 export const MAINTENANCE_KEY = "maintenance";
 
@@ -54,6 +57,8 @@ const WRAP_UP_TEXTS = [WRAP_UP_ASKED, WRAP_UP_AUTO];
 export const AUTO_WRAP_OFF_KEY = "maintenance:auto_wrap_off";
 /** BOS-2786: how often a drain pass with no hold on reads the update chain for a runner update queued behind a trial. */
 export const AUTO_WRAP_EVERY_MS = 30_000;
+/** BOS-5186: how often a drain pass with no hold on checks the launcher for outdated runners on an image install. */
+export const IMAGE_RUNNER_CHECK_EVERY_MS = 30_000;
 /** What a drain is for. "update": swap each runner not on the current image. "settings": recreate every runner once,
  * whatever its image, so new launcher settings (memory, check slots, CPU) reach it without cutting runs off (BOS-594).
  * "wrapup": the owner asked every agent to stop cleanly (BOS-929); nothing is swapped, so there is no runner to wait
@@ -186,6 +191,28 @@ export const runnerCardHold = (hold: Hold | null): Hold | null => (hold && hold.
 export const HOLD_CAP_MINUTES = 90;
 /** When the cap ends, for a hold: the later of its cap and its deadline (a "Wait 10 more minutes" the owner chose is honoured). */
 export const holdCapAt = (hold: Hold): Date => new Date(Math.max(new Date(hold.since).getTime() + HOLD_CAP_MINUTES * 60_000, new Date(hold.deadline).getTime()));
+
+/**
+ * BOS-4473: the checks a hold's banner and status count and name: exactly the ones the step it waits for next waits on.
+ * A wrap-up tied to a server update that has not gone live yet waits for that update's quiet machine, which counts
+ * serverWaitCheckList (every check on the runner, and a merge or full check on a check worker) plus `gateRunning`, the
+ * in-process gate's checks with no job row (a pull-request landing), the same sum as the deploy wait's checksRunning in
+ * app.ts. Otherwise the runner swap's set (runnerChecks): a wrap-up tied to a runner update, or a drain. A wrap-up tied
+ * to nothing, a build, or a hold that forces or ignores checks names none. On 20 Dec 10:50 the banner read only the
+ * runner's set and said "1 check (BOS-3472)" while the quiet wait counted 3; two ran on the check worker.
+ * `extra` is the unnamed count (gate checks); the total is list.length + extra.
+ */
+export async function holdWaitChecks(db: Db, h: Hold, at: Date, gateRunning = 0): Promise<{ list: RunnerCheck[]; extra: number }> {
+  if (h.kind === "building" || h.force || h.ignoreChecks) return { list: [], extra: 0 };
+  const s = h.kind === "wrapup" ? h.tie?.server : undefined;
+  const serverWaiting = !!s && !s.doneAt && (s.stage === "approved" || s.stage === "going-in");
+  const runnerWaiting = h.kind === "wrapup" ? !!h.tie?.runner : true;
+  if (!serverWaiting) return { list: runnerWaiting ? await runnerChecks(db, at) : [], extra: 0 };
+  const [server, runner] = await Promise.all([serverWaitCheckList(db, at), runnerWaiting ? runnerChecks(db, at) : Promise.resolve([] as RunnerCheck[])]);
+  const seen = new Set(server.map((c) => c.id)); // not state: local to this call
+  const list = [...server, ...runner.filter((c) => !seen.has(c.id))].sort((a, b) => (a.startedAt ?? "").localeCompare(b.startedAt ?? ""));
+  return { list, extra: Math.max(0, gateRunning) };
+}
 
 /**
  * BOS-1877: when the checks the swap waits on should be done, and whether the wait has run past what was said.
@@ -344,10 +371,13 @@ export type MaintenanceDeps = {
    * BOS-1645: merges past their check, being pushed and recorded, per company. A swap waits for them even when the owner
    * chose "update now" (that stops checks, not a push): on 16 Nov a swap cut the gate off between BOS-1635's push and
    * its record, so main had the merge and the ticket said "not merged". The phase ends when the runner answers the push.
+   * BOS-4360: a merge whose check has just passed counts too, for at most PASS_TO_PUSH_MS (merge-status.ts countedLandings).
    */
   landingMerges?: () => Promise<Map<string, number>>;
   /** BOS-1951: the same merges as ticket ids, so the banner can name them. */
   landingMergeIds?: () => Promise<string[]>;
+  /** BOS-4473: the in-process merge gate's running checks (no job row), which a server update's quiet wait counts too. */
+  gateChecksRunning?: () => number;
   /** BOS-2479: when the last counted push stops holding the swap at the latest (null when none), for the banner's go-ahead time. */
   landingEndsAt?: () => Promise<string | null>;
   /**
@@ -371,13 +401,17 @@ export type MaintenanceDeps = {
   tellRuns?: (text: string, runIds: string[]) => Promise<string[]>;
   /** BOS-1954: wakes the CEO with this note (the swap waited past its expected finish). Once per hold. */
   /** Wakes one company's CEO; the note only ever holds that company's own work (BOS-1954, security round 1). */
-  wakeCeo?: (companyId: string, note: string) => Promise<unknown>;
+  wakeCeo?: (companyId: string, note: string, owner?: { dedupeKey: string; question: string }) => Promise<unknown>;
   /** The hold has lifted: wake the agents who ended their runs for it, as WRAP_UP promised (BOS-574). */
   afterHold?: (since: Date, toldRunIds?: string[]) => Promise<unknown>;
   /** BOS-2755: wakes one agent on a ticket; a runner update's end wakes the tickets watching for one. */
   wake?: WatchNotify;
   /** The deployer folder; update-runner.sh drops inbox/drain.json there to ask for a drain. */
   dir?: string;
+  /** BOS-5186: on an image install, the server's running release version (BOSSMAN_VERSION); null/absent on a source install. */
+  imageInstallVersion?: () => string | null;
+  /** BOS-5186: how often to poll the launcher for outdated runners on an image install (default IMAGE_RUNNER_CHECK_EVERY_MS). */
+  imageCheckEveryMs?: number;
   drainMinutes?: number;
   /** A recreated runner that has not reconnected after this long is reported, and the hold lifts anyway. */
   reconnectMs?: number;
@@ -443,12 +477,10 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
     try {
       const view = h.kind === "wrapup" ? tieView(h.tie, since, { liftsAt: new Date(Date.parse(since) + STANDALONE_WRAPUP_MS).toISOString(), auto: h.auto && !h.ownerPressedAt ? h.auto : null }) : tieView(h.tie, since, { swapping: true });
       const runs = (await liveWorkRuns(db, since, wrapAsked(h))).length;
-      // BOS-4091: the checks on the runner that the swap waits for are counted as the live banner counts them (the same
-      // rule as status(): a wrap-up tied to a runner update, or a swap in progress, never one that forces or ignores checks).
-      // On 10 Dec the record read "Waiting for 1 run to finish" from 09:16 to 09:39 while only a merge check ran.
-      const waitsForChecks = (h.kind === "wrapup" ? !!h.tie?.runner : h.kind !== "building") && !h.force && !h.ignoreChecks;
-      const checkList = waitsForChecks ? await runnerChecks(db, now()) : [];
-      const words = wrapUpWords(view, runs, (iso) => fmtTime(new Date(iso)), checkList.length, now().getTime(), checkList.map((c) => c.ticket));
+      // BOS-4091: the checks are counted as the live banner counts them (BOS-4473: holdWaitChecks, the one rule status()
+      // reads too). On 10 Dec the record read "Waiting for 1 run to finish" from 09:16 to 09:39 while only a merge check ran.
+      const checks = await holdWaitChecks(db, h, now(), gateRunning());
+      const words = wrapUpWords(view, runs, (iso) => fmtTime(new Date(iso)), checks.list.length + checks.extra, now().getTime(), checks.list.map((c) => c.ticket));
       // BOS-3139: the record keeps the words the owner reads, linked pieces and all.
       // The record keeps 300 characters a line and the run count is the banner's last sentence, so a long banner is cut in
       // the middle, never at the count (a cut there would make every count read the same and none be kept).
@@ -469,6 +501,14 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
    * What holds a swap (BOS-1471): work runs plus running check jobs, so a recreate never kills a merge check
    * in flight. The shared function is also what a server update's quiet-host wait reads (runner-busy.ts).
    */
+  /** BOS-4473: the in-process gate's running checks; 0 when the reader is missing or throws. */
+  const gateRunning = () => {
+    try {
+      return deps.gateChecksRunning?.() ?? 0;
+    } catch {
+      return 0;
+    }
+  };
   const landing = async () => (deps.landingMerges ? await deps.landingMerges().catch(() => new Map<string, number>()) : new Map<string, number>());
 
   /**
@@ -564,10 +604,12 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
   }
 
   async function withdrawQuestion() {
-    await db
+    const closed = await db
       .update(decisions)
-      .set({ status: "withdrawn", dedupeKey: null })
-      .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'maintenance'`));
+      .set({ status: "withdrawn", answeredAt: now(), dedupeKey: null })
+      .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'maintenance'`))
+      .returning({ id: decisions.id, companyId: decisions.companyId });
+    for (const c of closed) await notifyCeoPlansCardClosed(db, c.companyId, c.id, { how: "closed by Boss Man", detail: "the maintenance question no longer applies" });
   }
 
   /** Whether this runner still needs recreating in this drain. */
@@ -597,7 +639,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
   }
 
   /** `update`: set when a runner update (an image swap) ended, to how it ended; its watchers are woken (BOS-2755). */
-  async function end(title: string, level: NotifyInput["level"], bodyIn: string, update?: "deployed" | "partial" | "failed", wrapLift?: string) {
+  async function end(title: string, level: NotifyInput["level"], bodyIn: string, update?: "deployed" | "partial" | "failed", wrapLift?: string, notifyExtra?: { companyId?: string | null; decisionId?: string }) {
     let body = bodyIn;
     const h = await getHold(db);
     // BOS-2811: the lift line goes on the record before it is closed (a closed record takes no events). Fixed words only.
@@ -613,7 +655,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
     if (h) await history.close(h.since, { ok: last.ok, title, body, swapped: h.swapped, failed: h.failed });
     await db.delete(settings).where(eq(settings.key, MAINTENANCE_KEY));
     await withdrawQuestion();
-    await deps.notify({ companyId: null, level, title, body, link: "#/settings/updates" });
+    await deps.notify({ companyId: notifyExtra?.companyId ?? null, level, title, body, link: "#/settings/updates", ...(notifyExtra?.decisionId ? { decisionId: notifyExtra.decisionId } : {}) });
     // BOS-2755: after the hold is gone, so the watchers' wakes are not held by it. The commit is the home runner's image.
     if (update && deps.wake) {
       // BOS-3461: Boss Man's own runner image is recorded on its repo company (the oldest), not the one getting cards.
@@ -631,7 +673,13 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
   async function endWrap(e: WrapEnd) {
     const w = wrapUpEndWords(e, fmtTime(now()));
     const why = { in: "update live", failed: "update failed", cancelled: "update cancelled", "gave-up": "update gave up", standalone: "nothing was waiting for it" }[e.how];
-    await end(w.title, "note", w.body, undefined, e.how === "cancelled" ? `Wrap-up lifted (${why}): ${w.title}.` : `Wrap-up lifted (${why}): ${w.title}. ${w.body}`);
+    const blocker = e.how === "gave-up" ? e.why?.trim().replace(/\.$/, "") : null;
+    const lift = blocker
+      ? `Wrap-up lifted (${why}): ${blocker}. ${w.title}. ${w.body}`
+      : e.how === "cancelled"
+        ? `Wrap-up lifted (${why}): ${w.title}.`
+        : `Wrap-up lifted (${why}): ${w.title}. ${w.body}`;
+    await end(w.title, "note", w.body, undefined, lift);
   }
 
   /** The one question at a deadline. The key names the deadline, so "Keep waiting" earns a new one at the next. */
@@ -652,7 +700,15 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
     const stillGoing = [...checks.map(checkLine), ...shown.map(runLine)].map((l) => `- ${l}`).join("\n");
     // The swap is expected when the last check ends at its usual length; with runs going it cannot be forecast.
     const lefts = checks.map((c) => (c.usuallyMinutes === null ? null : Math.max(0, c.usuallyMinutes - c.runningForMinutes)));
-    const expected = shown.length ? "when the last run ends (agent runs have no fixed length)" : lefts.length && lefts.every((m): m is number => m !== null) ? `about ${fmtTime(new Date(now().getTime() + Math.max(0, ...lefts) * 60_000))} if the checks take their usual time` : "when the last check ends (no usual length is known)";
+    const forecastAt = !shown.length && lefts.length && lefts.every((m): m is number => m !== null) ? new Date(now().getTime() + Math.max(0, ...lefts) * 60_000) : null;
+    const expected = shown.length ? "when the last run ends (agent runs have no fixed length)" : forecastAt ? `about ${fmtTime(forecastAt)} if the checks take their usual time` : "when the last check ends (no usual length is known)";
+    const canSwap = !h.swapWhenDone && options.includes(SWAP_WHEN_DONE);
+    const recommended = canSwap ? SWAP_WHEN_DONE : WAIT_TEN_MORE;
+    const why = canSwap
+      ? "nothing is stopped now. The work going finishes, then the runners swap by themselves"
+      : forecastAt
+        ? `the checks should finish about ${fmtTime(forecastAt)}; waiting lets them finish instead of starting again`
+        : "the safe choice. Nothing is stopped; stopping the runs now loses what they haven't saved";
     const goAt = drainGoAheadAt(h);
     const swapLine = h.swapWhenDone ? `You chose "${SWAP_WHEN_DONE}", and the work is still going.` : `"${SWAP_WHEN_DONE}" keeps new runs and checks held and swaps by itself, with nothing more to press (for at most ${SWAP_WHEN_DONE_CAP_MINUTES} minutes).`;
     const stopText = [
@@ -666,7 +722,8 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
         kind: "approval",
         question: `The runner update has waited ${h.minutes} minutes and ${n ? `${n} run${n === 1 ? " is" : "s are"}` : ""}${n && checksN ? " and " : ""}${checksN ? `${checksN} check${checksN === 1 ? " is" : "s are"}` : ""} still going in ${inCompanies} compan${inCompanies === 1 ? "y" : "ies"}:\n${stillGoing}\nThe swap is expected ${expected}. ${swapLine}${stopText} Or wait ${DEADLINE_WAIT_MINUTES} more minutes, or cancel the runner update (the work going carries on). Until you answer, new runs and checks stay held; if you don't answer, the update goes ahead by itself at ${fmtTime(goAt)}: the runs still going are stopped (their tickets wake again after the update) and any check cut off starts again after the swap.`,
         options,
-        recommendedOption: SWAP_WHEN_DONE,
+        recommendedOption: recommended,
+        recommendedWhy: cleanRecommendedWhy(why),
         dedupeKey: `maintenance:${h.since}:${h.deadline}`,
         context: { type: "maintenance", since: h.since, runIds: shown.map((r) => r.runId) },
       })
@@ -760,6 +817,74 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
 
   // lost on restart, harmless because it only spaces out autoWrap's chain reads (a restart reads at once).
   let autoCheckedAt = 0;
+  // lost on restart, harmless because it only spaces out image-install outdated-runner checks (a restart checks at once).
+  let imageCheckedAt = 0;
+  // lost on restart, harmless: per-slug backoff when an automatic idle-runner recreate fails (so a broken runner is not hammered every 30 s).
+  const imageRetry = new Map<string, { n: number; next: number }>();
+  const imageCheckEveryMs = deps.imageCheckEveryMs ?? IMAGE_RUNNER_CHECK_EVERY_MS;
+  /**
+   * BOS-5186: on an image install, once the updater finishes its 15-minute watch and moves release-current.json to the new
+   * release, the launcher reports `current: false` for runners still on the previous image. Recreate ONLY idle runners
+   * (no maintenance hold, no WRAP_UP, no new-run blocking, never cutting off a busy run even past 60 minutes). Busy
+   * runners are skipped and picked up on a later pass once they go idle (or if the owner presses Update runners).
+   */
+  async function autoImageRunnerUpdate(): Promise<void> {
+    const version = deps.imageInstallVersion?.()?.trim() || null;
+    if (!version) return;
+    const t = now().getTime();
+    if (t - imageCheckedAt < imageCheckEveryMs) return;
+    imageCheckedAt = t;
+    const fleet = await deps.fleet().catch(() => null);
+    if (!fleet?.length) return;
+    const outdated = fleet.filter((r) => r.current === false);
+    const outdatedSlugs = new Set(outdated.map((r) => r.slug));
+    for (const slug of imageRetry.keys()) if (!outdatedSlugs.has(slug)) imageRetry.delete(slug);
+    if (!outdated.length) return;
+
+    const isCompanyBusy = async (companyId: string): Promise<boolean> => {
+      const [liveRuns, liveChecks, landings] = await Promise.all([
+        runsByCompany(db, false),
+        checkJobsByCompany(db, true, now()),
+        landing(),
+      ]);
+      return (liveRuns.get(companyId) ?? 0) > 0 || (liveChecks.get(companyId) ?? 0) > 0 || (landings.get(companyId) ?? 0) > 0;
+    };
+
+    for (const r of outdated) {
+      if (await getHold(db)) return;
+      const retry = imageRetry.get(r.slug);
+      if (retry && now().getTime() < retry.next) continue;
+      if (r.companyId && (await isCompanyBusy(r.companyId))) continue;
+
+      let timer: NodeJS.Timeout | undefined;
+      const settledInTime = await Promise.race([
+        deps.settled().then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), deps.settleWaitMs ?? SETTLE_WAIT_MS);
+          timer.unref?.();
+        }),
+      ]);
+      clearTimeout(timer);
+      if (!settledInTime) continue;
+
+      // Re-check after settled() so a run, check, chat or merge launching mid-pass is never cut off.
+      if (await getHold(db)) return;
+      if (r.companyId && (await isCompanyBusy(r.companyId))) continue;
+
+      try {
+        if (r.companyId) await expectRestart(db, r.companyId, "update", now());
+        deps.log?.(`image-update: runner ${r.slug} is idle on an older image (server ${version}); recreating on the new image`);
+        await deps.recreate(r.slug); // leader-only
+        imageRetry.delete(r.slug);
+      } catch (err) {
+        const why = (err as Error).message;
+        const n = (imageRetry.get(r.slug)?.n ?? 0) + 1;
+        const delayMs = swapRetryMs * 2 ** Math.min(n - 1, 5);
+        imageRetry.set(r.slug, { n, next: now().getTime() + delayMs });
+        deps.log?.(`image-update: could not recreate idle runner ${r.slug} (try ${n}): ${why}`);
+      }
+    }
+  }
   /**
    * BOS-2786: starts Boss Man's own wrap-up when a runner update is queued behind a trial (update-chain.ts autoWrapDue),
    * unless the owner cancelled it for that press. Only called with no hold on, so an owner's wrap-up, a build or a drain
@@ -787,7 +912,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
     messageDelivered,
 
     /** Turns the hold on. Idempotent: a second call returns the hold that is already on. // leader-only */
-    async start(opts: { reason?: string; minutes?: number; kind?: HoldKind; auto?: AutoWrap } = {}): Promise<Hold> {
+    async start(opts: { reason?: string; minutes?: number; kind?: HoldKind; auto?: AutoWrap; why?: string } = {}): Promise<Hold> {
       const kind = opts.kind ?? "update";
       const have = await getHold(db);
       if (have) {
@@ -806,6 +931,8 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
           const minutes = opts.minutes ?? (deps.drainMinutes ?? 30);
           const up: Hold = { ...have, kind, reason: kind === "settings" ? SETTINGS_REASON : "runner update", minutes, deadline: new Date(now().getTime() + minutes * 60_000).toISOString() };
           await save(up);
+          if (opts.why) await history.event(up.since, `Why: ${opts.why}`); // BOS-4330: a takeover keeps what asked for it too
+          if (kind === "update") await history.drainBegins(up.since);
           await tellOnce(kind === "settings" ? WRAP_UP_SETTINGS : WRAP_UP, up);
           return (await getHold(db)) ?? up;
         }
@@ -834,6 +961,8 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
         if (kind === "settings" && have.kind !== "settings") {
           const up: Hold = { ...have, kind, reason: SETTINGS_REASON, swapped: {} };
           await save(up);
+          // BOS-4360: what asked for the setting change, kept in the update's record (Settings → Updates).
+          if (opts.why) await history.event(up.since, `Setting change asked for during this hold: ${opts.why}`);
           return up;
         }
         // A real update asked for while the owner's wrap-up hold is on (BOS-929): the update takes over, since it
@@ -846,6 +975,8 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
           // The wrap-up's own record ends here (its start time is the key); the update opens a new one below.
           await history.close(have.since, { ok: true, title: "Taken over by a runner update (the wrap-up carries on as part of it)", body: "" });
           await save(up);
+          if (opts.why) await history.event(up.since, `Why: ${opts.why}`);
+          if (kind === "update") await history.drainBegins(up.since);
           await noteWrap(up);
           await tellOnce(kind === "settings" ? WRAP_UP_SETTINGS : WRAP_UP, up);
           return up;
@@ -872,6 +1003,10 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       const auto = kind === "wrapup" ? opts.auto : undefined;
       const h: Hold = { reason: opts.reason ?? (kind === "settings" ? SETTINGS_REASON : kind === "wrapup" ? (auto ? "Boss Man is wrapping up for the runner update" : forUpdate !== "none" ? `asking agents to wrap up for the ${forUpdate} update` : "asking agents to wrap up") : "runner update"), kind, since: t.toISOString(), deadline: new Date(t.getTime() + minutes * 60_000).toISOString(), minutes, ...(kind === "wrapup" ? { forUpdate, tie, wrapSince: t.toISOString(), ...(auto ? { auto } : {}) } : {}) };
       await save(h);
+      if (kind === "update") await history.drainBegins(h.since);
+      // BOS-4360: on 17 Dec nobody could say which setting the 04:49 recreate applied. The caller says what is off, and it is
+      // kept in the update's record (Settings → Updates) and in the note below.
+      if (opts.why) await history.event(h.since, `Why: ${opts.why}`);
       const said = kind === "settings" ? WRAP_UP_SETTINGS : kind === "wrapup" ? (auto ? WRAP_UP_AUTO : WRAP_UP_ASKED) : WRAP_UP;
       // Boss Man's own wrap-up asks agents to finish only from its tellAt (the wrapup pass in step tells them then).
       const later = !!auto && Date.parse(auto.tellAt) > t.getTime();
@@ -885,7 +1020,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
           ? `The runner update you queued starts when the server update's trial ends (${fmtTime(new Date(auto.startsAt))}). ${later ? `New checks are held from now. Agents keep working until ${fmtTime(new Date(auto.tellAt))}: then running agents are asked to finish their step and stop cleanly, and new runs are held` : "New runs and checks are held from now, and running agents were asked to finish their step and stop cleanly"}; urgent work and live fixes still start. It lifts by itself when the runners are updated, or if the update is switched back or cancelled. Nothing for you to press.`
           : kind === "wrapup"
             ? `Every running agent was asked to finish its step and stop cleanly. Nothing new starts in any company until you cancel the wrap-up or the update it was for finishes. Runs still going after ${minutes} minutes are only flagged, never stopped for you.`
-            : `Nothing new starts in any company. Each runner is ${kind === "settings" ? "recreated with the new settings" : "swapped"} as its company goes idle. If runs are still going after ${minutes} minutes, you will be asked.`,
+            : `Nothing new starts in any company. Each runner is ${kind === "settings" ? "recreated with the new settings" : "swapped"} as its company goes idle. If runs are still going after ${minutes} minutes, you will be asked.${opts.why ? ` Why: ${opts.why}` : ""}`,
         link: "#/settings/updates",
       });
       return kind === "wrapup" ? { ...h, wrapSince: h.since, wrapNotRespondingAfter: WRAPUP_NOT_RESPONDING_MINUTES, wrapSent: told } : { ...h, startTold: told };
@@ -914,9 +1049,10 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       // BOS-1600: the checks on a runner that a swap waits on (not those on a check worker), so the banner can name them.
       // A "stop the checks and update now" answer (force) means nothing is waited for any more.
       // BOS-2786: a wrap-up tied to a runner update names the runner's checks too: the swap after it waits for them.
-      const wrapForRunner = h.kind === "wrapup" && !!h.tie?.runner;
-      const checksList = (h.kind === "wrapup" && !wrapForRunner) || h.kind === "building" || h.force || h.ignoreChecks ? [] : await runnerChecks(db, now());
-      // BOS-1951: merges being pushed to main hold the swap too (BOS-1645), so the banner names them.
+      // BOS-4473: one tied to a server update not live yet names the checks its quiet wait counts (holdWaitChecks).
+      const waitChecks = await holdWaitChecks(db, h, now(), gateRunning());
+      const checksList = waitChecks.list;
+      // BOS-1951: merges going into main (being pushed, or just passed: countedLandings) hold the swap too, so the banner names them.
       // Not for a wrap-up hold: it swaps nothing. The same count the drain waits on, so text and swap never disagree.
       const mergeIds = h.kind === "wrapup" || h.kind === "building" || !deps.landingMergeIds ? [] : await deps.landingMergeIds().catch(() => [] as string[]);
       const mergesList = mergeIds.length
@@ -928,7 +1064,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
         : [];
       const mergesN = Math.max(mergeIds.length, mergesList.length);
       // Nothing named is going and the swap still has not happened: late and unnamed (see unknownWait).
-      const unknown = h.kind !== "building" && runsTotal === 0 && checksList.length === 0 && mergesN === 0 && unknownWait(h, now(), reconnectMs);
+      const unknown = h.kind !== "building" && runsTotal === 0 && checksList.length + waitChecks.extra === 0 && mergesN === 0 && unknownWait(h, now(), reconnectMs);
       // BOS-1955: a building hold is never "swapping": nothing is built yet.
       const forecast = h.kind === "building" ? { phase: "waiting" as const, expectedFinishAt: null, overdue: false } : drainForecast({ runs: runsTotal, checks: checksList, deadline: h.deadline, now: now(), merges: mergesN, unknownWait: unknown });
       // BOS-2404: the chat is open through every hold; it waits only while a runner is being recreated and not back yet.
@@ -940,7 +1076,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       const workerChecksList = swaps ? (await workerChecks(db)).map(({ ticket, kind, scope }) => ({ ticket, kind, scope })) : [];
       const landingEnd = swaps && mergesN > 0 && deps.landingEndsAt ? await deps.landingEndsAt().catch(() => null) : null;
       const goAheadAt = swaps ? new Date(Math.max(drainGoAheadAt(h).getTime(), landingEnd ? Date.parse(landingEnd) : 0)).toISOString() : null;
-      const base = { on: true as const, kind: h.kind ?? "update", reason: h.reason, since: h.since, deadline: h.deadline, ...forecast, runs: runsTotal, companies: active.size, chatOpen: !swapUntil, chatBackBy: swapUntil?.toISOString() ?? null, blocking: holdBlocksStarts(h, now()), checks: checksList.length, checksList, merges: mergesN, mergesList, workerChecksList, goAheadAt, unknownWait: unknown, last };
+      const base = { on: true as const, kind: h.kind ?? "update", reason: h.reason, since: h.since, deadline: h.deadline, ...forecast, runs: runsTotal, companies: active.size, chatOpen: !swapUntil, chatBackBy: swapUntil?.toISOString() ?? null, blocking: holdBlocksStarts(h, now()), checks: checksList.length + waitChecks.extra, checksList, merges: mergesN, mergesList, workerChecksList, goAheadAt, unknownWait: unknown, last };
       // The wrap-up panel's list (BOS-929): each work run still going, with its ticket and a run waiting on an open
       // permission card named as waiting for an answer (Brains's part B), so it is never called "not responding".
       // A wrap-up asked for while an update waits (BOS-988) keeps the update's kind but carries the ask, so it shows
@@ -1104,11 +1240,13 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
         // The file's existence is the request; its "reason" says whether it is a setting change (BOS-594).
         asked = kindOf(await readFile(trigger, "utf8").catch(() => ""));
         await rm(trigger, { force: true });
+        if (asked === "building") await history.build(true);
       }
       // BOS-1955: update-runner.sh's build failed: lift its early hold. Only a building hold: a real drain, a settings
       // change and a wrap-up are never ended by this file, so a stale one can't cut off a swap that is under way.
       if (cancelTrigger && (await stat(cancelTrigger).then(() => true, () => false))) {
         await rm(cancelTrigger, { force: true });
+        if (asked !== "update") await history.build(false);
         // Both files in one pass (a build that failed fast): the cancel wins, so no hold starts that nothing would end.
         if (asked === "building") asked = null;
         const cur = await getHold(db);
@@ -1129,10 +1267,12 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       }
       if (!h) {
         // BOS-2408: no live hold, so a record still open is one that lost its end (a restart): close it, don't leave it open.
-        await history.closeOrphans();
+        await history.closeOrphans("runner");
         // BOS-2786: a runner update queued behind a trial gets Boss Man's own wrap-up, so the host is quiet when the trial
         // ends without the owner pressing anything. The same wrap-up as the owner's button: same hold, tie and ends.
         await autoWrap();
+        // BOS-5186: on an image install, swap idle runners still on the previous release's image without starting a drain hold.
+        if (!(await getHold(db))) await autoImageRunnerUpdate();
         return;
       }
       // BOS-1955: the early hold ends by itself when the build never reached a drain (the script was killed, a host reboot).
@@ -1179,6 +1319,11 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
                 body: `The server update is live${live ? ` (since ${fmtTime(new Date(live))})` : ""}, so the wrap-up you asked for has done its job and agents start work again now. The runner update queued behind its trial starts when the trial ends (${fmtTime(new Date(due.startsAt))}): new checks stay held until then, and Boss Man asks running agents to finish their step at ${fmtTime(new Date(due.tellAt))}. Nothing for you to press.`,
                 link: "#/settings/updates",
               });
+            } else if (chain.runner?.blocker) {
+              // BOS-4751: the server update is live, but the queued runner update it was tied to cannot start (a merged
+              // update-runner.sh fix not live, a failed update's hold, another wait). The owner's wrap-up has done its
+              // job once the server is live, so lift it now and name why the runner step waits; never freeze work for it.
+              return endWrap({ how: "gave-up", step: "runner", didNot: "start", why: chain.runner.blocker });
             }
           }
         }
@@ -1186,7 +1331,8 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
         await noteWrapBanner(h);
         if (h.auto) {
           // BOS-2786: Boss Man's own wrap-up gives up when its runner update is still only queued well after the trial.
-          if (autoWrapStuck(h.tie, h.auto, t, AUTO_WRAPUP_QUEUED_GRACE_MIN)) return endWrap({ how: "gave-up", step: "runner", didNot: `start within ${AUTO_WRAPUP_QUEUED_GRACE_MIN} minutes of the trial's end` });
+          if (autoWrapStuck(h.tie, h.auto, t, AUTO_WRAPUP_QUEUED_GRACE_MIN))
+            return endWrap({ how: "gave-up", step: "runner", didNot: `start within ${AUTO_WRAPUP_QUEUED_GRACE_MIN} minutes of the trial's end`, why: h.tie?.runner?.blocker ?? null });
           // From its tellAt, every running agent not told yet is asked to finish (once each; runs that passed the hold never).
           if (t.getTime() >= Date.parse(h.auto.tellAt)) await tell(h.ownerPressedAt ? WRAP_UP_ASKED : WRAP_UP_AUTO, h, "wrapTold");
         }
@@ -1217,10 +1363,24 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
         const downSince = h.launcherDownSince ?? t.toISOString();
         if (t.getTime() - Date.parse(downSince) >= WAIT_RULES["runner-launcher"].endMin * 60_000) {
           const minutes = Math.round((t.getTime() - Date.parse(downSince)) / 60_000);
-          await end("Runner update gave up: the launcher does not answer", "page", `The runner launcher has not answered for ${minutes} minutes, so the update stopped waiting and new runs start again on the runners as they are. Once the launcher is back, start the update again from Settings > Server and runner > Updates.`, h.kind === "settings" ? undefined : "failed");
+          const launcherOwner = {
+            dedupeKey: `drain-launcher-down:${h.since}`,
+            question: `The runner launcher has not answered for ${minutes} minutes, so the runner update stopped waiting and new runs start again on the existing runner image. Start the update again from Settings → Server and runner → Updates once the launcher is back. No agent checked this first because “Update and host alerts” is set to “Straight to me”.`,
+          };
+          const homeCo = await serverCompany(db);
+          const straightUpdate = homeCo ? await isStraightToOwner(db, homeCo, "update_alerts") : false;
+          const launcherCardId = straightUpdate && homeCo ? await raiseStraightCard(db, { companyId: homeCo, ...launcherOwner }) : null;
+          await end(
+            "Runner update gave up: the launcher does not answer",
+            "page",
+            `The runner launcher has not answered for ${minutes} minutes, so the update stopped waiting and new runs start again on the runners as they are. Once the launcher is back, start the update again from Settings > Server and runner > Updates.`,
+            h.kind === "settings" ? undefined : "failed",
+            undefined,
+            launcherCardId ? { companyId: homeCo, decisionId: launcherCardId } : undefined,
+          );
           if (deps.wakeCeo) {
             for (const co of await db.select({ id: companies.id }).from(companies).where(eq(companies.paused, false))) {
-              await deps.wakeCeo(co.id, `The runner update gave up: the runner launcher did not answer for ${minutes} minutes, so the hold lifted and new runs start again on the old runner image. Nothing was stopped. The owner was told; the update needs starting again once the launcher answers.`).catch((e) => deps.log?.(`drain: waking the CEO failed: ${(e as Error).message}`));
+              await deps.wakeCeo(co.id, `The runner update gave up: the runner launcher did not answer for ${minutes} minutes, so the hold lifted and new runs start again on the old runner image. Nothing was stopped. The owner was told; the update needs starting again once the launcher answers.`, launcherOwner).catch((e) => deps.log?.(`drain: waking the CEO failed: ${(e as Error).message}`));
             }
           }
           return;
@@ -1249,7 +1409,8 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
       const total = h.ignoreChecks ? first.runsTotal : first.runsTotal + first.checksTotal;
       // BOS-2058 (rule b): the drain's own end passed with work still going: go ahead through the existing stop options,
       // never "lift and wait for luck". Every work run still going is stopped with the per-run Stop, then the swap stops
-      // waiting for runs and checks (force); a merge being pushed is still waited for below, on its own 20-minute end.
+      // waiting for runs and checks (force); a merge going into main is still waited for below, on its own end (a push 20
+      // minutes, a check that has just passed 5).
       if (!h.force && t >= drainGoAheadAt(h) && (total > 0 || [...active.values()].some((n) => n > 0))) {
         const going = await liveWorkRuns(db, h.since, { ...h.startTold, ...wrapAsked(h), ...startTold });
         const checksNow = h.ignoreChecks ? [] : await runnerChecks(db, t);
@@ -1271,7 +1432,14 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
           for (const r of going) add(r.companyId, `- stopped: ${runLine(r)}`);
           for (const c of checksNow) add(c.companyId, `- ${checkLine(c)}: cut off by the swap, goes back in line`);
           for (const [companyId, lines] of byCompany) {
-            await deps.wakeCeo(companyId, `The runner update waited ${minutes} minutes, its own limit, so it went ahead by itself. Of yours:\n${lines.join("\n")}\nStopped tickets wake again after the update; check that their state notes say where they stopped. Boss Man tells you this once per update.`).catch((err) => deps.log?.(`drain: waking the CEO failed: ${(err as Error).message}`));
+            await deps.wakeCeo(
+              companyId,
+              `The runner update waited ${minutes} minutes, its own limit, so it went ahead by itself. Of yours:\n${lines.join("\n")}\nStopped tickets wake again after the update; check that their state notes say where they stopped. Boss Man tells you this once per update.`,
+              {
+                dedupeKey: `drain-went-ahead:${h.since}`,
+                question: `The runner update waited ${minutes} minutes and went ahead by itself: it ${parts.join(" and ") || "stopped what was still going"}. Stopped tickets wake again after the update. No agent checked this first because “Update and host alerts” is set to “Straight to me”.`,
+              },
+            ).catch((err) => deps.log?.(`drain: waking the CEO failed: ${(err as Error).message}`));
           }
         }
       }
@@ -1298,13 +1466,20 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
           const add = (companyId: string, line: string) => byCompany.set(companyId, [...(byCompany.get(companyId) ?? []), line]);
           for (const r of live) add(r.companyId, `- ${r.agent ?? "an agent"} (${r.ticket ?? "no ticket"}): running ${r.runningForMinutes} min${r.gotMessage ? "" : ", has not received the wrap-up message yet (the runner cancels an agent that can't be steered, such as OpenCode, at its next step, within 2 minutes, so it reads it)"}${r.step ? `, inside a tool step for ${r.step.sinceMinutes} min: ${untrusted("tool step", r.step.title)}` : ""}`);
           for (const c of checksNow) add(c.companyId, `- ${c.kind} check${c.ticket ? ` for ${c.ticket}` : ""} (${c.scope}): running ${c.runningForMinutes} min${c.usuallyMinutes === null ? "" : `, usually ${c.usuallyMinutes} min`}`);
-          for (const [companyId, n] of landings) if (n > 0) add(companyId, `- ${n} merge${n === 1 ? "" : "s"} being pushed to main`);
+          for (const [companyId, n] of landings) if (n > 0) add(companyId, `- ${n} merge${n === 1 ? "" : "s"} going into main`);
           if (byCompany.size) {
             h = { ...h, ceoWokenAt: t.toISOString() };
             await save(h);
             const minutes = Math.round((t.getTime() - new Date(h.since).getTime()) / 60_000);
             for (const [companyId, lines] of byCompany) {
-              await deps.wakeCeo(companyId, `The runner update started ${minutes} minutes ago and is still waiting. No new runs or checks start meanwhile, so your company is held. It waits on this of yours:\n${lines.join("\n")}\nNothing is stopped for you. ${await ceoWakeOptions(h)} Boss Man tells you this once per update.`).catch((err) => deps.log?.(`drain: waking the CEO failed: ${(err as Error).message}`));
+              await deps.wakeCeo(
+                companyId,
+                `The runner update started ${minutes} minutes ago and is still waiting. No new runs or checks start meanwhile, so your company is held. It waits on this of yours:\n${lines.join("\n")}\nNothing is stopped for you. ${await ceoWakeOptions(h)} Boss Man tells you this once per update.`,
+                {
+                  dedupeKey: `drain-overdue:${h.since}`,
+                  question: `The runner update started ${minutes} minutes ago and is still waiting for running work to finish. New runs and checks are held meanwhile. Open Settings → Server and runner → Updates to see what it is waiting on, stop runs, or cancel the update. No agent checked this first because “Update and host alerts” is set to “Straight to me”.`,
+                },
+              ).catch((err) => deps.log?.(`drain: waking the CEO failed: ${(err as Error).message}`));
             }
           }
         }
@@ -1318,7 +1493,8 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
         if (swapped[r.slug] && t.getTime() - new Date(swapped[r.slug]!).getTime() < 60_000) continue;
         if (tries[r.slug] && t < new Date(tries[r.slug]!.next)) continue; // a failed swap, waiting for its next try
         if (!h.force && r.companyId && (active.get(r.companyId) ?? 0) > 0) continue;
-        // BOS-1645: a merge being pushed holds the swap even under force; the record is written as soon as the push answers.
+        // BOS-1645: a merge being pushed holds the swap even under force, and so (BOS-4360) does one whose check has just
+        // passed, for at most PASS_TO_PUSH_MS from its pass; the record is written as soon as the push answers.
         if (r.companyId && ((await landing()).get(r.companyId) ?? 0) > 0) continue;
         // A pass that began before the hold may still be launching; wait for it, then look again.
         // BOS-1954: a scheduling pass that never ends must not freeze the drain (a loop never starts a second pass while one
@@ -1346,6 +1522,7 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
         try {
           // Said before the call, so the runner's next hello is recorded as this, not as a crash (BOS-594).
           if (r.companyId) await expectRestart(db, r.companyId, h.kind === "settings" ? "setting change" : "update", now());
+          await history.event(h.since, switchText(r.slug));
           await deps.recreate(r.slug); // leader-only
           swapped[r.slug] = now().toISOString();
           await history.swapTry(h.since, { slug: r.slug, n: (tries[r.slug]?.n ?? 0) + 1, outcome: "recreated" });
@@ -1385,7 +1562,14 @@ export function maintenanceService(db: Db, deps: MaintenanceDeps) {
           const minutes = Math.round((t.getTime() - lastProgress) / 60_000);
           const options = await ceoWakeOptions(h);
           for (const companyId of idleCompanies) {
-            await deps.wakeCeo(companyId, `The runner update has waited ${minutes} minutes with nothing of yours running, and your runner is still not swapped. No new runs or checks start meanwhile, so your company is held. Boss Man can't name what it waits on (a scheduling pass may not have ended). Nothing is stopped for you. ${options} Boss Man tells you this once per update.`).catch((err) => deps.log?.(`drain: waking the CEO failed: ${(err as Error).message}`));
+            await deps.wakeCeo(
+              companyId,
+              `The runner update has waited ${minutes} minutes with nothing of yours running, and your runner is still not swapped. No new runs or checks start meanwhile, so your company is held. Boss Man can't name what it waits on (a scheduling pass may not have ended). Nothing is stopped for you. ${options} Boss Man tells you this once per update.`,
+              {
+                dedupeKey: `drain-idle-wait:${h.since}`,
+                question: `The runner update has waited ${minutes} minutes with no runs, checks, or merges going, and runners have not swapped yet. New runs and checks are held meanwhile. Open Settings → Server and runner → Updates to check or cancel the update. No agent checked this first because “Update and host alerts” is set to “Straight to me”.`,
+              },
+            ).catch((err) => deps.log?.(`drain: waking the CEO failed: ${(err as Error).message}`));
           }
         }
       }

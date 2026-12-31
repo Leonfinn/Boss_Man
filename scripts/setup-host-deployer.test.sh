@@ -29,7 +29,7 @@ export BOSSMAN_SYSTEMCTL="$T/systemctl" SC_LOG="$T/sc.log" SC_STATE="$T/sc.state
 B="$T/boss-man"; mkdir -p "$B"
 git init -q -b main "$B/src"
 mkdir -p "$B/src/scripts"
-cp "$here/setup-host-deployer.sh" "$here/install-deployer.sh" "$B/src/scripts/"
+cp "$here/setup-host-deployer.sh" "$here/install-deployer.sh" "$here/prune-backups.sh" "$B/src/scripts/"
 cat >"$B/src/scripts/host-deployer.sh" <<'STUB'
 #!/usr/bin/env bash
 # stub deployer v1
@@ -54,6 +54,9 @@ has "$T/o" "would change"
 [[ $(mode "$D") == 755 && $(mode "$D/inbox") == 750 && $(mode "$D/outbox") == 755 && $(mode "$D/state") == 700 ]] || fail "folder modes"
 [[ -f $D/host-deployer.sh && ! -L $D/host-deployer.sh && $(mode "$D/host-deployer.sh") == 750 ]] || fail "script copy"
 cmp -s "$B/src/scripts/host-deployer.sh" "$D/host-deployer.sh" || fail "copy differs"
+# BOS-4053: the backup clean-up the deployer runs is there from the first run on.
+[[ -f $D/prune-backups.sh && ! -L $D/prune-backups.sh && $(mode "$D/prune-backups.sh") == 750 ]] || fail "backup clean-up copy"
+cmp -s "$here/prune-backups.sh" "$D/prune-backups.sh" || fail "the backup clean-up copy differs"
 has "$B/src/.env" "COMPOSE_FILE=docker-compose.yml:deploy/truenas.yml:deploy/truenas-deployer.yml"
 has "$B/src/.env" "BOSSMAN_DEPLOYER=$D"
 has "$B/src/.env" "FOO=bar"

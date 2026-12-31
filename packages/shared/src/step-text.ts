@@ -15,6 +15,21 @@
 // as=…` is read as where the command runs and as whom (BOS-427), and any other info string is a block that names
 // neither. Windows line endings are read as plain ones.
 
+/** The start of a setup step Boss Man reads back after "Done" (BOS-4235): `[reread runner memory cap removed]`. */
+export const READBACK_MARKER = /^\s*\[reread\s+([A-Za-z][A-Za-z0-9 _-]{2,80}?)\s*\]\s*/i;
+
+/** A ticket's setup step without its `[reread]` marker (also behind a `[when]` one): for anything that compares or shows it. */
+export const plainSetupStep = (step: string) => step.replace(/^(\s*(?:\[when\s[^\]]*\]\s*)?)\[reread\s+[A-Za-z0-9 _-]+\]\s*/i, "$1");
+
+/**
+ * The question of a setup card that comes back (BOS-4235). The Decisions page shows only the first paragraph of a setup
+ * card, so what was read has to be in it; the steps are drawn from the card's context.
+ */
+export function reopenedSetupQuestion(o: { title: string; readings: { step: number; reading: string }[]; why: string; steps: readonly string[] }): string {
+  const read = o.readings.map((r) => `Boss Man read: ${r.reading} (step ${r.step}).`).join("\n");
+  return `"${o.title}": you pressed "Done", but the change has not taken effect.\n${read}\nDo the steps again, then press "Done": Boss Man reads it back once more.\n\n${o.why}\n\nSteps:\n\n${o.steps.map((x, i) => `${i + 1}. ${x}`).join("\n")}`;
+}
+
 /** Where a command runs and as whom (BOS-427). */
 export type Where = { host: string; as: "root" | "login" };
 

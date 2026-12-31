@@ -99,7 +99,7 @@ export async function ticketHasOpenCard(db: Db, ticketId: string): Promise<boole
 }
 
 /** A full card id or a prefix of 8 or more hex digits, as a reply would quote it. */
-const CARD_REF = /(?<![0-9a-f-])[0-9a-f]{8}(?:-?[0-9a-f]{1,4}){0,4}(?:-?[0-9a-f]{12})?(?![0-9a-f])/gi;
+export const CARD_REF = /(?<![0-9a-f-])[0-9a-f]{8}(?:-?[0-9a-f]{1,4}){0,4}(?:-?[0-9a-f]{12})?(?![0-9a-f])/gi;
 
 /**
  * Open owner-tier cards a reply names by full id or 8+ character prefix (R53, BOS-2084) that are not about this ticket:

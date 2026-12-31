@@ -12,6 +12,11 @@ rc=0; out=$(env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" BOSSMAN_ME
 # The fake test really does fail when the variable is present, so the pass above means something.
 rc=0; BOSSMAN_MERGE_CHECK=1 "$t/fake.test.sh" >/dev/null 2>&1 || rc=$?
 [ "$rc" = 1 ] || fail "control: the fake test should exit 1 with BOSSMAN_MERGE_CHECK set, got $rc"
+# A named opt-in does reach the test (BOS-4711): dropped, CI's real move-guide run would silently use the fake docker.
+# shellcheck disable=SC2016  # the fake test body is meant to be written unexpanded
+printf '#!/usr/bin/env bash\n[ "${MOVE_GUIDE_REAL:-}" = 1 ]\n' >"$t/optin.test.sh"; chmod +x "$t/optin.test.sh"
+rc=0; out=$(MOVE_GUIDE_REAL=1 scripts/test-shell.sh "$t/optin.test.sh" 2>&1) || rc=$?
+[ "$rc" = 0 ] || fail "MOVE_GUIDE_REAL did not reach the test (exit $rc): $out"
 # A failing test is named in the output with its exit code (BOS-1641).
 printf '#!/usr/bin/env bash\nexit 3\n' >"$t/bad.test.sh"; chmod +x "$t/bad.test.sh"
 rc=0; out=$(scripts/test-shell.sh "$t/bad.test.sh" 2>&1) || rc=$?

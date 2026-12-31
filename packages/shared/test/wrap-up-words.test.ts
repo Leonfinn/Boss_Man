@@ -143,6 +143,12 @@ describe("wrapUpEndWords: the notice for every way a wrap-up ends (BOS-2672)", (
   it("says no update was waiting only for a wrap-up tied to nothing", () => {
     for (const e of ENDS) expect(/no update was waiting/i.test(wrapUpEndWords(e.end, "11:52").body)).toBe(e.end.how === "standalone");
   });
+
+  it("a gave-up wrap-up names the blocker when one is given (BOS-4751)", () => {
+    const w = wrapUpEndWords({ how: "gave-up", step: "runner", didNot: "start within 10 minutes of the trial's end", why: "waiting for BOS-7 to go live: it fixes the runner update itself." }, "11:52");
+    expect(w.title).toBe("Wrap-up lifted: the runner update did not start within 10 minutes of the trial's end");
+    expect(w.body).toContain("It was held up: waiting for BOS-7 to go live: it fixes the runner update itself. Work has restarted.");
+  });
 });
 
 // BOS-2786 row J: Boss Man started the wrap-up itself for a runner update queued behind a trial. It says so, when it asks
@@ -161,6 +167,8 @@ describe("Boss Man's own wrap-up (BOS-2786, row J)", () => {
     const before = wrapUpWords({ ...v, tellAt: T("10:08") }, 2, at, 1, Date.parse(T("10:06")));
     expect(before.banner).toBe("Runner update queued for 10:14, when the server update's trial ends. Boss Man is holding new checks since 10:05; agents keep working until 10:08, when it asks them to finish. It lifts by itself when the runners are updated, or if the update is switched back or cancelled. Nothing for you to press. 1 check still running.");
     expect(before.say).toBe("Runner update queued for 10:14, when the server update's trial ends. Boss Man is holding new checks since 10:05; agents keep working until 10:08, when it asks them to finish. 1 check still running.");
+    // BOS-4473: this row names the checks' tickets too, like every other row.
+    expect(wrapUpWords({ ...v, tellAt: T("10:08") }, 0, at, 1, Date.parse(T("10:06")), ["BOS-3472"]).banner).toMatch(/ 1 check \(BOS-3472\) still running\.$/);
     const after = wrapUpWords(v, 0, at, 0, Date.parse(T("10:06")));
     expect(after.say).toBe("Runner update queued for 10:14, when the server update's trial ends. Boss Man is holding new work and checks since 10:05 and asked agents to finish at 10:04. Every agent has finished.");
     expect(after.banner).not.toMatch(/press Cancel|you asked/i);

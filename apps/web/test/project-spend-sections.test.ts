@@ -100,8 +100,9 @@ describe.skipIf(!browser || !vite)("Settings → Funding → Budgets per-project
         // The name sits above the first sub-heading and they do not share a line (the name is the block's top).
         expect(nameBox!.y + nameBox!.height, "project name sits above its sub-heading").toBeLessThanOrEqual(payBox!.y);
 
-        // The other sub-headings are the same, smaller level, and belong under the name.
-        for (const sub of ["On your subscriptions", "Cap", "Costliest tasks"]) {
+        // The other sub-headings are the same, smaller level, and belong under the name. BOS-4144 (design 4.5): "Costliest
+        // tasks" and "Tokens" are named folds now, not h4 headings, so they are not in this list.
+        for (const sub of ["On your subscriptions", "Cap"]) {
           const h = page.getByRole("heading", { name: sub, exact: true }).first();
           expect(await h.evaluate((el: Element) => Number(el.tagName.slice(1))), `${sub} heading level`).toBe(4);
           const size = await h.evaluate((el: Element) => parseFloat(getComputedStyle(el).fontSize));

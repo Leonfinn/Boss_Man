@@ -6,7 +6,10 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openPglite } from "../src/db/client.js";
 import type { Db } from "../src/db/client.js";
 import { checkJobs, checkWorkers, companies, projects, runs, tickets } from "../src/db/schema.js";
-import { checkJobsByCompany, runnerBusy, runnerChecks, runsByCompany } from "../src/services/runner-busy.js";
+import { checkJobsByCompany, runnerBusy, runnerChecks, runsByCompany, serverWaitChecks } from "../src/services/runner-busy.js";
+import { holdWaitChecks, type Hold } from "../src/services/maintenance.js";
+import { tieView } from "../src/services/update-chain.js";
+import { wrapUpWords } from "@boss-man/shared";
 
 let db: Db;
 let close: () => Promise<void>;
@@ -26,11 +29,11 @@ async function seedCompany(name: string, prefix: string | null = null) {
 type Seed = Awaited<ReturnType<typeof seedCompany>>;
 
 const run = (s: Seed, purpose: string | null, ended = false) => db.insert(runs).values({ companyId: s.companyId, purpose, ...(ended ? { endedAt: new Date() } : {}) });
-const job = (s: Seed, state: string, opts: { workerId?: string; kind?: string; scope?: string; startedAt?: Date; endedAt?: Date } = {}) =>
+const job = (s: Seed, state: string, opts: { workerId?: string; kind?: string; scope?: string; startedAt?: Date; endedAt?: Date; ticketId?: string } = {}) =>
   db.insert(checkJobs).values({
     companyId: s.companyId,
     projectId: s.projectId,
-    ticketId: s.ticketId,
+    ticketId: opts.ticketId ?? s.ticketId,
     kind: opts.kind ?? "merge",
     scope: opts.scope ?? "full",
     commit: "abc",
@@ -220,5 +223,80 @@ describe("runnerChecks", () => {
 
   it("is empty with nothing running", async () => {
     expect(await runnerChecks(db, AT)).toEqual([]);
+  });
+});
+
+// BOS-4473: on 20 Dec 10:50 the wrap-up banner for an approved server update said "Waiting for 1 check (BOS-3472)" while
+// three full merge checks ran (one on the company runner, two on a check worker) and the quiet wait and its card said 3.
+// The banner read runnerChecks; the quiet wait counts serverWaitChecks. holdWaitChecks is now the one rule for both.
+describe("holdWaitChecks: the checks a hold's banner names are the ones its next step waits for (BOS-4473)", () => {
+  const at = new Date(); // every time below is worked out from this run's clock
+  const minutesBefore = (m: number) => new Date(at.getTime() - m * 60_000);
+  const server = { decisionId: null, approvedAt: minutesBefore(60).toISOString(), stage: "approved" as const, trialEndsAt: null, joinedAt: minutesBefore(50).toISOString(), joinedLive: false };
+  const runnerTie = { queuedAt: minutesBefore(55).toISOString(), stage: "queued" as const, startsAt: null, why: null, joinedAt: minutesBefore(50).toISOString() };
+  const hold = (extra: Partial<Hold>): Hold => ({ reason: "wrap-up", kind: "wrapup", since: minutesBefore(50).toISOString(), deadline: minutesBefore(-10).toISOString(), minutes: 60, ...extra });
+
+  /** The 20 Dec shape: full merge checks from 44, 29 and 14 minutes before, the newest on the runner, plus a worker's quick check. */
+  async function seedTwentyDec() {
+    const a = await seedCompany("Alpha", "ALP");
+    const w = await worker();
+    await job(a, "running", { workerId: w, kind: "merge", scope: "full", startedAt: minutesBefore(44) });
+    await job(a, "running", { workerId: w, kind: "merge", scope: "full", startedAt: minutesBefore(29) });
+    await job(a, "running", { kind: "merge", scope: "full", startedAt: minutesBefore(14) });
+    await job(a, "running", { workerId: w, kind: "pre_review", scope: "quick", startedAt: minutesBefore(5) });
+    return a;
+  }
+
+  it("fails on the old rule: a server-tied wrap-up names every check the quiet wait counts, not just the runner's one", async () => {
+    await seedTwentyDec();
+    const got = await holdWaitChecks(db, hold({ tie: { server, runner: runnerTie } }), at);
+    // The old banner read runnerChecks: 1. The quiet wait counts 3 (the worker's quick check is let run by its hold).
+    expect((await runnerChecks(db, at)).length).toBe(1);
+    expect(got.list.length + got.extra).toBe(await serverWaitChecks(db));
+    expect(got.list.map((c) => c.runningForMinutes)).toEqual([44, 29, 14]);
+    expect(got.list.every((c) => c.kind === "merge")).toBe(true);
+  });
+
+  it("the banner says 3 and names all three checks, two started before the wrap-up and one after, as the update wait counts", async () => {
+    const a = await seedCompany("Alpha", "ALP");
+    const w = await worker();
+    const ticket = async (title: string) => (await db.insert(tickets).values({ companyId: a.companyId, projectId: a.projectId, title }).returning())[0]!;
+    const [t1, t2, t3] = [await ticket("first"), await ticket("second"), await ticket("third")];
+    const wrapSince = minutesBefore(20); // the wrap-up starts between the second and the third check
+    await job(a, "running", { workerId: w, kind: "merge", scope: "full", startedAt: minutesBefore(44), ticketId: t1.id });
+    await job(a, "running", { workerId: w, kind: "merge", scope: "full", startedAt: minutesBefore(29), ticketId: t2.id });
+    await job(a, "running", { kind: "merge", scope: "full", startedAt: minutesBefore(14), ticketId: t3.id });
+    const h = hold({ since: wrapSince.toISOString(), wrapSince: wrapSince.toISOString(), tie: { server } });
+    const got = await holdWaitChecks(db, h, at);
+    const waitingOn = await serverWaitChecks(db); // the update wait's own count (its waitingOn and card)
+    expect(waitingOn).toBe(3);
+    // The same call noteWrapBanner makes, so this is the banner text the record keeps and the owner reads.
+    const words = wrapUpWords(tieView(h.tie, wrapSince.toISOString()), 0, (iso) => iso.slice(11, 16), got.list.length + got.extra, at.getTime(), got.list.map((c) => c.ticket));
+    expect(words.banner).toContain(`Waiting for 3 checks (ALP-${t1.number}, ALP-${t2.number}, ALP-${t3.number}) to finish.`);
+  });
+
+  it("adds the in-process gate's checks as unnamed, the same sum as the deploy wait's checksRunning", async () => {
+    await seedTwentyDec();
+    const got = await holdWaitChecks(db, hold({ tie: { server } }), at, 2);
+    expect(got.list.length + got.extra).toBe(2 + (await serverWaitChecks(db)));
+    expect(got.extra).toBe(2);
+  });
+
+  it("a wrap-up tied only to a runner update, or whose server update is live, names the runner swap's checks", async () => {
+    await seedTwentyDec();
+    const runnerOnly = await holdWaitChecks(db, hold({ tie: { runner: runnerTie } }), at, 2);
+    expect(runnerOnly).toEqual({ list: await runnerChecks(db, at), extra: 0 });
+    const live = await holdWaitChecks(db, hold({ tie: { server: { ...server, stage: "live-trial", doneAt: minutesBefore(1).toISOString() }, runner: runnerTie } }), at);
+    expect(live.list.length).toBe(1);
+  });
+
+  it("names none for a wrap-up tied to nothing, a build, or a hold that forces or ignores checks", async () => {
+    await seedTwentyDec();
+    expect(await holdWaitChecks(db, hold({}), at, 1)).toEqual({ list: [], extra: 0 });
+    expect(await holdWaitChecks(db, hold({ kind: "building" }), at)).toEqual({ list: [], extra: 0 });
+    expect(await holdWaitChecks(db, hold({ tie: { server }, force: true }), at)).toEqual({ list: [], extra: 0 });
+    expect(await holdWaitChecks(db, hold({ kind: "update", ignoreChecks: true }), at)).toEqual({ list: [], extra: 0 });
+    // A runner drain (not a wrap-up) keeps the swap's own set.
+    expect((await holdWaitChecks(db, hold({ kind: "update" }), at)).list.length).toBe(1);
   });
 });

@@ -1,0 +1,1 @@
+ALTER TABLE "wakes" ADD COLUMN "share_held_at" timestamp with time zone;

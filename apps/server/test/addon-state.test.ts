@@ -32,9 +32,10 @@ describe("lintOwnerSteps R9", () => {
     expect(refuse[1]!.problem).toMatch(/relies on ntfy \("test push"\), which is not set up/);
   });
 
-  it("refuses stopped and needs_login, warns on unknown, and passes running", () => {
+  it("refuses stopped, taken_down and needs_login, warns on unknown, and passes running", () => {
     const s = ["Open Penpot and export the frame."];
     expect(r9(s, facts({ penpot: "stopped" })).refuse.map((f) => f.rule)).toEqual(["R9"]);
+    expect(r9(s, facts({ penpot: "taken_down" })).refuse[0]!.problem).toMatch(/stopped on purpose/);
     expect(r9(s, facts({ penpot: "needs_login" })).refuse[0]!.problem).toMatch(/waiting for a login/);
     const unknown = r9(s, facts({ penpot: "unknown" }));
     expect(unknown.refuse).toEqual([]);
@@ -177,7 +178,7 @@ describe("raise_decision and server_status use the add-on state", () => {
   /** A section's JSON, past the "name (size chars)[ from char N]:\n\n" header server_status puts before it (BOS-3678). */
   const jsonOfSection = (r: unknown) => JSON.parse(textOf(r).slice(textOf(r).indexOf(":\n\n") + 3));
   const isError = (r: unknown) => (r as { isError?: boolean }).isError === true;
-  const card = (steps: string[], extra: Record<string, unknown> = {}) => ({ question: "Move to the new host?", options: ["Done", "It failed"], recommended: "Done", triedFirst: TRIED, why: "The new host gets Tailscale.", minutes: 10, ownerMustDo: true, steps, ...extra });
+  const card = (steps: string[], extra: Record<string, unknown> = {}) => ({ question: "Move to the new host?", options: ["Done", "It failed"], recommended: "Done", recommendedWhy: "the new host gets Tailscale once the steps are done", triedFirst: TRIED, why: "The new host gets Tailscale.", minutes: 10, ownerMustDo: true, steps, ...extra });
 
   it("refuses the Stage 5 card, raises the setup card with setsUp, and shows the add-ons", async () => {
     const c = (ctx = await setup());

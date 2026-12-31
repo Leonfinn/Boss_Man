@@ -269,8 +269,9 @@ pack_hash() {
   echo "$h"
 }
 
-# The number of the colour-spec layout the updater's swap builds (941b). Bump it with a change to that layout.
-INSTALL_LAYOUT=1
+# The number of the colour-spec layout the updater's swap builds (941b). Bump it with a change to that layout or when older
+# updaters must self-update before swapping (layout 2, BOS-4814). Keep aligned with apps/updater/src/spec.ts and config.ts.
+INSTALL_LAYOUT=2
 
 cmd_release_json() {
   local version="${1:?version}" commit="${2:?commit}" tag="${3:?tag}" first p name d got images=() prefixes_json packhash

@@ -7,6 +7,7 @@ import { and, eq, isNull } from "drizzle-orm";
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
+import { checkLimitReconciler } from "../src/services/check-limit.js";
 import { updateHoldHistory } from "../src/services/update-hold-history.js";
 import { checkJobs,checkWorkers, companies, decisions, notifications, projects, runners, runs, settings, tickets, updateHolds, wakes } from "../src/db/schema.js";
 import { BUILD_HOLD_MAX_MINUTES, DRAIN_GO_AHEAD_MINUTES, drainForecast, drainGoAheadAt, getHold, HOLD_CAP_MINUTES, HOLD_REASON, holdBlocksStarts, holdCapAt, holdEndsAt, MAINTENANCE_KEY, SWAP_WHEN_DONE_CAP_MINUTES, WRAP_UP, WRAPUP_HOLD_REASON,WRAP_UP_ASKED, WRAP_UP_DURING_UPDATE, WRAP_UP_SETTINGS } from "../src/services/maintenance.js";
@@ -205,7 +206,7 @@ describe("runner update drain (docs/09-self-deploy.md, phase 2)", () => {
   });
 
   // BOS-2755: the swap's end is the runner update's end; the tickets watching for one are woken with which update it was.
-  it("wakes the runner_update watchers (and an untriggered watch that names a runner update) when the swap ends", async () => {
+  it("wakes the runner_update watchers (not an untriggered watch that only names a runner update, BOS-3707) when the swap ends", async () => {
     const c = (ctx = await setup());
     const a = await c.company("App Co", "app-co");
     const [p] = await c.db.insert(projects).values({ companyId: a.id, name: "Dev" }).returning();
@@ -220,7 +221,9 @@ describe("runner update drain (docs/09-self-deploy.md, phase 2)", () => {
     await c.maintenance.step();
     expect(await getHold(c.db)).toBeNull();
     const woken = (await c.db.select().from(wakes)).filter((w) => w.reason === "watch trigger");
-    expect(woken.map((w) => w.ticketId).sort()).toEqual([byTrigger!.id, byWords!.id].sort());
+    // BOS-3707: a watch whose words name a runner update but names no trigger is not woken by it.
+    expect(byWords!.id).not.toBe(byTrigger!.id);
+    expect(woken.map((w) => w.ticketId)).toEqual([byTrigger!.id]);
     expect(woken[0]!.note).toContain("a runner update ended (runner update to cccccccc ended \"deployed\"");
     expect(woken[0]!.note).toContain("no wrap-up was pressed for it");
   });
@@ -263,6 +266,40 @@ describe("runner update drain (docs/09-self-deploy.md, phase 2)", () => {
     await c.db.update(checkJobs).set({ state: "passed", endedAt: new Date() }).where(eq(checkJobs.id, job!.id));
     await c.maintenance.step();
     expect(c.fake.runnersBySlug.get("app-co")!.current).toBe(true);
+  });
+
+  it("BOS-4360: a setting-change recreate waits while a merge check runs, and its record keeps why it was asked for", async () => {
+    // The wait from the pass to the push is in missed-merges.test.ts, through a real landing.
+    const c = (ctx = await setup());
+    const a = await c.company("App Co", "app-co");
+    await c.db.insert(settings).values({ key: "check_queue_mode", value: "server" }).onConflictDoNothing();
+    const [proj] = await c.db.insert(projects).values({ companyId: a.id, name: "Dev" }).returning();
+    const [t] = await c.db.insert(tickets).values({ companyId: a.id, projectId: proj!.id, title: "T", number: 1 }).returning();
+    const [job] = await c.db
+      .insert(checkJobs)
+      .values({ companyId: a.id, projectId: proj!.id, ticketId: t!.id, kind: "merge", scope: "full", commit: "c1", tree: "t1", state: "running", startedAt: c.now(), lastOutputAt: c.now() })
+      .returning();
+    // The real sizing check starts it, wired as main.ts wires it: this runner was made with 1 check slot and the plan is 2.
+    const GB = 1024 ** 3;
+    const sizing = checkLimitReconciler({
+      slots: async () => 2,
+      launch: { enabled: true, setChecks: async () => {}, checks: async () => ({ requested: 2, slots: 2, memoryBytes: 8 * GB, reason: null, runners: [{ slug: "app-co", slots: 1, memoryBytes: 8 * GB }] }) },
+      holdActive: async () => !!(await getHold(c.db)),
+      startDrain: (why, reason) => c.maintenance.start({ kind: "settings", why, reason }),
+    });
+    expect(await sizing.step()).toBe("draining");
+    await c.maintenance.step();
+    const recreated = () => c.fake.calls.filter((x) => x.endsWith("/recreate")).length;
+    expect(recreated()).toBe(0);
+    await c.db.update(checkJobs).set({ state: "passed", endedAt: c.now() }).where(eq(checkJobs.id, job!.id));
+    await c.maintenance.step();
+    expect(recreated()).toBe(1);
+    // The update's record says who asked and what differed (an owner's own save: settings-limits-routes.test.ts).
+    const [hold] = await c.db.select().from(updateHolds);
+    expect(JSON.stringify(hold)).toContain("Why: Boss Man's once-a-minute runner sizing check found that the runner launcher's plan differs from what this runner was made with (app-co: check slots 1 → 2).");
+    // BOS-4330: the hold's own reason, which every company can read, says what differed but not whose runner it was.
+    expect(hold!.reason).toBe("runner settings applied by Boss Man (the runner sizes it plans): a runner's check slots 1 → 2");
+    expect(hold!.kind).toBe("settings");
   });
 
   it("at the deadline the owner's ask names the checks still running (BOS-1471)", async () => {
@@ -732,6 +769,7 @@ describe("runner update drain (docs/09-self-deploy.md, phase 2)", () => {
     const [d] = await c.open();
     expect(d!.options).toEqual(["Stop these and carry on", "Stop the checks and update now", "Swap as soon as these finish", "Wait 10 more minutes", "Cancel the runner update"]);
     expect(d!.recommendedOption).toBe("Swap as soon as these finish");
+    expect(d!.recommendedWhy).toBe("nothing is stopped now. The work going finishes, then the runners swap by themselves");
     expect(d!.question).toMatch(/merge check for .*\(full\): running \d+ min, usually 40 min, about \d+ min left/);
     expect(d!.question).toMatch(/running \d+ min, an agent run has no usual length/);
     expect(d!.question).toContain("The swap is expected when the last run ends");
@@ -750,6 +788,8 @@ describe("runner update drain (docs/09-self-deploy.md, phase 2)", () => {
     await c.maintenance.step();
     const [again] = await c.open();
     expect(again!.options).toEqual(["Stop these and carry on", "Stop the checks and update now", "Wait 10 more minutes", "Cancel the runner update"]);
+    expect(again!.recommendedOption).toBe("Wait 10 more minutes");
+    expect(again!.recommendedWhy).toBe("the safe choice. Nothing is stopped; stopping the runs now loses what they haven't saved");
     expect(again!.question).toContain("You chose");
     expect(await c.maint()).toMatchObject({ on: true, blocking: true });
     c.advance(28 * MIN); // 59 minutes after the answer
@@ -2251,6 +2291,21 @@ describe("early building hold (BOS-1955)", () => {
     expect(await c.titles()).toContain("note: Runner update building: new work held");
   });
 
+  it("BOS-4330: a setting change that takes over a building hold, and an update that takes over a wrap-up, keep why they were asked for", async () => {
+    const c = (ctx = await setup({ reconnectMs: 1000 }));
+    await c.company("App Co", "app-co");
+    const events = async () => (await c.db.select().from(updateHolds)).flatMap((r) => r.events.map((e) => e.text));
+    await c.maintenance.start({ kind: "building" });
+    await c.maintenance.start({ kind: "settings", why: "the first test asked for it." });
+    expect(await events()).toContain("Why: the first test asked for it.");
+    expect(await c.maintenance.cancel()).toBe(true);
+    c.advance(MIN);
+    expect((await c.maintenance.start({ kind: "wrapup" })).kind).toBe("wrapup");
+    c.advance(MIN);
+    expect((await c.maintenance.start({ kind: "update", why: "the second test asked for it." })).kind).toBe("update");
+    expect(await events()).toContain("Why: the second test asked for it.");
+  });
+
   it("the real drain takes the hold over and keeps its start; its own deadline starts then", async () => {
     const c = (ctx = await setup({ reconnectMs: 1000 }));
     await c.company("App Co", "app-co");
@@ -2440,5 +2495,138 @@ describe("holdCapAt and drainGoAheadAt: the times a hold ends by itself", () => 
   it("drainGoAheadAt: 'Swap as soon as these finish' adds its own cap from when it was chosen", () => {
     const swap = new Date(Date.parse(drain) + 10 * MIN).toISOString();
     expect(drainGoAheadAt(hold({ swapWhenDone: true, swapWhenDoneAt: swap })).toISOString()).toBe(new Date(Date.parse(swap) + SWAP_WHEN_DONE_CAP_MINUTES * MIN).toISOString());
+  });
+});
+
+describe("image install automatic runner update (BOS-5186)", () => {
+  const prevInstall = process.env.BOSSMAN_IMAGE_INSTALL;
+  const prevVersion = process.env.BOSSMAN_VERSION;
+  afterEach(() => {
+    if (prevInstall === undefined) delete process.env.BOSSMAN_IMAGE_INSTALL;
+    else process.env.BOSSMAN_IMAGE_INSTALL = prevInstall;
+    if (prevVersion === undefined) delete process.env.BOSSMAN_VERSION;
+    else process.env.BOSSMAN_VERSION = prevVersion;
+  });
+
+  it("recreates an idle outdated runner by itself on an image install without starting a hold", async () => {
+    process.env.BOSSMAN_IMAGE_INSTALL = "1";
+    process.env.BOSSMAN_VERSION = "0.1.0-beta.8";
+    const c = (ctx = await setup({ reconnectMs: 1000 }));
+    await c.company("App Co", "app-co");
+    expect(c.fake.runnersBySlug.get("app-co")?.current).toBe(false);
+
+    await c.maintenance.step();
+    expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(1);
+    expect(c.fake.runnersBySlug.get("app-co")?.current).toBe(true);
+    expect(await getHold(c.db)).toBeNull();
+    expect(c.messages).toHaveLength(0);
+  });
+
+  it("leaves a busy runner untouched past 60 minutes (no hold, no WRAP_UP, no stop) and swaps it once idle", async () => {
+    process.env.BOSSMAN_IMAGE_INSTALL = "1";
+    process.env.BOSSMAN_VERSION = "0.1.0-beta.8";
+    const c = (ctx = await setup({ reconnectMs: 1000 }));
+    const a = await c.company("App Co", "app-co");
+    const b = await c.company("Idle Co", "idle-co");
+    await c.wake(a);
+    await c.scheduler.tick();
+
+    // First pass: idle-co moves straight away; busy app-co is left alone with no hold and no WRAP_UP.
+    await c.maintenance.step();
+    expect(c.fake.calls.filter((x) => x === "POST /runners/idle-co/recreate")).toHaveLength(1);
+    expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(0);
+    expect(await getHold(c.db)).toBeNull();
+    expect(c.messages).toHaveLength(0);
+
+    // Advance past the 60-minute drain cap (75 minutes): app-co's run is still not told to stop or cancelled.
+    c.advance(75 * MIN);
+    await c.maintenance.step();
+    expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(0);
+    expect(await getHold(c.db)).toBeNull();
+    expect(c.messages).toHaveLength(0);
+    expect(c.cancels).toHaveLength(0);
+    // New runs are NOT held: idle-co can still start work while app-co is outdated.
+    await c.wake(b);
+    await c.scheduler.tick();
+    expect(c.commands).toHaveLength(2);
+
+    // Once app-co finishes its run, the next pass swaps it cleanly.
+    await c.finish(a);
+    c.advance(MIN);
+    await c.maintenance.step();
+    expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(1);
+    expect(c.fake.runnersBySlug.get("app-co")?.current).toBe(true);
+    expect(await getHold(c.db)).toBeNull();
+  });
+
+  it("backs off per slug when recreating an idle runner fails, then retries after backoff", async () => {
+    process.env.BOSSMAN_IMAGE_INSTALL = "1";
+    process.env.BOSSMAN_VERSION = "0.1.0-beta.8";
+    const c = (ctx = await setup({ reconnectMs: 1000 }));
+    await c.company("App Co", "app-co");
+    c.fake.failTimes.set("app-co", 2);
+
+    // Try 1 fails -> 30 s backoff.
+    await c.maintenance.step();
+    expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(1);
+    expect(c.fake.runnersBySlug.get("app-co")?.current).toBe(false);
+
+    // Try 2 fails at +35 s -> 60 s backoff.
+    c.advance(35_000);
+    await c.maintenance.step();
+    expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(2);
+
+    // +35 s later (past the 30 s check interval, still inside the 60 s backoff): does not hammer recreate.
+    c.advance(35_000);
+    await c.maintenance.step();
+    expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(2);
+
+    // After backoff expires, try 3 succeeds.
+    c.advance(35_000);
+    await c.maintenance.step();
+    expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(3);
+    expect(c.fake.runnersBySlug.get("app-co")?.current).toBe(true);
+  });
+
+  it("skips a runner while a runner check is going and swaps it once the check ends", async () => {
+    process.env.BOSSMAN_IMAGE_INSTALL = "1";
+    process.env.BOSSMAN_VERSION = "0.1.0-beta.8";
+    const c = (ctx = await setup({ reconnectMs: 1000 }));
+    const a = await c.company("App Co", "app-co");
+    const [proj] = await c.db.insert(projects).values({ companyId: a.id, name: "Dev" }).returning();
+    const [t] = await c.db.insert(tickets).values({ companyId: a.id, projectId: proj!.id, title: "T", number: 1 }).returning();
+    const [job] = await c.db
+      .insert(checkJobs)
+      .values({ companyId: a.id, projectId: proj!.id, ticketId: t!.id, kind: "merge", scope: "quick", commit: "c1", tree: "t1", state: "running", startedAt: c.now(), lastOutputAt: c.now() })
+      .returning();
+
+    await c.maintenance.step();
+    expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(0);
+    expect(await getHold(c.db)).toBeNull();
+
+    await c.db.update(checkJobs).set({ state: "passed", endedAt: c.now() }).where(eq(checkJobs.id, job!.id));
+    c.advance(MIN);
+    await c.maintenance.step();
+    expect(c.fake.calls.filter((x) => x === "POST /runners/app-co/recreate")).toHaveLength(1);
+    expect(c.fake.runnersBySlug.get("app-co")?.current).toBe(true);
+  });
+
+  it("does nothing on a source install or when every runner is already current", async () => {
+    delete process.env.BOSSMAN_IMAGE_INSTALL;
+    delete process.env.BOSSMAN_VERSION;
+    const c = (ctx = await setup({ reconnectMs: 1000 }));
+    await c.company("App Co", "app-co");
+
+    await c.maintenance.step();
+    expect(await getHold(c.db)).toBeNull();
+    expect(c.fake.calls.filter((x) => x.includes("recreate"))).toHaveLength(0);
+
+    process.env.BOSSMAN_IMAGE_INSTALL = "1";
+    process.env.BOSSMAN_VERSION = "0.1.0-beta.8";
+    c.fake.runnersBySlug.get("app-co")!.current = true;
+    c.advance(MIN);
+    await c.maintenance.step();
+    expect(await getHold(c.db)).toBeNull();
+    expect(c.fake.calls.filter((x) => x.includes("recreate"))).toHaveLength(0);
   });
 });

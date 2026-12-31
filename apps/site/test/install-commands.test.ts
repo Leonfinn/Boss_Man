@@ -126,7 +126,8 @@ describe("install guide commands match the repo docs", () => {
   const docs = docFiles.map((f) => ({ f, lines: docLines(readFileSync(path.join(root, f), "utf8")) }));
 
   it("finds the commands on every built path", () => {
-    for (const p of builtPaths) expect(guideCommands(builtText(p)).length, p).toBeGreaterThan(5);
+    // BOS-4545: the TrueNAS page installs by pasting one file into the Apps screen, so its only command is the keys copy-off.
+    for (const p of builtPaths) expect(guideCommands(builtText(p)).length, p).toBeGreaterThan(p === "install-on-truenas.md" ? 0 : 5);
   });
 
   it("every command on every built path is in docs/35 or docs/00", () => {
@@ -194,10 +195,11 @@ describe("no known value is left as a placeholder, and no command is changed by 
   // Any <...> on the line (after --host, after --dir, anywhere) pastes as a shell redirect; a variable the reader has not set pastes as nothing.
   const pastesBroken = (l: string) => /<[^<>]*>/.test(l) || /--host\s+\$\{?[A-Za-z_]/.test(l);
   for (const { file, text } of files) {
-    it(`${file}: the one-command install line has no <placeholder> and asks GitHub for one release`, () => {
+    it(`${file}: the one-command install line has no <placeholder> and finds the release without GitHub's limited API`, () => {
       const bad = installLines(text).flatMap((l) => [
         ...(pastesBroken(l) ? [`${file}: the install command has a <placeholder> or a variable the reader has not set, so it breaks when pasted: ${l}`] : []),
-        ...(/releases\?per_page=1/.test(l) ? [] : [`${file}: the release lookup does not ask for one release (?per_page=1), so it reads the whole release list: ${l}`]),
+        // BOS-4825: api.github.com answers one address 60 times an hour, so a visitor behind a shared one got a 404.
+        ...(/releases\.atom/.test(l) && !/api\.github\.com/.test(l) ? [] : [`${file}: the release lookup does not read the releases feed (releases.atom): ${l}`]),
         // BOS-4137: grep -m1 quits on the first match and curl, still writing the 53 KB answer, prints "curl: (23)". Let grep read it all.
         ...(/grep -m1/.test(l) ? [`${file}: the release lookup uses grep -m1, which cuts curl off and prints "curl: (23)": ${l}`] : []),
       ]);
@@ -206,7 +208,7 @@ describe("no known value is left as a placeholder, and no command is changed by 
   }
 
   it("install line rule: a pasted placeholder fails, the machine's own address passes", () => {
-    const lookup = 'curl -fsSL "https://x/$(curl -fsS "https://api.github.com/repos/o/r/releases?per_page=1" | grep tag | head -n 1)/install-images.sh" | bash -s --';
+    const lookup = 'curl -fsSL "https://x/$(curl -fsSL "https://github.com/o/r/releases.atom" | grep tag | head -n 1)/install-images.sh" | bash -s --';
     expect(pastesBroken(`${lookup} --host <host-ip>`)).toBe(true);
     expect(pastesBroken(`${lookup} --dir /mnt/<your pool>/boss-man`)).toBe(true);
     expect(pastesBroken(`${lookup} --host $MY_IP`)).toBe(true);
@@ -228,6 +230,26 @@ describe("no known value is left as a placeholder, and no command is changed by 
     expect(pathCommandsWithPlaceholder("```\ncd <your pool>\n```\n").length).toBe(1);
     expect(pathCommandsWithPlaceholder("```\nmkdir -p <your pool>/boss-man && cd <your pool>/boss-man\n```\n").length).toBe(1);
     expect(pathCommandsWithPlaceholder("```\nmkdir -p boss-man && cd boss-man\n```\n")).toEqual([]);
+  });
+
+  // BOS-4209: the allowlist above lets `<host-ip>` through, but on the website every "Run ..." block is pasted as it stands,
+  // and `ssh <your user name>@<host-ip>` or `BOSSMAN_BIND=<host-ip>` pasted is the same shell redirect error as BOS-4137.
+  // A Run block on a built page holds no <placeholder> at all: say the value in prose with an example, or read it from the
+  // machine (`hostname -I`) or from `.env`. A heredoc (`<<EOF`) and a plain redirect have no closing `>`, so they pass.
+  const runBlockPlaceholders = (text: string) => guideCommands(text).filter(({ cmd }) => /<[^<>\s][^<>]*>/.test(cmd));
+  for (const p of builtPaths) {
+    it(`${guidesRel}/${p} (built): no Run block holds a <placeholder>`, () => {
+      const bad = runBlockPlaceholders(builtText(p)).map(({ line, cmd }) => `${guidesRel}/${p} (built, line ${line}): "${cmd}" breaks when pasted: give the value in prose with an example, or read it from the machine or .env`);
+      expect(bad, bad.join("\n")).toEqual([]);
+    });
+  }
+
+  it("Run block rule: a placeholder fails, a heredoc and a value read from the machine pass", () => {
+    expect(runBlockPlaceholders("```sh Run on your laptop\nssh <your user name>@<host-ip>\n```\n").length).toBe(1);
+    expect(runBlockPlaceholders("```sh Run here\ncat > .env <<EOF\nBOSSMAN_BIND=<host-ip>\nEOF\n```\n").map((r) => r.line)).toEqual([3]);
+    expect(runBlockPlaceholders("```sh Run here\ncat > .env <<EOF\nBOSSMAN_BIND=$(hostname -I | cut -d ' ' -f 1)\nEOF\n```\n")).toEqual([]);
+    // A placeholder in prose or in a block that is not a Run block is not pasted from the page's Copy button.
+    expect(runBlockPlaceholders("For example, `ssh <user>@<address>`.\n\n```\nBOSSMAN_REGISTRY=docker.io/<namespace>\n```\n")).toEqual([]);
   });
 
   it("repeat rule: 'repeat with' after a Run block fails, a plain sentence passes", () => {

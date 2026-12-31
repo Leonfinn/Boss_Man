@@ -1,6 +1,7 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
@@ -10,7 +11,7 @@ import { Journal, RunnerConnection } from "@boss-man/runner";
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { decisions, engagements, policyRules, projects, runners, tickets, wakes } from "../src/db/schema.js";
+import { agents, decisions, engagements, permissionDecisions, policyRules, projects, runnerEvents, runners, tickets, wakes } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 
 // Each test here makes up to six waits through a real socket and an in-process database. The file-wide 30 s test limit
@@ -227,6 +228,71 @@ describe("permission requests through the policy engine", { timeout: TEST_MS }, 
     await waitFor(() => commands.length, (n) => n === 1);
     expect(commands[0]).toEqual({ type: "permission.decide", runId, requestId: "r1", verdict: "allow" });
   });
+
+  it("BOS-4924: judges a Codex board tool call in a ticket run as Boss Man's own tools, across rules and reconnects", async () => {
+    const fixturePath = fileURLToPath(new URL("../../../packages/shared/test/fixtures/codex-permission-shapes.json", import.meta.url));
+    const fixture = JSON.parse(readFileSync(fixturePath, "utf8")) as {
+      boardCall: { title: string | null; kind: string | null; rawInput: unknown };
+      disguisedShellCommand: { title: string | null; kind: string | null; rawInput: unknown };
+    };
+    const reg = (await ctx.app.inject({ method: "POST", url: `/api/companies/${ctx.homelab.company.id}/runner`, headers: { cookie: ctx.cookie } })).json();
+    const [runner] = await ctx.db.select().from(runners).where(eq(runners.id, reg.runnerId));
+    const [codexAgent] = await ctx.db.insert(agents).values({ companyId: ctx.homelab.company.id, name: "Codex Dev", role: "worker", agentKind: "codex" }).returning();
+    const [claudeAgent] = await ctx.db.insert(agents).values({ companyId: ctx.homelab.company.id, name: "Claude Dev", role: "worker", agentKind: "claude" }).returning();
+
+    const commands: RunnerCommand[] = [];
+    ctx.runners.connect(runner!.id, (c) => (commands.push(c), true));
+    let seq = 0;
+    const ingest = (event: Parameters<typeof ctx.runners.ingest>[1]["event"]) => ctx.runners.ingest(runner!, { seq: ++seq, at: new Date().toISOString(), event });
+
+    const codexRun = randomUUID();
+    await ingest({ type: "run.started", runId: codexRun, agentId: codexAgent!.id, acpSessionId: "s-codex", model: null });
+
+    // Without company rules: logged as "Boss Man's own tools" with normalised title and kind, while runnerEvents keeps the raw payload.
+    await ingest({ type: "run.permission_request", runId: codexRun, requestId: "cx-1", ...fixture.boardCall, optionKinds: ["allow_once", "reject_once"] });
+    expect(commands).toContainEqual({ type: "permission.decide", runId: codexRun, requestId: "cx-1", verdict: "allow" });
+    const firstLog = await ctx.db.select().from(permissionDecisions).where(eq(permissionDecisions.runId, codexRun));
+    expect(firstLog).toContainEqual(expect.objectContaining({ title: "mcp__bossman__change", kind: "other", rule: "Boss Man's own tools", outcome: "allow" }));
+    const rawStored = (await ctx.db.select().from(runnerEvents).where(eq(runnerEvents.type, "run.permission_request"))).find((e) => (e.payload as { requestId?: string }).requestId === "cx-1");
+    expect(rawStored?.payload).toMatchObject(fixture.boardCall);
+
+    // With a company deny rule on shell commands: Codex board call is still allowed as "Boss Man's own tools", while a disguised shell command is denied.
+    await ctx.db.insert(policyRules).values({ companyId: ctx.homelab.company.id, name: "Deny all shell", trigger: "permission", condition: { kinds: ["execute"] }, outcome: "deny", position: 0 });
+    commands.length = 0;
+    await ingest({ type: "run.permission_request", runId: codexRun, requestId: "cx-2", ...fixture.boardCall, optionKinds: ["allow_once", "reject_once"] });
+    await ingest({ type: "run.permission_request", runId: codexRun, requestId: "cx-shell", ...fixture.disguisedShellCommand, optionKinds: ["allow_once", "reject_once"] });
+    expect(commands).toEqual([
+      { type: "permission.decide", runId: codexRun, requestId: "cx-2", verdict: "allow" },
+      { type: "permission.decide", runId: codexRun, requestId: "cx-shell", verdict: "deny" },
+    ]);
+
+    // Same shape from a Claude agent or a run with no agent is NOT normalised and is caught by the shell deny rule.
+    const claudeRun = randomUUID();
+    const noAgentRun = randomUUID();
+    await ingest({ type: "run.started", runId: claudeRun, agentId: claudeAgent!.id, acpSessionId: "s-claude", model: null });
+    await ingest({ type: "run.started", runId: noAgentRun, agentId: null, acpSessionId: "s-none", model: null });
+    commands.length = 0;
+    await ingest({ type: "run.permission_request", runId: claudeRun, requestId: "cl-1", ...fixture.boardCall, optionKinds: ["allow_once", "reject_once"] });
+    await ingest({ type: "run.permission_request", runId: noAgentRun, requestId: "na-1", ...fixture.boardCall, optionKinds: ["allow_once", "reject_once"] });
+    expect(commands).toEqual([
+      { type: "permission.decide", runId: claudeRun, requestId: "cl-1", verdict: "deny" },
+      { type: "permission.decide", runId: noAgentRun, requestId: "na-1", verdict: "deny" },
+    ]);
+
+    // Runner reconnect while a Codex board call waits re-applies normalisation and returns the same answer.
+    commands.length = 0;
+    expect(await ctx.decisions.resume({ id: runner!.id, companyId: ctx.homelab.company.id }, [{ runId: codexRun, requestId: "cx-2" }])).toBe(1);
+    expect(commands).toEqual([{ type: "permission.decide", runId: codexRun, requestId: "cx-2", verdict: "allow" }]);
+
+    // A company deny rule naming ^mcp__bossman__change$ denies the Codex board call on both live ask and reconnect.
+    await ctx.db.insert(policyRules).values({ companyId: ctx.homelab.company.id, name: "Deny board change", trigger: "permission", condition: { titlePattern: "^mcp__bossman__change$" }, outcome: "deny", position: 1 });
+    commands.length = 0;
+    await ingest({ type: "run.permission_request", runId: codexRun, requestId: "cx-3", ...fixture.boardCall, optionKinds: ["allow_once", "reject_once"] });
+    expect(commands).toEqual([{ type: "permission.decide", runId: codexRun, requestId: "cx-3", verdict: "deny" }]);
+    commands.length = 0;
+    expect(await ctx.decisions.resume({ id: runner!.id, companyId: ctx.homelab.company.id }, [{ runId: codexRun, requestId: "cx-3" }])).toBe(1);
+    expect(commands).toEqual([{ type: "permission.decide", runId: codexRun, requestId: "cx-3", verdict: "deny" }]);
+  });
 });
 
 describe("Boss Man MCP server", () => {
@@ -247,7 +313,7 @@ describe("Boss Man MCP server", () => {
     const c = await client(ctx.appCo.company.id, ctx.appCo.ceo.id);
     const { tools } = await c.listTools();
     // This company has no Product Manager, so its CEO runs the workflow retro and has that retro's three tools (retro.test.ts).
-    expect(tools.map((t) => t.name).sort()).toEqual(["agent_instructions", "agent_setup", "assign_ticket", "attach_image", "clear_check", "company_settings", "create_ticket", "decisions", "deploy", "devices", "engagement", "fault", "feedback", "github_reply", "handoff", "list_my_work", "merge_line_records", "model_options", "notes", "notify_owner", "nudge", "open_attachment", "owner_answers", "pa_verdict", "permission_report", "propose_hire", "propose_model_change", "propose_rule", "propose_team", "propose_workflow_change", "raise_decision", "rename_agent", "report_key_result", "request_check", "request_engagement", "request_note", "review", "roadmap", "runs", "save_retro", "schedule_check", "security_alert", "server_status", "set_agent_picture", "set_ticket_risk", "set_ticket_state", "sizing_guide", "skills", "standing_rules", "submit_plan", "ticket_reply", "tickets", "update_instructions", "update_ticket", "whats_new", "wiki", "withdraw_decision", "workflow_scorecard"]);
+    expect(tools.map((t) => t.name).sort()).toEqual(["agent_instructions", "agent_setup", "assign_ticket", "attach_image", "clear_check", "company_settings", "create_ticket", "decisions", "deploy", "devices", "engagement", "fault", "feedback", "figures_reading", "github_reply", "handoff", "list_my_work", "merge_line_records", "model_options", "notes", "notify_owner", "nudge", "open_attachment", "owner_answers", "pa_verdict", "permission_report", "propose_hire", "propose_model_change", "propose_rule", "propose_team", "propose_workflow_change", "raise_decision", "rename_agent", "report_key_result", "request_check", "request_engagement", "request_note", "review", "roadmap", "runs", "save_retro", "schedule_check", "security_alert", "server_status", "set_agent_picture", "set_ticket_risk", "set_ticket_state", "sizing_guide", "skills", "standing_rules", "submit_plan", "ticket_reply", "tickets", "update_instructions", "update_ticket", "whats_new", "wiki", "withdraw_decision", "workflow_scorecard"]);
     expect(tools.every((t) => (t.description ?? "").length > 20)).toBe(true);
     expect(tools.find((t) => t.name === "ticket_reply")!.description).toContain("Details:");
     expect(tools.find((t) => t.name === "set_ticket_state")!.description).toContain("plain words");
@@ -302,9 +368,9 @@ describe("Boss Man MCP server", () => {
     const [p] = await ctx.db.insert(projects).values({ companyId: ctx.appCo.company.id, name: "Customer app" }).returning();
     const [t] = await ctx.db.insert(tickets).values({ companyId: ctx.appCo.company.id, projectId: p!.id, title: "Pick DNS provider", systemState: "in_progress" }).returning();
     const c = await client(ctx.appCo.company.id, ctx.appCo.ceo.id);
-    const noRec = await c.callTool({ name: "raise_decision", arguments: { question: "Which DNS?", options: ["Cloudflare", "deSEC"], recommended: "Route 53", triedFirst: "Looked for a way to do this from the agent run; it has no access to the host or the secret." } });
+    const noRec = await c.callTool({ name: "raise_decision", arguments: { question: "Which DNS?", options: ["Cloudflare", "deSEC"], recommended: "Route 53", recommendedWhy: "Route 53 is the one the ticket asks for", triedFirst: "Looked for a way to do this from the agent run; it has no access to the host or the secret." } });
     expect(noRec.isError).toBe(true);
-    await c.callTool({ name: "raise_decision", arguments: { question: "Which DNS provider?", options: ["Cloudflare", "deSEC"], recommended: "deSEC", blocksTicketId: t!.id, triedFirst: "Looked for a way to do this from the agent run; it has no access to the host or the secret." } });
+    await c.callTool({ name: "raise_decision", arguments: { question: "Which DNS provider?", options: ["Cloudflare", "deSEC"], recommended: "deSEC", recommendedWhy: "deSEC has the DNS features this project needs", blocksTicketId: t!.id, triedFirst: "Looked for a way to do this from the agent run; it has no access to the host or the secret." } });
     expect((await ctx.db.select().from(tickets).where(eq(tickets.id, t!.id)))[0]!.systemState).toBe("blocked");
 
     const [d] = await ctx.db.select().from(decisions).where(eq(decisions.kind, "question"));
@@ -316,7 +382,7 @@ describe("Boss Man MCP server", () => {
 
   it("refuses an ask with no real triedFirst, or an action ask with no steps, and keeps steps as a list", async () => {
     const c = await client(ctx.appCo.company.id, ctx.appCo.ceo.id);
-    const base = { question: "Update the runners?", options: ["Done", "Not now"], recommended: "Done" };
+    const base = { question: "Update the runners?", options: ["Done", "Not now"], recommended: "Done", recommendedWhy: "the runners get the new image once the update is done" };
     const tried = "Looked for a way to do this from the agent run; it has no access to the host.";
     for (const triedFirst of ["", "   ", "n/a", "none"]) {
       const r = await c.callTool({ name: "raise_decision", arguments: { ...base, triedFirst } });
@@ -338,7 +404,7 @@ describe("Boss Man MCP server", () => {
 
   it("lets the owner answer an agent's question in their own words, and only a question", async () => {
     const c = await client(ctx.appCo.company.id, ctx.appCo.ceo.id);
-    await c.callTool({ name: "raise_decision", arguments: { question: "Which of C1-C6 should become tickets?", options: ["C1, C2 and C4", "All six"], recommended: "C1, C2 and C4", triedFirst: "Looked for a way to do this from the agent run; it has no access to the host or the secret." } });
+    await c.callTool({ name: "raise_decision", arguments: { question: "Which of C1-C6 should become tickets?", options: ["C1, C2 and C4", "All six"], recommended: "C1, C2 and C4", recommendedWhy: "C1, C2 and C4 are the ones this ticket needs", triedFirst: "Looked for a way to do this from the agent run; it has no access to the host or the secret." } });
     const [d] = await ctx.db.select().from(decisions).where(eq(decisions.kind, "question"));
     const answer = (payload: object) => ctx.app.inject({ method: "POST", url: `/api/decisions/${d!.id}/answer`, headers: { cookie: ctx.cookie }, payload });
     // Without saying it's the owner's own answer, the options still rule.

@@ -245,6 +245,15 @@ describe("raiseOwnerSetup (BOS-1650)", () => {
     expect(notes.map((n) => n.summary).join("\n")).toContain(`"${KEY}" is not true`);
   });
 
+  it("fact false after a fix card: the card closes, so the steps aren't retried for ever (BOS-4788)", async () => {
+    ctx = await setup();
+    const t = await ctx.ticket("Guard line");
+    const raise = (when: Record<string, boolean>) => raiseOwnerSetup(ctx!.db, { companyId: ctx!.companyId, tickets: [tk(t.id, t.title)], steps: STEPS, commit: "a".repeat(40), facts: { when } });
+    await raise({});
+    await raise({ [KEY]: false });
+    expect(await cards(ctx)).toEqual([expect.objectContaining({ status: "answered", dedupeKey: null })]);
+  });
+
   it("fact false on one step of two: the other step still goes out", async () => {
     ctx = await setup();
     const t = await ctx.ticket("Guard line");

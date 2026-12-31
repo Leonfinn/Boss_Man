@@ -11,10 +11,12 @@ import type { runnersService } from "./runners.js";
 /** The credentials that let each agent kind start. */
 export const KIND_CREDENTIALS: Record<"claude" | "codex" | "opencode", string[]> = {
   claude: ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
-  codex: ["OPENAI_API_KEY", "CODEX_API_KEY"],
+  codex: ["OPENAI_API_KEY", "CODEX_API_KEY", "CHATGPT_PLAN_ACCESS_TOKEN"],
   // Keys only OpenCode uses; it also reads OPENAI_API_KEY and ANTHROPIC_API_KEY, but those start Codex and Claude probes already. A local Ollama needs OPENCODE_CONFIG_CONTENT.
   opencode: ["OPENROUTER_API_KEY", "OLLAMA_API_KEY", "SYNTHETIC_API_KEY", "OPENCODE_CONFIG_CONTENT"],
 };
+/** Every name an agent kind may need as its own model login, in any kind's list (BOS-4547: a tool server saved with one of these as its secret keeps it for the run). */
+export const MODEL_LOGIN_NAMES: ReadonlySet<string> = new Set(Object.values(KIND_CREDENTIALS).flat());
 const STALE_MS = 24 * 3_600_000;
 
 export function modelProbeService(db: Db, deps: { runners: ReturnType<typeof runnersService>; models: ReturnType<typeof modelsService>; now?: () => Date; log?: (msg: string) => void }) {

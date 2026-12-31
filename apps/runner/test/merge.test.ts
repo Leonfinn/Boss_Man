@@ -111,7 +111,7 @@ describe("merging a ticket's branch (R46)", () => {
   it("server-queued merge: prepare builds the ticket's latest commit, finish pushes it, and a commit made in between is checked again (DR-003)", async () => {
     const o = origin();
     const { ws, spec, w } = await ticketWithCommit(o, "feature.txt", "new\n");
-    const prepared = await ws.merge(spec, "main", "Merge", {}, null, { phase: "prepare" });
+    const prepared = await ws.merge(spec, "main", "Merge", {}, { phase: "prepare" });
     expect(prepared.status).toBe("prepared");
     const { commit, tree } = prepared as { commit: string; tree: string };
     expect(git(o.url, "rev-parse", "main")).not.toBe(commit); // prepare pushes nothing
@@ -119,10 +119,10 @@ describe("merging a ticket's branch (R46)", () => {
     writeFileSync(path.join(w.path, "late.txt"), "late\n");
     git(w.path, "add", ".");
     git(w.path, "commit", "-qm", "late work");
-    expect(await ws.merge(spec, "main", "Merge", {}, null, { phase: "finish", commit, tree })).toEqual({ status: "main_moved" });
-    const again = await ws.merge(spec, "main", "Merge", {}, null, { phase: "prepare" });
+    expect(await ws.merge(spec, "main", "Merge", {}, { phase: "finish", commit, tree })).toEqual({ status: "main_moved" });
+    const again = await ws.merge(spec, "main", "Merge", {}, { phase: "prepare" });
     const next = again as { commit: string; tree: string };
-    const done = await ws.merge(spec, "main", "Merge", {}, null, { phase: "finish", commit: next.commit, tree: next.tree });
+    const done = await ws.merge(spec, "main", "Merge", {}, { phase: "finish", commit: next.commit, tree: next.tree });
     expect(done.status).toBe("merged");
     expect(o.mainSha()).toBe(next.commit);
     expect(git(o.url, "show", "main:feature.txt")).toBe("new");
@@ -140,10 +140,10 @@ describe("merging a ticket's branch (R46)", () => {
       const o = origin();
       const { ws, spec, w } = await ticketWithCommit(o, "feature.txt", "new\n");
       const pin = git(w.path, "rev-parse", "HEAD");
-      const prepared = await ws.merge(spec, "main", "Merge", {}, null, { phase: "prepare" }, pin);
+      const prepared = await ws.merge(spec, "main", "Merge", {}, { phase: "prepare" }, pin);
       expect(prepared).toMatchObject({ status: "prepared", branchSha: pin });
       const { commit, tree } = prepared as { commit: string; tree: string };
-      expect((await ws.merge(spec, "main", "Merge", {}, null, { phase: "finish", commit, tree }, pin)).status).toBe("merged");
+      expect((await ws.merge(spec, "main", "Merge", {}, { phase: "finish", commit, tree }, pin)).status).toBe("merged");
       expect(o.mainSha()).toBe(commit);
     });
 
@@ -153,7 +153,7 @@ describe("merging a ticket's branch (R46)", () => {
       const pin = git(w.path, "rev-parse", "HEAD");
       const before = o.mainSha();
       commitLate(w.path);
-      const r = await ws.merge(spec, "main", "Merge", {}, null, { phase: "prepare" }, pin);
+      const r = await ws.merge(spec, "main", "Merge", {}, { phase: "prepare" }, pin);
       expect(r).toEqual({ status: "branch_moved", head: git(w.path, "rev-parse", "HEAD"), pinned: pin });
       expect(git(w.path, "for-each-ref", "refs/bossman/merge/")).toBe("");
       expect(o.mainSha()).toBe(before);
@@ -163,26 +163,21 @@ describe("merging a ticket's branch (R46)", () => {
       const o = origin();
       const { ws, spec, w } = await ticketWithCommit(o, "feature.txt", "new\n");
       const pin = git(w.path, "rev-parse", "HEAD");
-      const prepared = (await ws.merge(spec, "main", "Merge", {}, null, { phase: "prepare" }, pin)) as { commit: string; tree: string };
+      const prepared = (await ws.merge(spec, "main", "Merge", {}, { phase: "prepare" }, pin)) as { commit: string; tree: string };
       const before = o.mainSha();
       git(w.path, "commit", "-q", "--allow-empty", "-m", "empty late commit"); // same tree, new commit
-      const r = await ws.merge(spec, "main", "Merge", {}, null, { phase: "finish", commit: prepared.commit, tree: prepared.tree }, pin);
+      const r = await ws.merge(spec, "main", "Merge", {}, { phase: "finish", commit: prepared.commit, tree: prepared.tree }, pin);
       expect(r.status).toBe("branch_moved");
       expect(o.mainSha()).toBe(before);
     });
 
-    it("refuses in the plain and the checked merge too, before any check runs", async () => {
+    it("refuses in the plain merge too", async () => {
       const o = origin();
       const { ws, spec, w } = await ticketWithCommit(o, "feature.txt", "new\n");
       const pin = git(w.path, "rev-parse", "HEAD");
       const before = o.mainSha();
       commitLate(w.path);
-      expect((await ws.merge(spec, "main", "Merge", {}, null, null, pin)).status).toBe("branch_moved");
-      // A check that would leave a marker if it ran.
-      const marker = path.join(tmp("bm-marker-"), "ran");
-      const checked = await ws.merge(spec, "main", "Merge", {}, { commands: [`touch ${marker}`] }, null, pin);
-      expect(checked.status).toBe("branch_moved");
-      expect(() => execFileSync("test", ["-e", marker])).toThrow();
+      expect((await ws.merge(spec, "main", "Merge", {}, null, pin)).status).toBe("branch_moved");
       expect(o.mainSha()).toBe(before);
     });
   });
@@ -199,8 +194,8 @@ describe("publishing the merge commit for the git host's CI (BOS-1070)", () => {
     withWorkflow(o);
     const { ws, spec } = await ticketWithCommit(o, "feature.txt", "new\n");
     const before = o.mainSha();
-    const prep = (await ws.merge(spec, "main", "Merge", {}, null, { phase: "prepare" })) as { commit: string; tree: string };
-    expect(await ws.merge(spec, "main", "x", {}, null, { phase: "publish", commit: prep.commit })).toEqual({ status: "published", branch: ciBranch, commit: prep.commit, hasWorkflows: true });
+    const prep = (await ws.merge(spec, "main", "Merge", {}, { phase: "prepare" })) as { commit: string; tree: string };
+    expect(await ws.merge(spec, "main", "x", {}, { phase: "publish", commit: prep.commit })).toEqual({ status: "published", branch: ciBranch, commit: prep.commit, hasWorkflows: true });
     expect(git(o.url, "rev-parse", `refs/heads/${ciBranch}`)).toBe(prep.commit);
     expect(o.mainSha()).toBe(before);
     // Not recorded as an origin branch, so a ticket copy never sees it as a branch of its own.
@@ -208,13 +203,13 @@ describe("publishing the merge commit for the git host's CI (BOS-1070)", () => {
     expect(() => git(repo, "rev-parse", "--verify", "--quiet", `refs/remotes/origin/${ciBranch}`)).toThrow();
     // Published again after main moved: the branch is force-moved to the new commit.
     o.pushChange("other.txt", "someone else\n");
-    const prep2 = (await ws.merge(spec, "main", "Merge", {}, null, { phase: "prepare" })) as { commit: string };
-    await ws.merge(spec, "main", "x", {}, null, { phase: "publish", commit: prep2.commit });
+    const prep2 = (await ws.merge(spec, "main", "Merge", {}, { phase: "prepare" })) as { commit: string };
+    await ws.merge(spec, "main", "x", {}, { phase: "publish", commit: prep2.commit });
     expect(git(o.url, "rev-parse", `refs/heads/${ciBranch}`)).toBe(prep2.commit);
-    expect(await ws.merge(spec, "main", "x", {}, null, { phase: "unpublish" })).toEqual({ status: "unpublished", branch: ciBranch });
+    expect(await ws.merge(spec, "main", "x", {}, { phase: "unpublish" })).toEqual({ status: "unpublished", branch: ciBranch });
     expect(() => git(o.url, "rev-parse", "--verify", "--quiet", `refs/heads/${ciBranch}`)).toThrow();
     // Deleting it again is not an error.
-    expect(await ws.merge(spec, "main", "x", {}, null, { phase: "unpublish" })).toEqual({ status: "unpublished", branch: ciBranch });
+    expect(await ws.merge(spec, "main", "x", {}, { phase: "unpublish" })).toEqual({ status: "unpublished", branch: ciBranch });
   });
 
   it("BOS-4242: a publish drops a stale tracking ref of the CI branch, so a clone never reads it as a deleted branch", async () => {
@@ -227,8 +222,8 @@ describe("publishing the merge commit for the git host's CI (BOS-1070)", () => {
     const stale = o.mainSha();
     git(repo, "update-ref", `refs/remotes/origin/${ciBranch}`, stale);
     expect(git(repo, "rev-parse", `refs/remotes/origin/${ciBranch}`)).toBe(stale);
-    const prep = (await ws.merge(spec, "main", "Merge", {}, null, { phase: "prepare" })) as { commit: string };
-    expect(await ws.merge(spec, "main", "x", {}, null, { phase: "publish", commit: prep.commit })).toMatchObject({ status: "published", commit: prep.commit });
+    const prep = (await ws.merge(spec, "main", "Merge", {}, { phase: "prepare" })) as { commit: string };
+    expect(await ws.merge(spec, "main", "x", {}, { phase: "publish", commit: prep.commit })).toMatchObject({ status: "published", commit: prep.commit });
     // The publish moved the branch on the host and dropped the stale ref: it no longer points at the old commit.
     expect(git(o.url, "rev-parse", `refs/heads/${ciBranch}`)).toBe(prep.commit);
     expect(() => git(repo, "rev-parse", "--verify", "--quiet", `refs/remotes/origin/${ciBranch}`)).toThrow();
@@ -242,8 +237,8 @@ describe("publishing the merge commit for the git host's CI (BOS-1070)", () => {
     const commits: string[] = [];
     for (let i = 0; i < 3; i++) {
       if (i) o.pushChange("other.txt", `other ${i}\n`);
-      const prep = (await ws.merge(spec, "main", "Merge", {}, null, { phase: "prepare" })) as { commit: string };
-      expect(await ws.merge(spec, "main", "x", {}, null, { phase: "publish", commit: prep.commit })).toEqual({ status: "published", branch: ciBranch, commit: prep.commit, hasWorkflows: true });
+      const prep = (await ws.merge(spec, "main", "Merge", {}, { phase: "prepare" })) as { commit: string };
+      expect(await ws.merge(spec, "main", "x", {}, { phase: "publish", commit: prep.commit })).toEqual({ status: "published", branch: ciBranch, commit: prep.commit, hasWorkflows: true });
       expect(git(o.url, "rev-parse", `refs/heads/${ciBranch}`)).toBe(prep.commit);
       commits.push(prep.commit);
     }
@@ -262,8 +257,8 @@ describe("publishing the merge commit for the git host's CI (BOS-1070)", () => {
     writeFileSync(path.join(w.path, "feature.txt"), "new\n");
     git(w.path, "add", ".");
     git(w.path, "commit", "-qm", "more ticket work");
-    const prep = (await ws.merge(spec, "main", "Merge", {}, null, { phase: "prepare" })) as { commit: string };
-    const r = await ws.merge(spec, "main", "x", {}, null, { phase: "publish", commit: prep.commit, mainWorkflows: true });
+    const prep = (await ws.merge(spec, "main", "Merge", {}, { phase: "prepare" })) as { commit: string };
+    const r = await ws.merge(spec, "main", "x", {}, { phase: "publish", commit: prep.commit, mainWorkflows: true });
     expect(r).toMatchObject({ status: "published", branch: ciBranch, hasWorkflows: true });
     const pushed = git(o.url, "rev-parse", `refs/heads/${ciBranch}`);
     expect((r as { commit: string }).commit).toBe(pushed);
@@ -283,8 +278,8 @@ describe("publishing the merge commit for the git host's CI (BOS-1070)", () => {
     writeFileSync(path.join(w.path, ".github/workflows/x.yml"), "on: push\n");
     git(w.path, "add", ".");
     git(w.path, "commit", "-qm", "adds a workflow");
-    const prep = (await ws.merge(spec, "main", "Merge", {}, null, { phase: "prepare" })) as { commit: string };
-    expect(await ws.merge(spec, "main", "x", {}, null, { phase: "publish", commit: prep.commit, mainWorkflows: true })).toMatchObject({ status: "published", hasWorkflows: false });
+    const prep = (await ws.merge(spec, "main", "Merge", {}, { phase: "prepare" })) as { commit: string };
+    expect(await ws.merge(spec, "main", "x", {}, { phase: "publish", commit: prep.commit, mainWorkflows: true })).toMatchObject({ status: "published", hasWorkflows: false });
     expect(() => git(o.url, "rev-parse", "--verify", "--quiet", `refs/heads/${ciBranch}`)).toThrow();
   });
 
@@ -292,8 +287,8 @@ describe("publishing the merge commit for the git host's CI (BOS-1070)", () => {
     const o = origin();
     withWorkflow(o);
     const { ws, spec } = await ticketWithCommit(o, "feature.txt", "new\n");
-    await ws.merge(spec, "main", "Merge", {}, null, { phase: "prepare" });
-    await expect(ws.merge(spec, "main", "x", {}, null, { phase: "publish", commit: o.mainSha() })).rejects.toThrow(/isn't the one this ticket's merge prepared/);
+    await ws.merge(spec, "main", "Merge", {}, { phase: "prepare" });
+    await expect(ws.merge(spec, "main", "x", {}, { phase: "publish", commit: o.mainSha() })).rejects.toThrow(/isn't the one this ticket's merge prepared/);
     expect(() => git(o.url, "rev-parse", "--verify", "--quiet", `refs/heads/${ciBranch}`)).toThrow();
   });
 
@@ -309,8 +304,8 @@ describe("publishing the merge commit for the git host's CI (BOS-1070)", () => {
       const o = origin();
       withWorkflow(o);
       const { ws, spec } = await ticketWithCommit(o, "notes.txt", `token ${fakeToken}\n`, scanEnv());
-      const prep = (await ws.merge(spec, "main", "Merge", {}, null, { phase: "prepare" })) as { commit: string };
-      await expect(ws.merge(spec, "main", "x", {}, null, { phase: "publish", commit: prep.commit })).rejects.toThrow(/Not pushed to GitHub/);
+      const prep = (await ws.merge(spec, "main", "Merge", {}, { phase: "prepare" })) as { commit: string };
+      await expect(ws.merge(spec, "main", "x", {}, { phase: "publish", commit: prep.commit })).rejects.toThrow(/Not pushed to GitHub/);
       expect(() => git(o.url, "rev-parse", "--verify", "--quiet", `refs/heads/${ciBranch}`)).toThrow();
     });
 
@@ -318,33 +313,32 @@ describe("publishing the merge commit for the git host's CI (BOS-1070)", () => {
       const o = origin();
       withWorkflow(o);
       const { ws, spec } = await ticketWithCommit(o, "notes.txt", `host ${listedIp}\n`, scanEnv());
-      const prep = (await ws.merge(spec, "main", "Merge", {}, null, { phase: "prepare" })) as { commit: string };
-      await expect(ws.merge(spec, "main", "x", {}, null, { phase: "publish", commit: prep.commit }, undefined, undefined, `ip\t${listedIp}`)).rejects.toThrow(/Not pushed to GitHub/);
+      const prep = (await ws.merge(spec, "main", "Merge", {}, { phase: "prepare" })) as { commit: string };
+      await expect(ws.merge(spec, "main", "x", {}, { phase: "publish", commit: prep.commit }, undefined, undefined, `ip\t${listedIp}`)).rejects.toThrow(/Not pushed to GitHub/);
       expect(() => git(o.url, "rev-parse", "--verify", "--quiet", `refs/heads/${ciBranch}`)).toThrow();
       // Without the list only the generic rules run: this is why the server sends it.
-      expect(await ws.merge(spec, "main", "x", {}, null, { phase: "publish", commit: prep.commit })).toMatchObject({ status: "published" });
+      expect(await ws.merge(spec, "main", "x", {}, { phase: "publish", commit: prep.commit })).toMatchObject({ status: "published" });
     });
   });
 
   it("a merge with no workflows pushes nothing and says so", async () => {
     const o = origin();
     const { ws, spec } = await ticketWithCommit(o, "feature.txt", "new\n");
-    const prep = (await ws.merge(spec, "main", "Merge", {}, null, { phase: "prepare" })) as { commit: string };
-    expect(await ws.merge(spec, "main", "x", {}, null, { phase: "publish", commit: prep.commit })).toMatchObject({ status: "published", hasWorkflows: false });
+    const prep = (await ws.merge(spec, "main", "Merge", {}, { phase: "prepare" })) as { commit: string };
+    expect(await ws.merge(spec, "main", "x", {}, { phase: "publish", commit: prep.commit })).toMatchObject({ status: "published", hasWorkflows: false });
     expect(() => git(o.url, "rev-parse", "--verify", "--quiet", `refs/heads/${ciBranch}`)).toThrow();
   });
 
-  it("a merge may land only the tree CI passed (expectTree), on the plain and the checked path", async () => {
+  it("a merge may land only the tree CI passed (expectTree)", async () => {
     const o = origin();
     const { ws, spec } = await ticketWithCommit(o, "feature.txt", "new\n");
-    const prep = (await ws.merge(spec, "main", "Merge", {}, null, { phase: "prepare" })) as { tree: string };
+    const prep = (await ws.merge(spec, "main", "Merge", {}, { phase: "prepare" })) as { tree: string };
     o.pushChange("other.txt", "someone else\n"); // main moved: the merged tree is different now
     const before = o.mainSha();
-    expect(await ws.merge(spec, "main", "Merge", {}, null, null, undefined, prep.tree)).toEqual({ status: "main_moved" });
-    expect(await ws.merge(spec, "main", "Merge", {}, { commands: ["true"] }, null, undefined, prep.tree)).toEqual({ status: "main_moved" });
+    expect(await ws.merge(spec, "main", "Merge", {}, null, undefined, prep.tree)).toEqual({ status: "main_moved" });
     expect(o.mainSha()).toBe(before);
-    const now = (await ws.merge(spec, "main", "Merge", {}, null, { phase: "prepare" })) as { tree: string };
-    expect((await ws.merge(spec, "main", "Merge", {}, null, null, undefined, now.tree)).status).toBe("merged");
+    const now = (await ws.merge(spec, "main", "Merge", {}, { phase: "prepare" })) as { tree: string };
+    expect((await ws.merge(spec, "main", "Merge", {}, null, undefined, now.tree)).status).toBe("merged");
   });
 });
 
@@ -412,20 +406,26 @@ describe("verify before done (R47)", () => {
     const bad = await ws.verify(spec, "echo 2 tests failed >&2; exit 3");
     expect(bad).toMatchObject({ ok: false, exitCode: 3, timedOut: false });
     expect(bad.output).toContain("2 tests failed");
-    expect(await ws.verify(spec, "sleep 5", 200)).toMatchObject({ ok: false, timedOut: true });
+    expect(await ws.verify(spec, "sleep 5", { timeoutMs: 200 })).toMatchObject({ ok: false, timedOut: true });
   });
 
-  it("shares check-all's queue folder with the agents' checks, when the runner has one (BOS-321)", async () => {
+  it("shares check-all's queue folder with the agents' checks, when the runner has one (BOS-321), and keeps no result it could forge", async () => {
     const o = origin();
     const { spec } = await ticketWithCommit(o, "feature.txt", "new\n");
-    const plain = new Workspaces(tmp("bm-ws-root-"));
+    const plain = new Workspaces(tmp("bm-ws-root-"), { ...process.env, BOSSMAN_CHECK_SLOT: "" });
     await plain.ensure(spec);
     expect((await plain.verify(spec, 'echo "lock=${CHECK_ALL_LOCK:-unset}"')).output).toContain("lock=unset");
     const root = tmp("bm-ws-root-");
-    const ws = new Workspaces(root, process.env, path.join(root, ".bossman-coord"));
-    await ws.ensure(spec);
+    const slot = path.join(root, "check-slot.sh");
+    writeFileSync(slot, 'exec "$@"\n');
+    const ws = new Workspaces(root, { ...process.env, BOSSMAN_CHECK_SLOT: slot }, path.join(root, ".bossman-coord"));
+    const w = await ws.ensure(spec);
+    mkdirSync(path.join(w.path, "scripts"));
+    writeFileSync(path.join(w.path, "scripts", "check-all.sh"), "# takes part in the line\n");
+    git(w.path, "add", ".");
+    git(w.path, "commit", "-qm", "check script");
     const res = await ws.verify(spec, 'echo "lock=$CHECK_ALL_LOCK store=$BOSSMAN_CHECK_STORE"');
-    expect(res.output).toContain(`lock=${path.join(root, ".bossman-coord", "queue", "check-all")} store=${path.join(root, ".bossman-coord", "gate", "check-results")}`);
+    expect(res.output).toContain(`lock=${path.join(root, ".bossman-coord", "queue", "check-all")} store=off`);
   });
 
   it("runs a check's installs against the shared pnpm store, not a new one in HOME (BOS-568)", async () => {
@@ -433,9 +433,10 @@ describe("verify before done (R47)", () => {
     const { spec } = await ticketWithCommit(o, "feature.txt", "new\n");
     const root = tmp("bm-ws-root-");
     const store = path.join(root, "store");
-    const ws = new Workspaces(root, process.env, undefined, store);
+    // The store every fenced check may write, never the gate's own (BOS-4700).
+    const ws = new Workspaces(root, process.env, undefined, path.join(root, "gate-store"), { level: "unavailable", pnpmStore: store });
     await ws.ensure(spec);
-    expect((await ws.verify(spec, 'echo "store=${npm_config_store_dir:-unset}"')).output).toContain(`store=${store}`);
+    expect((await ws.verify(spec, 'echo "store=${npm_config_store_dir:-unset}"')).output).toContain(`store=${store}\n`);
     // A runner without one gives pnpm nothing, as before.
     const plain = new Workspaces(tmp("bm-ws-root-"));
     await plain.ensure(spec);
@@ -473,11 +474,11 @@ describe("verify before done (R47)", () => {
     const o = origin();
     const { ws, spec } = await ticketWithCommit(o, "feature.txt", "new\n");
     // Queued for 600 ms (timeout 400 ms) then running 100 ms: passes. The queue has its own, longer limit.
-    const waited = await ws.verify(spec, "echo 'check-all: waiting for a free check slot (place 2 of 2)'; sleep 0.6; echo 'check-all: slot taken, running the checks'; sleep 0.1", 400, 5000);
+    const waited = await ws.verify(spec, "echo 'check-all: waiting for a free check slot (place 2 of 2)'; sleep 0.6; echo 'check-all: slot taken, running the checks'; sleep 0.1", { timeoutMs: 400, queueMaxMs: 5000 });
     expect(waited).toMatchObject({ ok: true, timedOut: false });
-    expect(await ws.verify(spec, "echo 'check-all: waiting for a free check slot (place 2 of 2)'; sleep 5", 400, 300)).toMatchObject({ ok: false, timedOut: true });
+    expect(await ws.verify(spec, "echo 'check-all: waiting for a free check slot (place 2 of 2)'; sleep 5", { timeoutMs: 400, queueMaxMs: 300 })).toMatchObject({ ok: false, timedOut: true });
     // Once running, the normal timeout applies.
-    expect(await ws.verify(spec, "echo 'check-all: waiting for a free check slot'; echo 'check-all: slot taken, running the checks'; sleep 5", 300, 5000)).toMatchObject({ ok: false, timedOut: true });
+    expect(await ws.verify(spec, "echo 'check-all: waiting for a free check slot'; echo 'check-all: slot taken, running the checks'; sleep 5", { timeoutMs: 300, queueMaxMs: 5000 })).toMatchObject({ ok: false, timedOut: true });
   });
 
   it("keeps a queued check alive while its place changes, and stops one whose place stands still (BOS-370)", async () => {
@@ -485,16 +486,16 @@ describe("verify before done (R47)", () => {
     const { ws, spec } = await ticketWithCommit(o, "feature.txt", "new\n");
     const line = (p: number) => `echo 'check-all: waiting for a free check slot (place ${p} of 4, 1 run at once)'`;
     // 900 ms in the queue against a 300 ms limit: fine, because the place moves every 200 ms.
-    const moving = await ws.verify(spec, `${line(4)}; sleep 0.2; ${line(3)}; sleep 0.2; ${line(2)}; sleep 0.2; ${line(1)}; sleep 0.2; echo 'check-all: slot taken, running the checks'`, 5000, 300);
+    const moving = await ws.verify(spec, `${line(4)}; sleep 0.2; ${line(3)}; sleep 0.2; ${line(2)}; sleep 0.2; ${line(1)}; sleep 0.2; echo 'check-all: slot taken, running the checks'`, { timeoutMs: 5000, queueMaxMs: 300 });
     expect(moving).toMatchObject({ ok: true, timedOut: false });
     // The same place printed again and again is no progress.
-    expect(await ws.verify(spec, `${line(3)}; sleep 0.2; ${line(3)}; sleep 0.2; ${line(3)}; sleep 5`, 5000, 300)).toMatchObject({ ok: false, timedOut: true });
+    expect(await ws.verify(spec, `${line(3)}; sleep 0.2; ${line(3)}; sleep 0.2; ${line(3)}; sleep 5`, { timeoutMs: 5000, queueMaxMs: 300 })).toMatchObject({ ok: false, timedOut: true });
   });
 
   it("kills the whole process group on timeout, including grandchildren that ignore SIGTERM", async () => {
     const o = origin();
     const { ws, spec } = await ticketWithCommit(o, "feature.txt", "new\n");
-    const res = await ws.verify(spec, `(trap '' TERM; sleep 60) & echo pid=$!; wait`, 500);
+    const res = await ws.verify(spec, `(trap '' TERM; sleep 60) & echo pid=$!; wait`, { timeoutMs: 500 });
     expect(res).toMatchObject({ ok: false, timedOut: true });
     const pid = Number(/pid=(\d+)/.exec(res.output)?.[1]);
     expect(pid).toBeGreaterThan(1);
@@ -516,7 +517,8 @@ describe("verify before done (R47)", () => {
     writeFileSync(path.join(ws.ticketDir(spec.ticketId), "notes.txt"), "uncommitted\n");
     await ws.release(spec);
     expect((await ws.diff(spec)).files.map((f) => f.path).sort()).toEqual(["feature.txt", "notes.txt"]);
-    expect(await ws.verify(spec, "test -f feature.txt && test -f notes.txt")).toMatchObject({ ok: true });
+    // The check sees what would be merged: the commit, not the work left uncommitted (BOS-4700).
+    expect(await ws.verify(spec, "test -f feature.txt && test ! -e notes.txt")).toMatchObject({ ok: true });
     // No branch at all: nothing to check.
     await expect(ws.verify({ ...spec, ticketId: "00000000-0000-4000-8000-000000000000" }, "true")).rejects.toThrow("no workspace or branch");
   });

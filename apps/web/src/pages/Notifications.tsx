@@ -27,13 +27,14 @@ function fullLink(link: string): string {
 /** (BOS-2520) The notices shown as CSV: every loaded row under the current filters, with nothing marked read. */
 export function noticesToCsv(rows: Notice[]): string {
   return buildCsv(
-    ["Time", "Company", "Type", "Asked-for type (when lowered)", "Lowered by", "Title", "Text", "Read at", "Pushed to phone at", "Push error", "Link"],
+    ["Time", "Company", "Type", "Asked-for type (when lowered)", "Lowered by", "Reminded times", "Title", "Text", "Read at", "Pushed to phone at", "Push error", "Link"],
     rows.map((n) => [
       n.createdAt,
       n.company ?? "",
       LEVEL[n.level].label,
       n.requested !== n.level ? LEVEL[n.requested].label : "",
       n.demotedBy ?? "",
+      n.remindedCount ? String(n.remindedCount) : "",
       n.title,
       n.body ?? "",
       n.readAt ?? "",
@@ -61,7 +62,7 @@ function Item({ n, onRead }: { n: Notice; onRead: (id: string) => void }) {
             {!n.readAt && <span className="tag">New</span>}
             <span className="muted">
               {n.company ? `${n.company} · ` : ""}
-              {when(n.createdAt)}
+              {when(n.remindedAt ?? n.createdAt)}
             </span>
           </>
         }
@@ -76,6 +77,7 @@ function Item({ n, onRead }: { n: Notice; onRead: (id: string) => void }) {
             Asked as a {n.requested}, sent as a {n.level}: {n.demotedBy === "cap" ? "the agent was over its hourly cap" : "quiet hours"}.
           </span>
         )}
+        {!!n.remindedCount && <span className="muted">Reminded {n.remindedCount === 1 ? "once" : `${n.remindedCount} times`}.</span>}
         {n.pushedAt && <span className="muted">Accepted by ntfy at {new Date(n.pushedAt).toLocaleTimeString()}.</span>}
         {n.pushError && <span className="error">Phone push failed: {n.pushError}</span>}
         {!n.readAt && (
@@ -263,7 +265,8 @@ export function Notifications({ feed, onChanged, companies = null, browserPermis
     qs,
   );
   const items = older.rows ?? firstPage;
-  for (const n of items) dates.current.set(n.id, n.createdAt);
+  // BOS-3724: the server pages on the later of createdAt and remindedAt, so "Show older" uses the same key.
+  for (const n of items) dates.current.set(n.id, n.remindedAt ?? n.createdAt);
   const updating = active && !filtered.data && !filtered.error;
 
   const reload = () => {

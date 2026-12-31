@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { build } from "../scripts/build.mjs";
+import { CLOSE_HOOK_LIMIT_MS, closeEngines } from "./site-browser.js";
 
 // The public known-issues page and its links on the install guide render in both engines at laptop and phone size.
 // Like promo-webkit.test.ts, a missing browser skips on a laptop but fails at the merge gate or when
@@ -54,10 +55,10 @@ async function launch(engine: Engine): Promise<Browser | null> {
 }
 
 const browsers = { chromium: await launch("chromium"), webkit: await launch("webkit") };
-afterAll(async () => {
-  await browsers.chromium?.close();
-  await browsers.webkit?.close();
-});
+afterAll(
+  () => closeEngines((["chromium", "webkit"] as const).map((name) => ({ name, browser: browsers[name] }))),
+  CLOSE_HOOK_LIMIT_MS,
+);
 
 const needsBrowser = (engine: Engine) => (strict ? it : it.skipIf(!browsers[engine]));
 

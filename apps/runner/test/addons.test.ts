@@ -90,8 +90,10 @@ describe("runner add-ons (docs/12)", () => {
     expect(job).toContain("--build-arg WITH_HARNESS=0");
     // A missing browser must fail the tests, not skip them, and the whole suite runs, not a subset.
     expect(job).toContain("BOSSMAN_REQUIRE_BROWSER=1");
-    expect(job).toMatch(/pnpm -r --no-bail typecheck/);
-    expect(job).toMatch(/pnpm -r --no-bail --reporter-hide-prefix test/);
+    // BOS-4826: the suite runs in two parts, $PACKAGES each; apps/server/test/ci-worker-image-parts.test.ts checks that together
+    // they are every package.
+    expect(job).toMatch(/pnpm -r --no-bail --fail-if-no-match --filter="\$PACKAGES" typecheck/);
+    expect(job).toMatch(/pnpm -r --no-bail --reporter-hide-prefix --report-summary --fail-if-no-match --filter="\$PACKAGES" test/);
     expect(job).toContain("playwright --version");
   });
 });

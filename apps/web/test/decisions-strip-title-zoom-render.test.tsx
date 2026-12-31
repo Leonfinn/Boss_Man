@@ -52,22 +52,11 @@ const scratch = process.env.BOSSMAN_SCRATCH;
 const shotPath = async (name: string) => (scratch ? (await import("node:path")).join(scratch, `decisions-strip-title-zoom-${name}.png`) : null);
 
 const noop = () => {};
-const PLAN_TITLE = `Approve Priya - Product Manager's plan for "Add a pricing page"`;
-// The "being re-checked" strip, as Decisions.tsx writes it (a `strip amber stack-narrow` list item with a bold title).
+// The strip whose title is plain text (the "Left your list recently" and Answered rows roll theirs up after 3 lines, with
+// "Show more"): once with an everyday filter name and once with a long project name.
 const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
   <>
-    <ul data-testid="recheck-lines" style={{ listStyle: "none", padding: 0, margin: "12px 0" }}>
-      <li className="strip amber stack-narrow" style={{ marginBottom: 6 }}>
-        <strong className="strip-title">{PLAN_TITLE}</strong>
-        <div style={{ fontSize: 13 }}>Being re-checked by the CEO. Back on your list within the hour unless it is confirmed or closed first.</div>
-      </li>
-    </ul>
-    <ul style={{ listStyle: "none", padding: 0, margin: "12px 0" }}>
-      <li className="strip amber stack-narrow" style={{ marginBottom: 6 }}>
-        <strong className="strip-title">{`${PLAN_TITLE}, with a new header, a price table and a short FAQ`}</strong>
-        <div style={{ fontSize: 13 }}>Being re-checked by the CEO.</div>
-      </li>
-    </ul>
+    <FilterHiddenLine count={3} filterName={'"Boss Man Website: pricing page, new header, price table and a short FAQ" and "permission"'} onShowAll={noop} />
     <FilterHiddenLine count={12} filterName={'"Boss Man Website" and "permission"'} onShowAll={noop} />
   </>,
 )}</main></body></html>`;
@@ -111,7 +100,7 @@ describe.skipIf(!browser)("Decisions status strip titles in a real browser (BOS-
           expect(t.textBelowBox, t.text).toBeLessThanOrEqual(1);
           expect(t.hiddenHeight, t.text).toBeLessThanOrEqual(1);
         }
-        // At 400% zoom the plan title needs 3 lines: more than the old 2-line clamp could show.
+        // At 400% zoom the long title needs 3 lines: more than the old 2-line clamp could show.
         if (d.wraps) expect(Math.max(...got.titles.map((t) => t.lines))).toBeGreaterThanOrEqual(3);
         expect(got.sideways).toBeLessThanOrEqual(1);
         const path = await shotPath(d.name);

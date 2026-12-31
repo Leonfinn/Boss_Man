@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { agents, decisions, feedbackNotes, githubAlertTickets, githubWatches, projects, tickets as ticketsTable } from "../src/db/schema.js";
+import { agents, decisions, feedbackNotes, githubAlertTickets, githubWatches, projects, settings, tickets as ticketsTable } from "../src/db/schema.js";
+import { moveTicket } from "../src/services/ticket-moves.js";
 import { cardKey, githubWatchService, looksLikeSecurityReport } from "../src/services/github-watch.js";
 import { clearOwnerTodo } from "../src/services/decisions.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
@@ -45,7 +46,8 @@ function stub() {
     gh.calls.push({ url, auth: new Headers(init?.headers).get("authorization") });
     if (gh.mode === "401") return json(401, { message: "Bad credentials" });
     if (gh.mode === "404") return json(404, { message: "Not Found" });
-    if (gh.mode === "403") return json(403, { message: "Resource not accessible by personal access token" });
+    // The token in these tests can never close an alert.
+    if (gh.mode === "403" || init?.method === "PATCH") return json(403, { message: "Resource not accessible by personal access token" });
     if (gh.mode === "rate") return json(403, { message: "API rate limit exceeded" }, { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(gh.resetAt) });
     const u = new URL(url);
     if (u.pathname === `/repos/${REPO}/dependabot/alerts`) {
@@ -103,7 +105,6 @@ async function setup(opts: { token?: string | undefined; support?: boolean } = {
   const { gh, fetchStub } = stub();
   const woken: Array<{ agentId: string; reason: string; note: string }> = [];
   const logs: string[] = [];
-  const changes: Array<{ companyId: string; change: string; alert: string }> = [];
   const svc = githubWatchService(t.db, {
     fetch: fetchStub,
     now: () => new Date(clock),
@@ -114,15 +115,15 @@ async function setup(opts: { token?: string | undefined; support?: boolean } = {
     clearCard: (key, summary) => clearOwnerTodo(t!.db, key, summary),
     createTicket: (projectId, input) => t!.work.createTicket(projectId, input),
     closeTicket: (ticketId, note) => t!.work.updateTicket(ticketId, { state: "done", outcome: "completed", stateNote: note }),
-    alertChanged: async (companyId, i) => void changes.push({ companyId, ...i }),
     log: (m) => logs.push(m),
   });
   await svc.save(project.id, company.id, { enabled: true, repo: REPO });
-  return { req, company, project, support, ceo, svc, gh, woken, logs, changes, advance: (ms: number) => (clock += ms), now: () => clock };
+  return { req, company, project, support, ceo, svc, gh, woken, logs, advance: (ms: number) => (clock += ms), now: () => clock };
 }
 
 const notes = async (companyId: string) => (await t!.db.select().from(feedbackNotes).where(eq(feedbackNotes.companyId, companyId))).sort((a, b) => a.externalId!.localeCompare(b.externalId!));
 const iso = (ms: number) => new Date(ms).toISOString();
+const readCards = async (companyId: string) => (await t!.db.select().from(decisions).where(eq(decisions.companyId, companyId))).filter((d) => d.question.startsWith("Boss Man can't read"));
 
 describe("card key (BOS-2565)", () => {
   it("is stable for the same project and differs when the project changes", () => {
@@ -311,6 +312,26 @@ describe("errors", () => {
     expect(card!.status).not.toBe("open");
   });
 
+  it("raises a new card when the token stops working again after its card was answered (BOS-4788)", async () => {
+    const c = await setup();
+    const cards = () => t!.db.select().from(decisions).where(eq(decisions.companyId, c.company.id));
+    const pass = async (mode: "ok" | "401") => {
+      c.gh.mode = mode;
+      c.advance(61 * MIN);
+      await c.svc.runOne(c.project.id, { force: true });
+    };
+    await pass("401");
+    const [first] = await cards();
+    expect((await c.req("POST", `/api/decisions/${first!.id}/answer`, { answer: "Got it" })).statusCode).toBe(200);
+    await pass("401");
+    expect(await cards()).toHaveLength(1);
+    await pass("ok");
+    await pass("401");
+    const open = (await cards()).filter((d) => d.status === "open");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.id).not.toBe(first!.id);
+  });
+
   it("says plainly when the repo isn't found, the token lacks a permission, or no token is granted", async () => {
     const c = await setup();
     c.gh.mode = "404";
@@ -395,15 +416,10 @@ describe("security alerts (BOS-1929)", () => {
     expect(rows.find((r) => r.title.includes("tiny-lib"))!.risk).toBe("low");
     expect(c.woken.some((w) => w.reason === "github secret alert")).toBe(true);
 
-    // BOS-2085: each new alert row tells the go-live re-check once; a repeat pass tells nothing more.
-    expect(c.changes.filter((x) => x.change === "opened")).toHaveLength(3);
-    expect(c.changes.every((x) => x.companyId === c.company.id)).toBe(true);
-
     // A later pass sees the same alerts: no second ticket.
     c.advance(61 * MIN);
     await c.svc.runOne(c.project.id);
     expect(await allTickets(c.company.id)).toHaveLength(3);
-    expect(c.changes).toHaveLength(3);
 
     // GitHub closes the secret alert and one Dependabot alert: those tickets close, the open one stays.
     c.gh.secrets[0]!.state = "resolved";
@@ -413,7 +429,6 @@ describe("security alerts (BOS-1929)", () => {
     const after = await allTickets(c.company.id);
     expect(after.filter((r) => r.systemState === "done").map((r) => r.title).sort()).toEqual([leak.title, rows.find((r) => r.title.includes("tiny-lib"))!.title].sort());
     expect(after.find((r) => r.id === high.id)!.systemState).toBe("ready");
-    expect(c.changes.filter((x) => x.change === "closed")).toHaveLength(2);
     // Reopened later: still no second ticket for it.
     c.gh.secrets[0]!.state = "open";
     c.advance(61 * MIN);
@@ -603,6 +618,25 @@ describe("security alerts (BOS-1929)", () => {
     expect(rows.some((r) => r.title.includes("fresh-lib"))).toBe(true);
   });
 
+  it("a leaked secret's ticket takes a kept place past the work-in-hand limit, and waits while none is free (BOS-4466)", async () => {
+    const c = await setup();
+    const [sec] = await t!.db.insert(agents).values({ companyId: c.company.id, name: "Jane - Security Reviewer", role: "worker", agentKind: "claude", template: "security-reviewer" } as never).returning();
+    await t!.db.insert(settings).values({ key: "work_in_hand_limits", value: { agent: 1, company: 2, kept: 1 } });
+    const ticket = async (assigneeAgentId: string, urgent = false) => (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Earlier work", assigneeAgentId, urgent })).json() as { id: string };
+    const start = (id: string) => moveTicket(t!.db, id, "in_progress", { internal: true, overLimit: true });
+    const earlier = await ticket(sec!.id);
+    expect((await start(earlier.id)).held).toBeNull();
+    const owners = await ticket(c.ceo!.id, true);
+    expect((await start(owners.id)).held).toBeNull();
+    c.gh.secrets = [{ number: 1, state: "open", type: "Some token", value: secretValue }];
+    await c.svc.runOne(c.project.id);
+    const leak = (await allTickets(c.company.id)).find((r) => r.title.startsWith("Leaked secret"))!;
+    expect((await start(leak.id)).held).toMatch(/and the one kept place is taken/);
+    await t!.db.update(ticketsTable).set({ systemState: "done" }).where(eq(ticketsTable.id, owners.id));
+    expect((await start(leak.id)).held).toBeNull();
+    expect((await allTickets(c.company.id)).find((r) => r.id === leak.id)).toMatchObject({ keptMarkBy: "system", keptPlace: true });
+  });
+
   it("falls back to the CEO for a secret alert when the company has no security reviewer", async () => {
     const c = await setup();
     c.gh.secrets = [{ number: 1, state: "open", type: "Some token", value: secretValue }];
@@ -641,5 +675,62 @@ describe("security alerts (BOS-1929)", () => {
     await c.svc.runOne(c.project.id);
     expect((await c.svc.get(c.project.id))!.alertsError).toBeNull();
     expect((await t!.db.select().from(decisions).where(eq(decisions.companyId, c.company.id)))[0]!.status).not.toBe("open");
+  });
+
+  it("raises a new card when the alerts become unreadable again after that card was answered (BOS-4788)", async () => {
+    const c = await setup();
+    c.gh.secrets = [];
+    const cards = () => readCards(c.company.id);
+    const pass = async (dependabot: "forbidden" | []) => {
+      c.gh.dependabot = dependabot;
+      c.advance(61 * MIN);
+      await c.svc.runOne(c.project.id, { force: true });
+    };
+    await pass("forbidden");
+    const [first] = await cards();
+    expect((await c.req("POST", `/api/decisions/${first!.id}/answer`, { answer: "Got it" })).statusCode).toBe(200);
+    await pass("forbidden");
+    expect(await cards()).toHaveLength(1);
+    await pass([]);
+    await pass("forbidden");
+    const open = (await cards()).filter((d) => d.status === "open");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.id).not.toBe(first!.id);
+  });
+
+  it("raises a new card when a second permission is lost after the card for the first was answered (BOS-4788)", async () => {
+    const c = await setup();
+    c.gh.secrets = [];
+    c.gh.dependabot = "forbidden";
+    const cards = () => readCards(c.company.id);
+    const pass = async () => {
+      c.advance(61 * MIN);
+      await c.svc.runOne(c.project.id, { force: true });
+    };
+    await pass();
+    const [first] = await cards();
+    expect((await c.req("POST", `/api/decisions/${first!.id}/answer`, { answer: "Got it" })).statusCode).toBe(200);
+    c.gh.secrets = "forbidden";
+    await pass();
+    const open = (await cards()).filter((d) => d.status === "open");
+    expect(open).toHaveLength(1);
+    expect(open[0]!.question).toContain("Secret scanning alerts (read)");
+  });
+
+  it("does not raise the answered read card again after a refused close (BOS-4788)", async () => {
+    const c = await setup();
+    c.gh.dependabot = "forbidden";
+    c.gh.secrets = [{ number: 1, state: "open", type: "Some token", value: secretValue }];
+    const pass = async () => {
+      c.advance(61 * MIN);
+      await c.svc.runOne(c.project.id, { force: true });
+    };
+    await pass();
+    const [first] = await readCards(c.company.id);
+    expect((await c.req("POST", `/api/decisions/${first!.id}/answer`, { answer: "Got it" })).statusCode).toBe(200);
+    const [alertTicket] = await allTickets(c.company.id);
+    expect((await c.svc.alertClose(c.company.id, c.ceo!.id, alertTicket!.id, { reason: "revoked", rotation: "Rotated the example token" })).ok).toBe(false);
+    await pass();
+    expect(await readCards(c.company.id)).toHaveLength(1);
   });
 });

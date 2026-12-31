@@ -7,12 +7,12 @@ import { and, eq, sql } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { signedInOwner } from "./helpers/owner-session.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, agents, checkJobs, decisions, detectorTallies, expectations, projects, reviewHolds, reviewHoldWaits, settings, tickets, wakes } from "../src/db/schema.js";
+import { activity, agents, checkJobs, decisions, detectorTallies, expectations, projects, reviewHolds, reviewHoldWaits, runs, settings, tickets, wakes } from "../src/db/schema.js";
 import type { Ladder } from "../src/services/alert-ladder.js";
 import { readFileSync } from "node:fs";
 import { EXPECT_RULES, ledgerStatus, recordFaultPlan, stuckLedger } from "../src/services/stuck-ledger.js";
 import { mergeContext } from "../src/services/decision-context.js";
-import { faultFixText } from "../src/services/line-faults.js";
+import { faultFixText, openLineFaults } from "../src/services/line-faults.js";
 import { mergeJamService } from "../src/services/merge-jam.js";
 import { alertClearing, clearWhenOf } from "../src/services/alert-clearing.js";
 import { CHECK_FAILURE_KIND } from "../src/services/check-failure-key.js";
@@ -20,15 +20,18 @@ import { record } from "../src/services/activity.js";
 import { lineEvent, passedCheckWaitingToLand } from "../src/services/merge-line.js";
 import { DEPLOY_WAIT_KEY } from "../src/services/deploy-wait-hold.js";
 import { UPDATE_HOLD_FLOOR_KEY } from "../src/services/update-waits.js";
-import { QUEUE_READINGS_KEY } from "../src/services/queue-growth.js";
+import { QUEUE_READINGS_KEY, QUEUE_SAMPLE_MIN } from "../src/services/queue-growth.js";
 import { checkQueue } from "../src/services/check-queue.js";
-import { CI_WAIT_OVER_MIN } from "../src/services/stuck-line-rules.js";
+import { BACKGROUND_LANE_AGE_KEY } from "../src/services/check-gate.js";
+import { CI_WAIT_OVER_MIN, LINE_KINDS } from "../src/services/stuck-line-rules.js";
 import { DEC8_MERGE_LINE_ROWS } from "./fixtures/merge-line-8-dec.js";
 
 type Db = Awaited<ReturnType<typeof openPglite>>["db"];
 let ctx: Awaited<ReturnType<typeof setup>>;
 let clock: Date;
 const MIN = 60_000;
+/** A grouped undelivered-wakes alert keeps its lead fault kind on top, but is not one of the line's own fault cards. */
+const isGroupedWakeAlert = (c: { context: unknown }) => !!(c.context as { undeliveredWakes?: { grouped?: boolean } }).undeliveredWakes?.grouped;
 
 async function build(db: Db) {
   return buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: () => clock });
@@ -95,6 +98,11 @@ describe("no-landing: the 45-minute clock is a stored row (A2, criterion 2)", ()
     const cards = await ctx.faultCards("no-landing");
     expect(cards).toHaveLength(1);
     expect(cards[0]!.question).toContain("Nothing has merged in \"Site\"");
+    expect(cards[0]!.question).toContain("1 merge check is waiting or running in its queue");
+    expect(cards[0]!.question).not.toContain("server_status");
+    expect(cards[0]!.question).not.toContain("merge line");
+    expect(cards[0]!.question).not.toContain("merge train");
+    expect(cards[0]!.question).not.toContain("wait or run");
     expect((cards[0]!.context as { fault: { key: string } }).fault.key).toBe(`no-landing:${ctx.projectId}`);
     // The CEO fixes it (ordering is a choice), and it never reaches the owner by itself.
     expect((await ctx.ladderOf(cards[0]!.id)).rung).toBe("ceo");
@@ -103,6 +111,21 @@ describe("no-landing: the 45-minute clock is a stored row (A2, criterion 2)", ()
     ctx.advance(30);
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards("no-landing")).toHaveLength(1);
+  });
+
+  it("uses plural grammar for several waiting merge checks, in plain words", async () => {
+    const a = await ctx.ticket("First change");
+    const b = await ctx.ticket("Second change");
+    await ctx.job(a.id);
+    await ctx.job(b.id);
+    await ctx.built.ledger.pass();
+    ctx.advance(46);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards("no-landing");
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("2 merge checks are waiting or running in its queue");
+    expect(cards[0]!.question).not.toContain("server_status");
+    expect(cards[0]!.question).not.toContain("merge line");
   });
 
   it("a landing before minute 45 meets the deadline: no fault, and the next clock starts from the landing", async () => {
@@ -436,7 +459,7 @@ describe("seat-no-check: a seat taken and no merge check within 3 minutes", () =
     expect(cards).toHaveLength(1);
     expect(cards[0]).toMatchObject({ forAgentId: ctx.infra.id });
     expect((await ctx.ladderOf(cards[0]!.id)).rung).toBe("fixer");
-    expect(cards[0]!.question).toContain('"Seated change" has held a merge-train seat since 14:00 UTC');
+    expect(cards[0]!.question).toContain('"Seated change" has held a merge slot since 14:00 UTC');
     expect((await ctx.faultWakes()).map((w) => [w.agentId, w.ticketId])).toEqual([[ctx.infra.id, a.id]]);
   });
 
@@ -1211,7 +1234,7 @@ describe("check-over-limit: a check running past twice its scope's limit (the ru
 });
 
 describe("queue-growing: up on 3 passes in a row and the oldest check waited over 60 minutes, whatever the slots do", () => {
-  /** One pass a minute, adding `add` queued checks first; the oldest one queued `oldestAgo` minutes ago. */
+  /** One sample every QUEUE_SAMPLE_MIN minutes, adding `add` queued checks first; the oldest one queued `oldestAgo` minutes ago. */
   const run = async (adds: number[], oldestAgo: number, busySlots = true) => {
     const a = await ctx.ticket("Waiting change");
     if (busySlots) await ctx.job(a.id, { state: "running", startedAt: clock });
@@ -1219,7 +1242,7 @@ describe("queue-growing: up on 3 passes in a row and the oldest check waited ove
     for (const n of adds) {
       for (let i = 0; i < n; i++) await ctx.job((await ctx.ticket(`Queued ${Math.random()}`)).id, { kind: "pre_review", scope: "quick", state: "queued", queuedAt: first ? new Date(clock.getTime() - oldestAgo * MIN) : clock }), (first = false);
       await ctx.built.ledger.pass();
-      ctx.advance(1);
+      ctx.advance(QUEUE_SAMPLE_MIN);
     }
   };
 
@@ -1249,7 +1272,7 @@ describe("queue-growing: up on 3 passes in a row and the oldest check waited ove
     for (const n of [1, 1, 1]) {
       await ctx.job((await ctx.ticket(`After restart ${n}${Math.random()}`)).id, { kind: "pre_review", scope: "quick", state: "queued", queuedAt: clock });
       await ctx.built.ledger.pass();
-      ctx.advance(1);
+      ctx.advance(QUEUE_SAMPLE_MIN);
     }
     expect(await ctx.faultCards("queue-growing")).toHaveLength(1);
   });
@@ -1266,14 +1289,14 @@ describe("queue-growing: up on 3 passes in a row and the oldest check waited ove
 
   it("stays open with its fault plan on a 3-pass plateau and +1 arrivals while still overdue, and closes once the overdue backlog clears (BOS-4122)", async () => {
     const oldestTicket = await ctx.ticket("Oldest queued check");
-    const oldestJob = await ctx.job(oldestTicket.id, { kind: "pre_review", scope: "quick", state: "queued", queuedAt: new Date(clock.getTime() - 65 * MIN) });
-    // Build a growing queue over 6 passes: 1, 1, 1, 2, 3, 4 servable checks.
+    const oldestJob = await ctx.job(oldestTicket.id, { kind: "pre_review", scope: "quick", state: "queued", queuedAt: new Date(clock.getTime() - 40 * MIN) });
+    // Build a growing queue over 6 samples: 1, 1, 1, 2, 3, 4 servable checks. The oldest wait is 65 minutes by the 6th.
     for (const add of [0, 0, 0, 1, 1, 1]) {
       for (let i = 0; i < add; i++) {
         await ctx.job((await ctx.ticket(`Queued ${Math.random()}`)).id, { kind: "pre_review", scope: "quick", state: "queued", queuedAt: clock });
       }
       await ctx.built.ledger.pass();
-      ctx.advance(1);
+      ctx.advance(QUEUE_SAMPLE_MIN);
     }
 
     const opened = await ctx.faultCards("queue-growing");
@@ -1325,12 +1348,70 @@ describe("queue-growing: up on 3 passes in a row and the oldest check waited ove
     ctx.advance(1);
     await ctx.db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
     await ctx.built.ledger.pass();
-    // The first pass after the hold records the floor; the next readings keep the length history, and the oldest is only 2 minutes on.
+    // The first pass after the hold records the floor; the next readings keep the length history, and the oldest stays within the limit.
     for (let i = 0; i < 6; i++) {
-      ctx.advance(1);
+      ctx.advance(QUEUE_SAMPLE_MIN);
       await ctx.built.ledger.pass();
     }
     expect(await ctx.faultCards("queue-growing")).toHaveLength(0);
+  });
+});
+
+// BOS-3677 (review round 1): these close only on something after the fixer's part (30 quiet minutes, a merge, a queue that drains),
+// so the end of the fixer's run says nothing about them. Each stays with the fixer until its act-by time.
+describe("a fault that settles later stays with the fixer after their run ends (BOS-3677)", () => {
+  const failAgain = () => record(ctx.db, { companyId: ctx.companyId, kind: CHECK_FAILURE_KIND, summary: "failed", detail: { key: "check-step:typecheck:enospc", source: "gate_check", files: [] }, at: clock });
+  /** What still stands for each kind, so neither the closer nor the sweep ends the card before its act-by time. */
+  const raise = {
+    "shared-check-failure": async () => {
+      await failAgain();
+      return ctx.built.ledger.found("shared-check-failure", { companyId: ctx.companyId, subject: "check-step:typecheck:enospc", ref: { key: "check-step:typecheck:enospc", words: "The same check failure is on 2 tickets." } });
+    },
+    "main-red": async () => {
+      await ctx.db.update(projects).set({ mainState: "red", mainStateCommit: "d".repeat(40), mainStateSince: clock }).where(eq(projects.id, ctx.projectId));
+      return ctx.built.ledger.found("main-red", { companyId: ctx.companyId, subject: ctx.projectId, ref: { words: "Main failed its own check." } });
+    },
+    "restart-cap-held": async () => {
+      const t = await ctx.ticket("Held merge");
+      return ctx.built.ledger.found("restart-cap-held", { companyId: ctx.companyId, subject: t.id, ref: { words: "\"Held merge\" waited 60 minutes." } });
+    },
+    "quick-check-overdue": async () => {
+      const t = await ctx.ticket("Old quick change");
+      await ctx.job(t.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 95 * MIN) });
+      return ctx.built.ledger.found("quick-check-overdue", { companyId: ctx.companyId, subject: ctx.companyId, ref: { words: "A quick check has waited 95 minutes." } });
+    },
+    "queue-growing": async () => {
+      await ctx.job((await ctx.ticket("Old merge")).id, { queuedAt: new Date(clock.getTime() - 95 * MIN) });
+      return ctx.built.ledger.found("queue-growing", { companyId: ctx.companyId, subject: ctx.companyId, ref: { words: "The check queue keeps growing." } });
+    },
+  } as const;
+
+  it.each(Object.keys(raise) as Array<keyof typeof raise>)("%s: the run ends, the card stays with the fixer, and it climbs at its act-by time", async (kind) => {
+    const card = await raise[kind]();
+    expect(await ctx.ladderOf(card!.id)).toMatchObject({ rung: "fixer", minutes: EXPECT_RULES[kind].actByMin });
+    const raisedAt = clock.getTime();
+    const [wake] = await ctx.faultWakes();
+    expect(wake!.agentId).toBe(ctx.infra.id);
+    ctx.advance(1);
+    const [run] = await ctx.db.insert(runs).values({ companyId: ctx.companyId, agentId: ctx.infra.id, ticketId: wake!.ticketId, startedAt: clock }).returning();
+    await ctx.db.update(wakes).set({ status: "launched", runId: run!.id }).where(eq(wakes.id, wake!.id));
+    ctx.advance(5);
+    await ctx.db.update(runs).set({ endedAt: clock, outcome: "end_turn" }).where(eq(runs.id, run!.id));
+
+    // Right after the run, and again a minute before the act-by time: still the fixer's, still open, and the CEO was not woken.
+    for (const minute of [7, EXPECT_RULES[kind].actByMin - 1]) {
+      clock = new Date(raisedAt + minute * MIN);
+      // The failure came back, so the 30 quiet minutes have not passed and only the act-by time can move the card.
+      if (kind === "shared-check-failure") await failAgain();
+      await ctx.built.ledger.pass();
+      await ctx.built.alerts.sweep();
+      expect((await ctx.ladderOf(card!.id)).rung).toBe("fixer");
+      expect((await ctx.faultCards(kind)).map((c) => c.status)).toEqual(["open"]);
+      expect((await ctx.faultWakes()).filter((w) => w.agentId === ctx.ceo.id && w.note?.includes(card!.id))).toEqual([]);
+    }
+    clock = new Date(raisedAt + EXPECT_RULES[kind].actByMin * MIN);
+    await ctx.built.alerts.sweep();
+    expect((await ctx.ladderOf(card!.id)).rung).toBe("ceo");
   });
 });
 
@@ -1398,6 +1479,58 @@ describe("quick-check-overdue: a quick check waits past the line's promised ceil
     await ctx.job((await ctx.ticket("Old merge")).id, { queuedAt: new Date(clock.getTime() - 120 * MIN) });
     await ctx.built.ledger.pass();
     expect(await ctx.faultCards("quick-check-overdue")).toHaveLength(0);
+  });
+
+  // BOS-4463: a tier-2 background-lane quick check intentionally yields to ordinary checks for background_lane_age_minutes
+  // (default 120), so its ceiling starts when that deferral window ends, not at its raw queue time.
+  it("does not fire on a background-lane quick check inside its 120-minute lane-age deferral, and fires once deferral plus 90 minutes has passed", async () => {
+    const bg = (await ctx.db.insert(agents).values({ companyId: ctx.companyId, name: "Bg Dev", title: "Background Developer", role: "worker", agentKind: "claude" }).returning())[0]!;
+    const t = await ctx.ticket("Background quick change", { assigneeAgentId: bg.id });
+    const ordinary = await ctx.ticket("Newer ordinary quick change");
+    await ctx.job(t.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 150 * MIN), priority: 2 });
+    const ordJob = await ctx.job(ordinary.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 20 * MIN) });
+
+    // 150 minutes raw is past 90, but 120 minutes of it is lane-age deferral: 30 minutes of non-yielding wait. The newer
+    // ordinary check (20m) is the work it intentionally yields behind.
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("quick-check-overdue")).toHaveLength(0);
+
+    // 61 more minutes with the ordinary check gone: 211 raw - 120 deferral = 91 past the deferral, past the 90-minute ceiling.
+    await ctx.db.update(checkJobs).set({ state: "running", startedAt: clock }).where(eq(checkJobs.id, ordJob.id));
+    ctx.advance(61);
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards("quick-check-overdue");
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain(`"Background quick change" has waited 91 minutes since its background-lane deferral ended, past the 90 minutes`);
+    expect((cards[0]!.context as { fault: { key: string } }).fault.key).toBe(`quick-check-overdue:${ctx.companyId}`);
+  });
+
+  it("respects a custom background lane age and does not hold a card open for a background-lane check still inside its deferral", async () => {
+    const bg = (await ctx.db.insert(agents).values({ companyId: ctx.companyId, name: "Bg Dev", title: "Background Developer", role: "worker", agentKind: "claude" }).returning())[0]!;
+    const bgTicket = await ctx.ticket("Background quick change", { assigneeAgentId: bg.id });
+    const ordinary = await ctx.ticket("Ordinary quick change");
+    await ctx.job(bgTicket.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 150 * MIN), priority: 2 });
+    const ordJob = await ctx.job(ordinary.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 95 * MIN) });
+
+    // The ordinary check is overdue (95m); the 150m background check is not (150 - 120 = 30m).
+    await ctx.built.ledger.pass();
+    const cards = await ctx.faultCards("quick-check-overdue");
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain('"Ordinary quick change" has waited 95 minutes');
+
+    // Once the ordinary check starts, the background check still inside its deferral does not hold the card open.
+    await ctx.db.update(checkJobs).set({ state: "running", startedAt: clock }).where(eq(checkJobs.id, ordJob.id));
+    expect(await alertClearing(ctx.db, { isConnected: () => false, hasRoom: async () => true, now: () => clock }).check()).toBe(1);
+    expect((await ctx.faultCards("quick-check-overdue")).filter((c) => c.status === "open")).toHaveLength(0);
+
+    // With a shorter lane age (30m), the 150m background check has 120m past its deferral and is overdue.
+    await ctx.db.delete(checkJobs);
+    await ctx.db.insert(settings).values({ key: BACKGROUND_LANE_AGE_KEY, value: 30 }).onConflictDoUpdate({ target: settings.key, set: { value: 30 } });
+    await ctx.job(bgTicket.id, { kind: "pre_review", scope: "quick", queuedAt: new Date(clock.getTime() - 150 * MIN), priority: 2 });
+    await ctx.built.ledger.pass();
+    const again = (await ctx.faultCards("quick-check-overdue")).filter((c) => c.status === "open");
+    expect(again).toHaveLength(1);
+    expect(again[0]!.question).toContain(`"Background quick change" has waited 120 minutes since its background-lane deferral ended`);
   });
 });
 
@@ -1508,7 +1641,8 @@ describe("the Merges are stuck banner reads the open fault (criterion 5)", () =>
     await withSeat.pass();
     const line = await lineOf();
     expect(line).toMatchObject({ state: "stuck", cause: "fault", others: 0 });
-    expect(String(line.reason)).toContain('"Seated change" has held a merge-train seat since 14:00 UTC');
+    expect(String(line.title)).toContain('"Seated change" has held a merge slot since 14:00 UTC');
+    expect(line.reason).toBe("");
     // The fixer rung: the infra engineer has it and has not started a run on it yet.
     expect(line.fix).toBe("Infra has it and has not started a run on it yet.");
     await ctx.db.insert((await import("../src/db/schema.js")).runs).values({ companyId: ctx.companyId, agentId: ctx.infra.id, ticketId: a.id, startedAt: new Date(clock.getTime() + 60_000) });
@@ -1543,6 +1677,20 @@ describe("the Merges are stuck banner reads the open fault (criterion 5)", () =>
     expect((await ledgerStatus(ctx.db, ctx.companyId, clock)).open[0]).toMatchObject({ actsNext: "the owner", planBy: null });
   });
 
+  it("drops a folded '(found N times)' suffix from the banner's fault words", async () => {
+    const a = await ctx.ticket("Waiting change");
+    await ctx.job(a.id);
+    await ctx.built.ledger.pass();
+    ctx.advance(46);
+    await ctx.built.ledger.pass();
+    const card = (await ctx.faultCards("no-landing"))[0]!;
+    await ctx.db.update(decisions).set({ question: `${card.question} (found 2 times)` }).where(eq(decisions.id, card.id));
+    const open = await openLineFaults(ctx.db, ctx.companyId, clock);
+    expect(open).toHaveLength(1);
+    expect(open[0]!.words).not.toContain("(found 2 times)");
+    expect(open[0]!.words).toContain("1 merge check is waiting or running in its queue");
+  });
+
   it("the fault comes ahead of the older causes", async () => {
     const a = await ctx.ticket("Waiting change");
     await ctx.job(a.id);
@@ -1552,7 +1700,13 @@ describe("the Merges are stuck banner reads the open fault (criterion 5)", () =>
     const first = await lineOf();
     expect(first).toMatchObject({ state: "stuck", cause: "fault" });
     expect(first.ownerLevel).toBe(false);
-    expect(String(first.reason)).toContain("Nothing has merged");
+    // BOS-4118: the banner headline is the fault's first sentence, the body is the rest (never the head repeated word for word).
+    expect(String(first.title)).toBe('Nothing has merged in "Site" since 14:00 UTC while 1 merge check is waiting or running in its queue (45 minutes).');
+    expect(String(first.reason)).toBe("Look at the merge queue before anything is moved.");
+    expect(String(first.title)).not.toContain("server_status");
+    expect(String(first.title)).not.toContain("merge line");
+    expect(String(first.title)).not.toContain("(found");
+    expect(String(first.reason)).not.toContain("(found");
   });
 
   it("the jam alert pages the owner for a stuck line a fault explains only when that fault may reach them; older causes alert as before", async () => {
@@ -1684,6 +1838,238 @@ describe("the five folded alarms raise through the ledger, listed by raise site 
   });
 });
 
+// BOS-4499: "nothing merged in 45 min" must not fire while merge slots hold checks that are still working within the
+// recorded full-check time. A slot past the recorded time is its own one fault, naming the ticket and its phase.
+describe("no-landing: only when the merge queue is really stuck (BOS-4499)", () => {
+  /** Fault cards of the line kinds only, so an unrelated fault kind (ready supply low, or a new one) never breaks these tests. */
+  const lineFaultCards = async () => {
+    const kinds = new Set<string>(LINE_KINDS);
+    return (await ctx.faultCards()).filter((c) => !isGroupedWakeAlert(c) && kinds.has(((c.context as { fault?: { kind?: string } }).fault?.kind ?? "")));
+  };
+  /** Keep both builders busy so the unrelated ready-supply-low fault does not appear in these line-only tests. */
+  const keepBuildersBusy = async () => {
+    await ctx.ticket("Developer's work", { systemState: "in_progress", assigneeAgentId: ctx.dev.id });
+    await ctx.ticket("Infra's work", { systemState: "in_progress", assigneeAgentId: ctx.infra.id });
+  };
+  /**
+   * Seed passed merge checks of `minutes` each, so expectedMergeCheckMs gives that as the expected check time. Only passed
+   * jobs with ranFull true count; `ranFull` defaults to true for "full" scope so a quick-only pass stored as "full" can be seeded.
+   */
+  const seedUsual = async (minutes: number, scope: "quick" | "full" = "full", count = 3, ranFull = scope === "full") => {
+    for (let i = 0; i < count; i++) {
+      const t = await ctx.ticket(`Past ${scope} check ${minutes}-${i}`);
+      await ctx.job(t.id, {
+        scope,
+        state: "passed",
+        ranFull,
+        queuedAt: new Date(clock.getTime() - (minutes + 30) * MIN),
+        startedAt: new Date(clock.getTime() - (minutes + 20 + i) * MIN),
+        endedAt: new Date(clock.getTime() - (20 + i) * MIN),
+      });
+    }
+  };
+
+  it("3 tickets in merge slots with checks working under the full-check time, last landing 50 min ago: no fault", async () => {
+    await keepBuildersBusy();
+    await seedUsual(50);
+    const last = await ctx.ticket("Already landed");
+    await lineEvent(ctx.db, { id: last.id, companyId: ctx.companyId }, { event: "merged", commit: "c".repeat(40) }, new Date(clock.getTime() - 50 * MIN));
+    for (let i = 0; i < 3; i++) {
+      const t = await ctx.ticket(`Merging change ${i}`);
+      await ctx.job(t.id, {
+        state: "running",
+        queuedAt: new Date(clock.getTime() - 25 * MIN),
+        startedAt: new Date(clock.getTime() - 20 * MIN),
+        lastOutputAt: new Date(clock.getTime() - (2 + i) * MIN),
+      });
+    }
+    await ctx.built.ledger.pass();
+    expect(await lineFaultCards()).toHaveLength(0);
+    // And it stays quiet a few minutes later while the slots are still moving.
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    expect(await lineFaultCards()).toHaveLength(0);
+  });
+
+  it("a ticket in a merge slot running past the allowed full-check time: one fault naming that ticket and its phase", async () => {
+    await keepBuildersBusy();
+    await seedUsual(50);
+    const t = await ctx.ticket("Stuck merge check");
+    const j = await ctx.job(t.id, {
+      state: "running",
+      queuedAt: new Date(clock.getTime() - 90 * MIN),
+      startedAt: new Date(clock.getTime() - 80 * MIN),
+      lastOutputAt: new Date(clock.getTime() - 1 * MIN),
+    });
+    // Keep output fresh and run the queue's own sweep first: a silent job would be marked stuck after 20 minutes, so this
+    // is the state a long-running merge check that is still printing really is (80 minutes, past 1.5 x 50 = 75 allowed).
+    await ctx.built.checks.sweep(clock);
+    expect((await ctx.db.select({ state: checkJobs.state }).from(checkJobs).where(eq(checkJobs.id, j.id)))[0]!.state).toBe("running");
+    await ctx.built.ledger.pass();
+    const cards = await lineFaultCards();
+    expect(cards).toHaveLength(1);
+    expect((cards[0]!.context as { fault: { kind: string; key: string } }).fault).toMatchObject({ kind: "merge-slot-stalled", key: `merge-slot-stalled:${t.id}` });
+    expect(cards[0]!.question).toContain('"Stuck merge check"');
+    expect(cards[0]!.question).toContain('phase "merge check"');
+    expect(cards[0]!.question).toContain("usually takes about 50 minutes");
+    // One card, not one per pass.
+    ctx.advance(10);
+    await ctx.built.ledger.pass();
+    expect(await lineFaultCards()).toHaveLength(1);
+  });
+
+  it("one fault per cause: an open empty-seat stall keeps the 45-minute no-landing fault from raising a second card", async () => {
+    await keepBuildersBusy();
+    const t = await ctx.ticket("Queued behind empty seat");
+    await ctx.job(t.id);
+    await ctx.built.ledger.found("merge-line-stalled", { companyId: ctx.companyId, subject: ctx.projectId, ticketId: t.id, ref: { projectId: ctx.projectId, cause: "empty_seat", words: "Merge line stalled." }, once: true });
+    await ctx.built.ledger.pass();
+    ctx.advance(46);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+    expect(await ctx.faultCards("merge-line-stalled")).toHaveLength(1);
+  });
+
+  it("the expected time comes from recorded full-check durations: a slow worker's 50-minute check is not flagged at 45", async () => {
+    await keepBuildersBusy();
+    await seedUsual(50, "full");
+    // Many short quick-only merge jobs are stored with scope "full" too (ranFull false): they must not drag the full-check time down.
+    await seedUsual(2, "full", 15, false);
+    const t = await ctx.ticket("Slow worker change");
+    const j = await ctx.job(t.id, {
+      state: "running",
+      queuedAt: new Date(clock.getTime() - 85 * MIN),
+      startedAt: new Date(clock.getTime() - 70 * MIN),
+      lastOutputAt: new Date(clock.getTime() - 1 * MIN),
+    });
+    await ctx.built.checks.sweep(clock);
+    await ctx.built.ledger.pass();
+    expect(await lineFaultCards()).toHaveLength(0);
+    ctx.advance(6); // 76 minutes, past 1.5 x the recorded 50-minute full check
+    await ctx.built.checks.sweep(clock);
+    await ctx.built.ledger.pass();
+    const cards = await lineFaultCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.question).toContain("usually takes about 50 minutes");
+    expect((await ctx.db.select({ state: checkJobs.state }).from(checkJobs).where(eq(checkJobs.id, j.id)))[0]!.state).toBe("running");
+  });
+
+  // Rod's probe (BOS-4499 review): met returning for a running slot closed the no-landing row for good, so a queue left
+  // with an empty slot after the check went away raised nothing at all.
+  it("a running check requeued at the 45-minute mark and never dispatched still raises one no-landing fault", async () => {
+    await keepBuildersBusy();
+    const t = await ctx.ticket("Requeued merge check");
+    const j = await ctx.job(t.id, {
+      state: "running",
+      queuedAt: new Date(clock.getTime() - 46 * MIN),
+      startedAt: new Date(clock.getTime() - 46 * MIN),
+      lastOutputAt: new Date(clock.getTime() - 20 * MIN),
+    });
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("no-landing")).toHaveLength(0); // a working check holds the slot
+    // Runner or worker lost: requeued (queuedAt kept, startedAt cleared) and never dispatched.
+    await ctx.db.update(checkJobs).set({ state: "queued", startedAt: null, runnerId: null, workerId: null, reason: "runner went away" }).where(eq(checkJobs.id, j.id));
+    ctx.advance(180);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("no-landing")).toHaveLength(1);
+  });
+
+  it("a running check that fails at the 45-minute mark while an older check stays queued raises one no-landing fault after the slot has stood empty", async () => {
+    await keepBuildersBusy();
+    const older = await ctx.ticket("Older queued check");
+    await ctx.job(older.id, { state: "queued", queuedAt: new Date(clock.getTime() - 50 * MIN) });
+    const newer = await ctx.ticket("Newer running check");
+    const j = await ctx.job(newer.id, {
+      state: "running",
+      queuedAt: new Date(clock.getTime() - 40 * MIN),
+      startedAt: new Date(clock.getTime() - 40 * MIN),
+      lastOutputAt: new Date(clock.getTime() - 10 * MIN),
+    });
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("no-landing")).toHaveLength(0); // the newer check holds a slot
+    // It fails after the 45-minute mark; the older one stays queued.
+    await ctx.db.update(checkJobs).set({ state: "failed", endedAt: clock }).where(eq(checkJobs.id, j.id));
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("no-landing")).toHaveLength(0); // the slot has only just emptied
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+    ctx.advance(6); // over 10 minutes with the slot empty and a ticket waiting
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("no-landing")).toHaveLength(1);
+  });
+
+  it("an empty merge slot with tickets waiting for over 10 minutes raises one fault, timed from when the check ended", async () => {
+    await keepBuildersBusy();
+    const ended = await ctx.ticket("Check that just ended");
+    await ctx.job(ended.id, {
+      scope: "full",
+      state: "passed",
+      queuedAt: new Date(clock.getTime() - 60 * MIN),
+      startedAt: new Date(clock.getTime() - 50 * MIN),
+      endedAt: new Date(clock.getTime() - 1 * MIN),
+    });
+    const waiting = await ctx.ticket("Waiting ticket");
+    await ctx.job(waiting.id, { state: "queued", queuedAt: new Date(clock.getTime() - 55 * MIN) });
+    await ctx.built.ledger.pass();
+    expect(await lineFaultCards()).toHaveLength(0); // the slot emptied a minute ago
+    ctx.advance(5);
+    await ctx.built.ledger.pass();
+    expect(await lineFaultCards()).toHaveLength(0);
+    ctx.advance(6); // 12 minutes after the check ended
+    await ctx.built.ledger.pass();
+    expect(await ctx.faultCards("no-landing")).toHaveLength(1);
+    expect(await lineFaultCards()).toHaveLength(1); // one fault, as today
+  });
+
+  // BOS-3955 (restart rule): the no-landing row, the held slot and the slot's last check end are stored, so a takeover
+  // while the slot is held or partway through the 10-minute empty-slot wait keeps the clock and raises one card, not two.
+  for (const running of [1, 3, 5]) {
+    it(`a restart while the slot is held and again while it stands empty still raises one no-landing fault after 10 minutes (${running} running check${running === 1 ? "" : "s"})`, async () => {
+      await keepBuildersBusy();
+      await seedUsual(50);
+      const waiting = await ctx.ticket("Waiting ticket");
+      await ctx.job(waiting.id, { state: "queued", queuedAt: new Date(clock.getTime() - 20 * MIN) });
+      const slots: string[] = [];
+      for (let i = 0; i < running; i++) {
+        const t = await ctx.ticket(`Running merge check ${i}`);
+        const j = await ctx.job(t.id, {
+          state: "running",
+          queuedAt: new Date(clock.getTime() - 20 * MIN),
+          startedAt: new Date(clock.getTime() - 20 * MIN),
+          lastOutputAt: clock,
+        });
+        slots.push(j.id);
+      }
+      await ctx.built.ledger.pass();
+      expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+      ctx.advance(46); // past the 45-minute deadline while every slot is still running
+      await ctx.built.ledger.pass();
+      expect(await ctx.faultCards("no-landing")).toHaveLength(0); // a running slot holds it
+      await ctx.restart(); // takeover while the slot is held
+      await ctx.built.ledger.pass();
+      expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+      ctx.advance(1);
+      for (const id of slots) await ctx.db.update(checkJobs).set({ state: "failed", endedAt: clock }).where(eq(checkJobs.id, id));
+      await ctx.built.ledger.pass();
+      expect(await ctx.faultCards("no-landing")).toHaveLength(0); // the slot has only just emptied
+      ctx.advance(5);
+      await ctx.built.ledger.pass();
+      expect(await ctx.faultCards("no-landing")).toHaveLength(0);
+      await ctx.restart(); // takeover partway through the 10-minute empty-slot wait
+      ctx.advance(6); // 11 minutes after the checks ended
+      await ctx.built.ledger.pass();
+      const cards = await ctx.faultCards("no-landing");
+      expect(cards).toHaveLength(1);
+      expect(cards[0]!.question).toContain("Nothing has merged in \"Site\"");
+      await ctx.restart(); // the open card is stored: another takeover raises no second card
+      ctx.advance(5);
+      await ctx.built.ledger.pass();
+      expect(await ctx.faultCards("no-landing")).toHaveLength(1);
+    });
+  }
+});
+
 // BOS-4020 (BOS-3955 replay rule): 24 hours of live merge-line rows (7-8 Dec, anonymised, test/fixtures/merge-line-8-dec.ts: 69
 // landings, 16 spells of 30 minutes or more with no landing, 108 GitHub CI waits that ran 12 to 79 minutes) are written into a
 // real database at their recorded times, and the real ledger judges the line every 5 minutes. Every plain alert is answered "Not a
@@ -1757,13 +2143,22 @@ describe("replay: 24 hours of live merge-line rows through the ledger (BOS-4020)
         if (!ci) await answerNotAFault(c.id);
       }
     }
-    // Two plain alerts in 24 hours, both with no seat waiting on GitHub CI (so the line really had nothing moving); each was
-    // answered above and did not come back. No wait ran past its limit (the longest was 48 minutes after its check passed, under
-    // the 70 of CI_WAIT_OVER_MIN), so no CI alert: that shape is the cases above.
-    expect(fired).toEqual([
-      { kind: "plain", at: "12-08T01:35", seatsOnCi: 0, oldestWaitMin: 0 },
-      { kind: "plain", at: "12-08T09:05", seatsOnCi: 0, oldestWaitMin: 0 },
-    ]);
+    // BOS-4499: the old plain alert fired here while running merge checks held the slots, so it now stands down. No wait
+    // ran past its CI limit (the longest was 48 minutes after its check passed, under the 70 of CI_WAIT_OVER_MIN), so no
+    // CI alert: both shapes are the cases above. This fixture predates ranFull, so the expected full-check time is the
+    // 45-minute fallback (68 minutes allowed after the margin): any slot-stalled card it raises is for a check that ran
+    // past that, and still uses that recorded source rather than a fixed number.
+    expect(fired).toEqual([]);
+    for (const c of await ctx.faultCards("merge-slot-stalled")) {
+      const wake = (c.context as { undeliveredWakes?: { grouped?: boolean; members?: Array<{ kind?: string; question?: string }> } }).undeliveredWakes;
+      if (wake?.grouped) {
+        const members = (wake.members ?? []).filter((m) => m.kind === "merge-slot-stalled");
+        expect(members.length).toBeGreaterThan(0);
+        for (const m of members) expect(m.question).toContain("usually takes about 45 minutes");
+      } else {
+        expect(c.question).toContain("usually takes about 45 minutes");
+      }
+    }
   }, 600_000);
 });
 

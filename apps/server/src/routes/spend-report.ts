@@ -5,6 +5,7 @@ import { z } from "zod";
 import type { Db } from "../db/client.js";
 import { companies } from "../db/schema.js";
 import { SPEND_REPORT_PERIODS, spendReport } from "../services/spend-report.js";
+import { fundingSharesRoutes } from "./funding-shares.js";
 
 const Params = z.object({ id: z.string().uuid() });
 const Query = z.object({
@@ -12,7 +13,8 @@ const Query = z.object({
   tz: z.string().max(64).optional(),
 });
 
-export function spendReportRoutes(owner: FastifyInstance, db: Db, deps: { now?: () => Date }) {
+export function spendReportRoutes(owner: FastifyInstance, db: Db, deps: { now?: () => Date; onSharesSaved?: () => Promise<unknown> }) {
+  fundingSharesRoutes(owner, db, deps.onSharesSaved);
   owner.get("/api/companies/:id/spend-report", async (req, reply) => {
     const { id } = Params.parse(req.params);
     const q = Query.parse(req.query);

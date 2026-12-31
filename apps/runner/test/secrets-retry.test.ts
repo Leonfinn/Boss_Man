@@ -45,7 +45,10 @@ describe("the secrets fetch at run start (BOS-2526)", () => {
     let calls = 0;
     const ended = await start(async () => { calls++; throw new TypeError("fetch failed"); }, { budgetMs: 100, delayMs: 5, maxDelayMs: 10 });
     expect(calls).toBeGreaterThan(1);
-    expect(ended?.error).toContain("Couldn't load the company's secrets");
+    // BOS-3771: a plain sentence first, the raw reason after "Details:" (the server's retry reads "fetch failed" there).
+    expect(ended?.error).toMatch(/^This run didn't start because Boss Man's server didn't answer when the runner asked for the company's keys\./);
+    expect(ended?.error).toContain("Details: TypeError: fetch failed");
+    expect(ended?.error).not.toContain("Couldn't load the company's secrets");
   });
 
   it("does not retry a refusal (HTTP 4xx)", async () => {

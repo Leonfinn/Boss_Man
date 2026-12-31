@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { agents, costEvents, features, fundingSources, runs, tickets } from "../src/db/schema.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 
@@ -10,6 +10,7 @@ beforeEach(async () => {
   ({ cookie } = await signIn(t));
 });
 afterEach(async () => {
+  vi.useRealTimers();
   await t.close();
 });
 
@@ -43,13 +44,15 @@ describe("spend report route", () => {
   });
 
   it("over 40 days of seeded spend, the 30-day answer has 30 days and the sums match", async () => {
+    // BOS-4884: the clock stands still at noon UTC today, so every event below is at 06:00 UTC on its own day. On the running
+    // clock, a seed that crossed noon put two events on one day and none on the next.
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date().setUTCHours(12, 0, 0, 0) });
     const s = await seed();
     const rSearch = await s.run(s.co, await s.tk(s.search.id));
     const rSpend = await s.run(s.co, await s.tk(s.spend.id));
     // One $1 event per day for 40 days (Ann on Search), plus $0.50 a day for Bob on Spend for the last 10 days.
-    // Noon is never near a day edge in UTC, so the cut doesn't depend on the minute the test runs at.
     for (let i = 0; i < 40; i++) {
-      const at = i + 0.5;
+      const at = i + 0.25;
       await s.cost(s.co, rSearch, s.ann.id, 1_000_000, at);
       if (i < 10) await s.cost(s.co, rSpend, s.bob.id, 500_000, at);
     }
@@ -60,13 +63,11 @@ describe("spend report route", () => {
       for (const row of r.rows) out[row[key]] = (out[row[key]] ?? 0) + row.micros;
       return out;
     };
-    // 30 local days, each with one Ann event (the event 0.5 days ago is today or yesterday in UTC, never both).
-    const dayCount = new Set(r.rows.map((x: { date: string }) => x.date)).size;
-    expect(dayCount).toBeGreaterThanOrEqual(29);
-    expect(dayCount).toBeLessThanOrEqual(30);
-    expect(sum("agent")).toEqual({ Ann: dayCount * 1_000_000, Bob: 5_000_000 });
-    expect(sum("feature")).toEqual({ Search: dayCount * 1_000_000, Spend: 5_000_000 });
-    expect(r.totalMicros).toBe(dayCount * 1_000_000 + 5_000_000);
+    // 30 days, today included, each with one Ann event.
+    expect(new Set(r.rows.map((x: { date: string }) => x.date))).toEqual(new Set(r.days));
+    expect(sum("agent")).toEqual({ Ann: 30_000_000, Bob: 5_000_000 });
+    expect(sum("feature")).toEqual({ Search: 30_000_000, Spend: 5_000_000 });
+    expect(r.totalMicros).toBe(35_000_000);
     // The 90-day answer holds all 40 days.
     const long = (await get(`/api/companies/${s.co}/spend-report?days=90&tz=UTC`)).json();
     expect(long.days).toHaveLength(90);

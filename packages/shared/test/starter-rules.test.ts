@@ -20,7 +20,7 @@ describe("starter rules (BOS-3259)", () => {
     expect(text).toMatch(/confirmed on <kind of host>, <date>/); // R11
     expect(text).toMatch(/proves it received the request, not that it worked/); // R12
     expect(text).toMatch(/at most 2 tickets in progress/); // N6
-    // None of the code rules (R4 scratch copies, R5 branches, R6 gate faults, R8 checks).
+    // None of the code rules (R4 scratch copies, R5 branches, R6 gate faults, R8 checks, which include recording a check failure's cause).
     for (const code of STARTER_RULES_CODE) expect(rules).not.toContain(code);
     expect(text).not.toMatch(/worktree|merge gate|typecheck/);
   });

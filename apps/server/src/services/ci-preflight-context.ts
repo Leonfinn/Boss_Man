@@ -3,10 +3,11 @@
 // or "off" gets no context at all, and start, needsHold and reviewRefusal all read that as "not used here": nothing is pushed,
 // the move to review is not held and no GitHub run is waited for.
 import { eq } from "drizzle-orm";
-import { parseRepoUrl, usesGithubCi, type MergeResult } from "@boss-man/shared";
+import { parseRepoUrl, runsBeforeReview, type MergeResult } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { projects, runners as runnersTable } from "../db/schema.js";
-import type { PreflightContext } from "./ci-preflight.js";
+import { preflightTarget, type PreflightContext } from "./ci-preflight.js";
+import { ciPauseGate } from "./ci-token-pause.js";
 import { classifyGitPushError, type GithubCallsService } from "./github-calls.js";
 import { parseGitPushRateLimitUntil, type GithubRateLimitGate } from "./github-rate-limit.js";
 import { publishCiBranch, unpublishCiBranch, type CiMergeRequest, type GithubWriteLimiter } from "./github-write-limiter.js";
@@ -39,8 +40,8 @@ export function preflightContext(deps: PreflightContextDeps): (t: Ticket) => Pro
     const [p] = await db.select({ repoUrl: projects.repoUrl, gitHost: projects.gitHost, gitApiBase: projects.gitApiBase, defaultBranch: projects.defaultBranch, githubCi: projects.githubCi }).from(projects).where(eq(projects.id, t.projectId));
     const repo = p?.repoUrl ? parseRepoUrl(p.repoUrl) : null;
     if (!p || p.gitHost !== "github" || !p.gitApiBase || !repo) return null;
-    // BOS-4243: a project set to "before a release only" or "off" gets no GitHub CI before review.
-    if (!usesGithubCi(p.githubCi)) return null;
+    // BOS-4243, BOS-4370: only "Every merge" and "Only before review of CI and image changes" get a GitHub run before review.
+    if (!runsBeforeReview(p.githubCi)) return null;
     const [runner] = await db.select({ id: runnersTable.id }).from(runnersTable).where(eq(runnersTable.companyId, t.companyId));
     // "ci-publish-scan": only a runner that applies the owner's private-details list before the push gets the early run;
     // an older one pushes unscanned (or without the list), and the push can't be undone (the sha stays readable).
@@ -66,7 +67,12 @@ export function preflightContext(deps: PreflightContextDeps): (t: Ticket) => Pro
     const writeMeta = { token: pushTokenName, companyId: t.companyId, projectId: t.projectId, repo: repoName } as const;
     const where = { projectId: t.projectId, ticketId: t.id, target: p.defaultBranch };
     return {
-      target: { cfg: { kind: "github" as const, apiBase: p.gitApiBase, owner: repo.owner, repo: repo.repo, companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN" }, token },
+      // BOS-4255: re-runs here use the second account's token alone (GIT_CI_TOKEN), with the merge's pause, never the owner's GIT_TOKEN.
+      target: {
+        ...preflightTarget({ kind: "github" as const, apiBase: p.gitApiBase, owner: repo.owner, repo: repo.repo, companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN" }, { token, ...(env.GIT_CI_TOKEN ? { ciToken: env.GIT_CI_TOKEN } : {}) }, ciPauseGate(db, t.companyId)),
+        companyId: t.companyId,
+        projectId: t.projectId,
+      },
       prepare: () => send((requestId) => ({ type: "workspace.merge", requestId, ...where, message: "GitHub CI before review", phase: "prepare" })),
       publish: async (commit, needsMainWorkflows) => {
         // Read again at send time: the runner may have reconnected without the feature since the context was built.

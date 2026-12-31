@@ -23,8 +23,8 @@ Checked on 16 Oct 2026 against Productboard's help centre and public portals:
 ## Boss Man's own additions
 
 - **Agents.**
-  - The CEO and product managers (agents from the product-manager template, BOS-1359) can triage feedback through MCP: list unprocessed notes, link them to features, create features and log feedback they hear. A product manager also runs the roadmap tool, places and sizes features, writes their public summary and portal flags, and attaches any ticket to a feature (`update_ticket` with `featureId` alone). It gives a reason for each change, kept in the activity log. Nothing else on others' tickets (assignee, state, risk, body) changes, and the BOS-991 guard still keeps security-reading features off the portal: only the owner publishes those.
-  - It can do this on its own when new feedback arrives (off by default, because it costs a run).
+  - The CEO and product managers (agents from the product-manager template, BOS-1359) can triage feedback through MCP: list unprocessed notes, link them to features, create features and log feedback they hear. A product manager also runs the roadmap tool, places and sizes features, writes their public summary and portal flags, and attaches any ticket to a feature (`update_ticket` with `featureId` alone). It gives a reason for each change, kept in the activity log. A Support agent (BOS-4261) can triage notes in its own company too: link them to existing features and mark them processed or archived, with a reason logged; it cannot create features, and hands a note with no matching feature to a product manager, or the CEO if there isn't one. Nothing else on others' tickets (assignee, state, risk, body) changes, and the BOS-991 guard still keeps security-reading features off the portal: only the owner publishes those.
+  - New feedback wakes the company's Support agent to triage it (batching notes that arrive close together); without an active Support agent it falls back to the CEO, under the CEO-triage setting (off by default, because it costs a run). There is no timer or recurring triage wake.
   - The owner chat can file feedback.
 - **Delivery.**
   - Tickets can deliver a feature, and a feature shows how many of its tickets are done.
@@ -35,7 +35,7 @@ Checked on 16 Oct 2026 against Productboard's help centre and public portals:
 
 1. Server: notes, insights, features, areas, criteria, customers and scoring. **Built.**
 2. Web: the feedback inbox (select a passage, pick or create a feature, set importance), the features list with inline prioritisation, and the feature page. **Built.**
-3. Agents and tickets: the `feedback` MCP tool (anyone logs and reads; the CEO and product managers link, create features and mark notes), optional CEO triage wakes, the chat's `log_feedback` and `features`, tickets made from a feature (described from its feedback, with outside words marked untrusted), and features following their tickets to in progress and released. **Built.**
+3. Agents and tickets: the `feedback` MCP tool (anyone logs and reads; the CEO and product managers link, create features and mark notes; a Support agent links and marks in its own company), a new-note wake for Support, optional CEO triage wakes, the chat's `log_feedback` and `features`, tickets made from a feature (described from its feedback, with outside words marked untrusted), and features following their tickets to in progress and released. **Built.**
 4. The portal: an opt-in page behind a secret link, with an optional listener of its own. **Built.**
 
 ## What goes on the portal

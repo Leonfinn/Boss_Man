@@ -50,7 +50,9 @@ describe("build", () => {
     expect(html).toContain('<nav class="g-toc" aria-label="On this page">');
     expect(html).toContain('<a href="/guides/install-boss-man" aria-current="page">Install Boss Man</a>');
     expect(html).toContain('data-copy aria-label="Copy: ');
-    expect(html).toContain("&lt;host-ip&gt;"); // placeholders in commands are shown, not swallowed as HTML
+    // BOS-4209: commands carry no <host-ip> placeholder any more, escaped or raw (it pastes as a shell error)
+    expect(html).not.toContain("&lt;host-ip&gt;");
+    expect(html).not.toContain("<host-ip>");
     expect(html).toContain('<div class="check">');
   });
 
@@ -369,7 +371,7 @@ describe("Known issues page", () => {
     const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
     expect(html).toContain(`Checked against Boss Man's code on ${Number(m![3])} ${months[Number(m![2]) - 1]} ${m![1]}.`);
     expect(html).toContain('id="only-one-person-can-log-in"');
-    expect(html).toContain('id="the-server-and-the-database-have-no-memory-limit-unless-you-set-one"');
+    expect(html).toContain('id="older-installs-may-have-no-memory-limit-on-the-server-and-database"');
     expect(html).toContain('id="build-from-source-installs-runner-changes-wait-for-a-runner-update"');
     expect(html).toContain('id="agents-cannot-reach-other-machines-on-your-home-network-until-you-open-them"');
     // Entries dropped as fixed or unconfirmed stay off the public page.
@@ -417,7 +419,7 @@ describe("What's new page", () => {
     expect(html).toContain(`<h2 id="${first.toLowerCase().replace(/ /g, "-")}">${first}</h2>`);
     expect(html).toContain(`<meta name="description" content="Release notes for Boss Man, newest first: new features, fixes and changes to how it installs and updates.">`);
     expect(html).not.toContain("# What's new in Boss Man");
-    expect(html).not.toMatch(/release step|<!--/i);
+    expect(html).not.toMatch(/release step|<!--(?!\/?email_off-->)/i); // the page's own two markers (BOS-4990) are the only comments
     expect(html).toContain('href="/guides/updates-and-backups"');
   });
 

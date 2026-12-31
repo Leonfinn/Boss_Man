@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
 import { StartBlockBar } from "../src/components/StartBlock";
@@ -41,9 +42,19 @@ afterAll(async () => {
 });
 
 const scratch = process.env.BOSSMAN_SCRATCH;
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(
-  <StartBlockBar block={{ items: [{ id: "claude", label: "a Claude account" }, { id: "funding", label: "what pays for the CEO" }, { id: "runner", label: "a connected runner" }], noFunding: [] }} />,
-)}</main></body></html>`;
+const pageHtml = (bar: ReactNode) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(bar)}</main></body></html>`;
+const html = pageHtml(
+  <StartBlockBar block={{ items: [{ id: "claude", label: "an account to run on" }, { id: "funding", label: "what pays for the CEO" }, { id: "runner", label: "a connected runner" }], noFunding: [] }} />,
+);
+const partialHtml = pageHtml(
+  <StartBlockBar block={{ items: [{ id: "claude", label: "a Google sign-in under Settings → Funding" }], noFunding: ["ceo1"], blockedNames: ["the CEO"], ceoBlocked: true, someCanStart: true }} />,
+);
+const workerHtml = pageHtml(
+  <StartBlockBar block={{ items: [{ id: "claude", label: "an account to run on" }], noFunding: ["w1"], blockedNames: ["Fern"], ceoBlocked: false, someCanStart: true }} />,
+);
+const workerRunnerHtml = pageHtml(
+  <StartBlockBar block={{ items: [{ id: "claude", label: "an account to run on" }, { id: "runner", label: "a connected runner" }], noFunding: ["w1"], blockedNames: ["Fern"], ceoBlocked: false, someCanStart: true }} />,
+);
 
 const read = () => {
   const bar = document.querySelector<HTMLElement>("[data-testid=start-block-bar]")!;
@@ -75,7 +86,7 @@ describe.skipIf(!browser)("the start-block bar in a real browser (BOS-2814)", ()
         await page.setContent(html, { waitUntil: "load" });
         const got = await page.evaluate(read);
         expect(got.text).toContain("Your agents can't start yet.");
-        expect(got.text).toContain("a Claude account and what pays for the CEO and 1 more");
+        expect(got.text).toContain("an account to run on and what pays for the CEO and 1 more");
         expect(got.text).toContain("Finish setting up");
         expect(got.background).not.toBe("rgba(0, 0, 0, 0)");
         expect(got.buttonVisible).toBe(true);
@@ -83,6 +94,61 @@ describe.skipIf(!browser)("the start-block bar in a real browser (BOS-2814)", ()
         expect(got.overflow).toBeLessThanOrEqual(1);
         expect(got.pageOverflow).toBeLessThanOrEqual(1);
         if (scratch) await page.screenshot({ path: `${scratch}/start-block-${d.name}.png`, fullPage: true });
+      } finally {
+        await page.close();
+      }
+    });
+    it(`${d.name} (BOS-4794 review): a blocked CEO is named while another agent can start`, async () => {
+      const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+      try {
+        await page.setContent(partialHtml, { waitUntil: "load" });
+        const got = await page.evaluate(read);
+        expect(got.text).toContain("The CEO can't start yet.");
+        expect(got.text).not.toContain("Your agents can't start yet.");
+        expect(got.text).toContain("Missing: a Google sign-in under Settings → Funding");
+        expect(got.background).not.toBe("rgba(0, 0, 0, 0)");
+        expect(got.buttonVisible).toBe(true);
+        expect(got.buttonInside).toBe(true);
+        expect(got.overflow).toBeLessThanOrEqual(1);
+        expect(got.pageOverflow).toBeLessThanOrEqual(1);
+        if (scratch) await page.screenshot({ path: `${scratch}/start-block-partial-${d.name}.png`, fullPage: true });
+      } finally {
+        await page.close();
+      }
+    });
+    it(`${d.name} (BOS-4794 review): a blocked worker is named and fixed on Agents`, async () => {
+      const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+      try {
+        await page.setContent(workerHtml, { waitUntil: "load" });
+        const got = await page.evaluate(read);
+        expect(got.text).toContain("Fern can't start yet.");
+        expect(got.text).not.toContain("Your agents can't start yet.");
+        expect(got.text).toContain("Missing: an account to run on");
+        expect(got.text).toContain("Agents");
+        expect(got.buttonVisible).toBe(true);
+        expect(got.buttonInside).toBe(true);
+        expect(got.overflow).toBeLessThanOrEqual(1);
+        expect(got.pageOverflow).toBeLessThanOrEqual(1);
+        if (scratch) await page.screenshot({ path: `${scratch}/start-block-worker-${d.name}.png`, fullPage: true });
+      } finally {
+        await page.close();
+      }
+    });
+    it(`${d.name} (BOS-4794 review): a blocked worker with the runner missing goes to Finish setting up`, async () => {
+      const page = await browser!.newPage({ viewport: d.viewport, deviceScaleFactor: d.deviceScaleFactor, hasTouch: d.hasTouch, isMobile: d.isMobile });
+      try {
+        await page.setContent(workerRunnerHtml, { waitUntil: "load" });
+        const got = await page.evaluate(read);
+        expect(got.text).toContain("Fern can't start yet.");
+        expect(got.text).not.toContain("Your agents can't start yet.");
+        expect(got.text).toContain("Missing: an account to run on and a connected runner");
+        expect(got.text).toContain("Finish setting up");
+        expect(got.text).not.toContain("Agents");
+        expect(got.buttonVisible).toBe(true);
+        expect(got.buttonInside).toBe(true);
+        expect(got.overflow).toBeLessThanOrEqual(1);
+        expect(got.pageOverflow).toBeLessThanOrEqual(1);
+        if (scratch) await page.screenshot({ path: `${scratch}/start-block-worker-runner-${d.name}.png`, fullPage: true });
       } finally {
         await page.close();
       }

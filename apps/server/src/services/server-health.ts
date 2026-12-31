@@ -136,8 +136,11 @@ export function serverHealthService(deps: ServerHealthDeps) {
       clearWhen: [{ kind: "serverCalm", rule }],
       context: { serverHealth: { rule, ...extra } },
     });
-    raisedInEpisode[rule] = true;
-    if (card) log(`server health: raised the ${rule} card ${card.id}`);
+    // Refused (the last card's quiet time): ask again at the next check.
+    if (card) {
+      raisedInEpisode[rule] = true;
+      log(`server health: raised the ${rule} card ${card.id}`);
+    }
     return card;
   }
 

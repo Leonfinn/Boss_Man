@@ -5,10 +5,10 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { agents, companies, decisions, projects, reviewRequests, tickets } from "../src/db/schema.js";
+import { agents, checkJobs, companies, decisions, projects, reviewRequests, tickets } from "../src/db/schema.js";
 import { alertClearing, clearWhenOf } from "../src/services/alert-clearing.js";
 import { kindCeiling } from "../src/services/alert-kinds.js";
-import { landingEtas, landingTurnAlertSweep, lineClearAt, median, turnOverdue, usualCiWait } from "../src/services/landing-turn-eta.js";
+import { landingEtas, landingTurnAlertSweep, lineClearAt, median, turnOverdue, usualCiWait, usualFullMergeCheck, usualMergeCheck } from "../src/services/landing-turn-eta.js";
 import { lineEvent } from "../src/services/merge-line.js";
 import { mergeQueueService } from "../src/services/merge-queue.js";
 
@@ -58,6 +58,56 @@ describe("median and the usual GitHub wait", () => {
     await ciWait(1, "failed");
     await ciWait(500, "passed", 15 * 24 * 60);
     expect(await usualCiWait(db, companyId, T0)).toEqual({ ms: 23 * MIN, samples: 3 });
+  });
+});
+
+describe("the usual merge check time", () => {
+  /** A passed merge job that ran `minutes`, stored with scope "full" like every merge job; ranFull says whether it ran full. */
+  async function passedMerge(minutes: number, ranFull: boolean, i: number) {
+    const [t] = await db.insert(tickets).values({ companyId, projectId, title: `Past check ${minutes}-${i}`, systemState: "done" }).returning();
+    await db.insert(checkJobs).values({
+      companyId,
+      projectId,
+      ticketId: t!.id,
+      kind: "merge",
+      scope: "full",
+      commit: "b".repeat(40),
+      tree: "tree-" + i,
+      state: "passed",
+      ranFull,
+      queuedAt: at(-(minutes + 30)),
+      startedAt: at(-(minutes + 20 + i)),
+      endedAt: at(-(20 + i)),
+    });
+  }
+
+  it("BOS-4499: the estimate counts quick-only passes while the stalled-slot limit counts only full ones", async () => {
+    for (let i = 0; i < 5; i++) await passedMerge(11, false, i);
+    for (let i = 0; i < 3; i++) await passedMerge(50, true, i + 10);
+    // The merge line's estimate counts every passed merge job: mostly quick-only, so the median stays at 11 minutes.
+    expect(await usualMergeCheck(db, companyId, T0)).toEqual({ ms: 11 * MIN, samples: 8 });
+    // The stalled-slot limit counts only really-full passes: the 11-minute quick-only ones do not drag it down.
+    expect(await usualFullMergeCheck(db, companyId, T0)).toEqual({ ms: 50 * MIN, samples: 3 });
+  });
+
+  it("BOS-4499: the merge line's clear time still uses the quick-only-inclusive estimate", async () => {
+    for (let i = 0; i < 5; i++) await passedMerge(11, false, i);
+    for (let i = 0; i < 3; i++) await passedMerge(50, true, i + 10);
+    for (const m of [22, 24, 23]) await ciWait(m);
+    const [t] = await db.insert(tickets).values({ companyId, projectId, title: "Merging change", number: 2600, systemState: "review" }).returning();
+    await db.insert(reviewRequests).values({ ticketId: t!.id, kind: "code", round: 1, status: "approved" });
+    const svc = mergeQueueService(db, {
+      runningMerges: () => [{ ticketId: t!.id, startedAt: at(-10).toISOString(), startedBy: "gate", ci: { since: at(-20).toISOString(), waiting: ["check"] } }],
+      limit: async () => 2,
+      runningChecks: async () => [],
+      queueStatus: async () => ({ mode: "server" as const, slots: 2, running: 0, waiting: 0 }),
+      usualCiWait: (id) => usualCiWait(db, id, T0),
+      usualMergeCheck: (id) => usualMergeCheck(db, id, T0),
+      now: () => T0,
+    });
+    // Check 11 min in (done at +1), GitHub run began at -20 (done at +3): clears at +3. With the 50-minute full-only
+    // figure the check would say +40.
+    expect((await svc.get(companyId)).clearAt).toBe(at(3).toISOString());
   });
 });
 

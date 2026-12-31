@@ -2,19 +2,22 @@
 // on a timeline; the plan is a company's tickets and what they wait on, as a graph with blocked
 // chains and their causes worked out on the server, so the browser only draws.
 import { and, asc, eq, gte, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
-import { dateIn, layoutPlan, leftGroup, milestoneHorizon, milestoneVerdict, needsCeoPlan, ticketRef, type Horizon, type MilestoneAction, type MilestoneStatus } from "@boss-man/shared";
+import { dateIn, layoutPlan, leftGroup, linkWords, milestoneHorizon, milestoneVerdict, needsCeoPlan, ticketRef, type Horizon, type MilestoneAction, type MilestoneStatus } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, engagements, features, keyResults, milestones, objectives, projects, reviewRequests, ticketDependencies, tickets, watchdogFlags } from "../db/schema.js";
 import { WorkError } from "./work.js";
 import { record } from "./activity.js";
-import { linkFinished, remergingBlockers, ticketBlockerFinished } from "./ticket-links.js";
+import { linkFinished, openBlockers, remergingBlockers, ticketBlockerFinished } from "./ticket-links.js";
+import { waitChain } from "./wait-chain.js";
 import { passedReviewTickets } from "./review-kinds.js";
 import { heldTicketIds } from "./review-holds.js";
-import { hiddenWhileRechecked } from "./card-validity.js";
+import { ticketLaneFacts } from "./ticket-lane.js";
 import { heldReadyTickets } from "./agent-wip.js";
 import { readingsFor } from "./key-result-readings.js";
+import { planSaveCheck, planShown } from "./plan-refs.js";
 import { ticketsOfMilestones } from "./milestone-tickets.js";
 import { burnupWeeks, paceFromBurnup } from "./roadmap-burnup.js";
+import { resolveRefs } from "./card-refs.js";
 
 export const OBJECTIVE_STATUSES = ["active", "done", "dropped"] as const;
 
@@ -160,7 +163,7 @@ async function milestoneFigures(db: Db, ms: MilestoneRow[], today: string) {
   };
 }
 
-export function planningService(db: Db, deps: { release: (ticketId: string) => Promise<unknown> }) {
+export function planningService(db: Db, deps: { release: (ticketId: string) => Promise<unknown>; unlinked: (ticketId: string) => Promise<unknown> }) {
   async function companyOfObjective(id: string) {
     const [o] = await db.select({ companyId: objectives.companyId }).from(objectives).where(eq(objectives.id, id));
     if (!o) throw new WorkError(404, "No such objective.");
@@ -181,6 +184,14 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const krs = ids.length ? await db.select().from(keyResults).where(inArray(keyResults.objectiveId, ids)) : [];
       const readings = await readingsFor(db, krs.map((k) => k.id));
       const figures = await milestoneFigures(db, ms, today);
+      // BOS-3953: a plan shown on the Roadmap is read against the live cards and tickets it names, so a card closed since
+      // it was written reads "Out of date". Only the plans that are shown (At risk or Late) are looked up; nothing is stored.
+      const plansShown = new Map<string, string | null>(); // local to one call, gone when it returns
+      for (const m of ms) {
+        if (!m.ceoPlan || !needsCeoPlan(figures(m).status)) continue;
+        const companyId = objs.find((o) => o.id === m.objectiveId)?.companyId;
+        if (companyId) plansShown.set(m.id, await planShown(db, companyId, m.ceoPlan));
+      }
       return cos
         .map((c) => ({
           ...c,
@@ -217,7 +228,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
                     /** BOS-2581: the owner has asked the CEO to plan a remedy when this turns At risk or Late. Off unless turned on. */
                     ceoManagesRisk: m.ceoManagesRisk,
                     /** BOS-2627: the CEO's plan line, shown under the reason while it is At risk or Late; null otherwise. */
-                    ceoPlan: needsCeoPlan(f.status) ? m.ceoPlan : null,
+                    ceoPlan: needsCeoPlan(f.status) ? (plansShown.get(m.id) ?? m.ceoPlan) : null,
                   };
                 }),
             })),
@@ -253,7 +264,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const ids = left.map((t) => t.id);
       const deps = ids.length
         ? await db
-            .select({ to: ticketDependencies.blockedTicketId, until: ticketDependencies.until, bId: tickets.id, bState: tickets.systemState, bMerge: tickets.mergeCommit, bNumber: tickets.number, bPrefix: companies.ticketPrefix, eId: engagements.id, eTitle: engagements.title, eStatus: engagements.status, dId: decisions.id, dStatus: decisions.status, dStale: decisions.staleAt, dStage: decisions.recheckStage, dContext: decisions.context })
+            .select({ to: ticketDependencies.blockedTicketId, until: ticketDependencies.until, bId: tickets.id, bState: tickets.systemState, bMerge: tickets.mergeCommit, bNumber: tickets.number, bPrefix: companies.ticketPrefix, eId: engagements.id, eTitle: engagements.title, eStatus: engagements.status, dId: decisions.id, dStatus: decisions.status })
             .from(ticketDependencies)
             .leftJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId))
             .leftJoin(companies, eq(companies.id, tickets.companyId))
@@ -261,7 +272,6 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
             .leftJoin(decisions, eq(decisions.id, ticketDependencies.blockerDecisionId))
             .where(inArray(ticketDependencies.blockedTicketId, ids))
         : [];
-      const hidden = await hiddenWhileRechecked(db, deps.flatMap((d) => (d.dId ? [{ id: d.dId, staleAt: d.dStale, recheckStage: d.dStage, context: d.dContext }] : [])));
       const stuck = new Set(
         ids.length
           ? (await db.select({ id: watchdogFlags.ticketId }).from(watchdogFlags).where(and(inArray(watchdogFlags.ticketId, ids), eq(watchdogFlags.status, "open"), ne(watchdogFlags.rule, "owner_decision_waiting"), sql`${watchdogFlags.lastFlaggedAt} is not null`))).map((f) => f.id)
@@ -280,7 +290,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
             else if (d.eId && d.eStatus !== "signed_off") waits.push({ kind: "engagement", text: d.eTitle ?? "an engagement", id: d.eId });
             else if (d.dId && d.dStatus === "open") {
               waits.push({ kind: "card", text: "your card", id: d.dId });
-              if (!hidden.has(d.dId)) cardId ??= d.dId;
+              cardId ??= d.dId;
             }
           }
           const hold = holds.find((h) => h.id === t.id);
@@ -312,6 +322,9 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       // stored while it leaves those states is cleared by the sweep (milestone-risk.ts), so the page shows none either way.
       if (patch.ceoPlan) {
         if (!(patch.ceoManagesRisk ?? m.ceoManagesRisk)) throw new WorkError(422, 'Only a milestone the CEO manages at risk can have a plan. Turn on "CEO manages at risk" for it first.');
+        // BOS-3953: the same live-card check as roadmap set_plan and update_ticket ceoPlan, covering the PATCH route too.
+        const planCheck = await planSaveCheck(db, await companyOfObjective(m.objectiveId), patch.ceoPlan);
+        if (planCheck.refusal) throw new WorkError(422, planCheck.refusal);
         const planned = { ...m, ...patch };
         // BOS-2653: the owner's Roadmap works out "today" in their browser's time zone, while this read and the sweep use
         // UTC, so around midnight the two can be a calendar day apart and the screen can say At risk while a UTC read says
@@ -369,15 +382,15 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const base: Array<Omit<PlanNodeView, "layer" | "blocked" | "causes" | "holdingUp">> = [
         ...ts.map((t) => ({ id: t.id, kind: "ticket" as const, ref: ticketRef(t.prefix, t.number), title: t.title, state: t.state, open: !ticketBlockerFinished({ ticketState: t.state, mergeCommit: t.mergeCommit, until: edges.some((e) => e.ticket === t.id && e.until !== "merged") || !edges.some((e) => e.ticket === t.id) ? "done" : "merged" }), link: `#/tickets/${t.id}`, assignee: t.assignee, project: t.project })),
         ...es.map((e) => ({ id: e.id, kind: "engagement" as const, ref: null, title: e.title, state: e.status, open: e.status !== "signed_off", link: `#/engagements/${e.id}`, assignee: null, project: null })),
-        ...ds.map((d) => ({ id: d.id, kind: "decision" as const, ref: null, title: d.question, state: d.status, open: d.status === "open", link: "#/decisions", assignee: null, project: null })),
+        ...ds.map((d) => ({ id: d.id, kind: "decision" as const, ref: null, title: linkWords(d.question), state: d.status, open: d.status === "open", link: "#/decisions", assignee: null, project: null })),
       ];
       const links = edges.map((e) => ({ id: e.id, from: (e.ticket ?? e.engagement ?? e.decision)!, to: e.to }));
       const layout = layoutPlan(base, links);
       const nodes: PlanNodeView[] = base.map((n) => ({ ...n, layer: layout.layer[n.id] ?? 0, blocked: layout.blocked.has(n.id), causes: layout.causes[n.id] ?? [], holdingUp: layout.holdingUp[n.id] ?? 0 }));
-      // BOS-1489: Ready tickets the merge line or check queue is holding back, for "What's holding work up".
+      // BOS-1489: Ready tickets a long check queue or owner's list is holding back, for "What's holding work up".
       const queueHeld = (await heldReadyTickets(db, companyId)).filter((h) => h.scope === "queue");
       const startHold = queueHeld.length
-        ? { reason: (queueHeld[0]!.ticket.stateNote ?? "Held while the merge line or check queue is long").replace(/\. It starts by itself.*$/, ""), tickets: queueHeld.map((h) => ({ id: h.ticket.id, title: h.ticket.title, link: `#/tickets/${h.ticket.id}` })) }
+        ? { reason: (queueHeld[0]!.ticket.stateNote ?? "Held while the check queue or your list of items to answer is long").replace(/\. It starts by itself.*$/, ""), tickets: queueHeld.map((h) => ({ id: h.ticket.id, title: h.ticket.title, link: `#/tickets/${h.ticket.id}` })) }
         : null;
       return { nodes, edges: links, columns: layout.columns, startHold };
     },
@@ -396,42 +409,32 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
         .from(ticketDependencies)
         .where(or(eq(ticketDependencies.blockedTicketId, ticketId), eq(ticketDependencies.blockerTicketId, ticketId)));
       const tIds = [...new Set(rows.flatMap((r) => [r.blockedTicketId, r.blockerTicketId]).filter((x): x is string => !!x && x !== ticketId))];
-      const ts = tIds.length ? await db.select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, mergeCommit: tickets.mergeCommit, mergedAt: tickets.mergedAt, checkHoldAt: tickets.checkHoldAt, pullRequestUrl: tickets.pullRequestUrl }).from(tickets).where(inArray(tickets.id, tIds)) : [];
+      const ts = tIds.length
+        ? await db
+            .select({ id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, mergeCommit: tickets.mergeCommit, mergedAt: tickets.mergedAt, checkHoldAt: tickets.checkHoldAt, reviewHeldAt: tickets.reviewHeldAt, pullRequestUrl: tickets.pullRequestUrl, companyId: tickets.companyId, projectId: tickets.projectId, risk: tickets.risk })
+            .from(tickets)
+            .where(inArray(tickets.id, tIds))
+        : [];
       // BOS-3568: a blocker re-approved after an earlier merge still holds a link "until merged" (openBlockers, BOS-3414).
       const waitedOn = new Set(rows.flatMap((r) => (r.blockedTicketId === ticketId && r.blockerTicketId && r.until === "merged" ? [r.blockerTicketId] : [])));
       const remerging = await remergingBlockers(db, ts.filter((x) => waitedOn.has(x.id)).map((x) => ({ id: x.id, systemState: x.state, mergeCommit: x.mergeCommit, mergedAt: x.mergedAt })));
-      // BOS-3636: the Board lane each ticket blocker is shown in, so the ticket page's "waits on" line names its lane
-      // ("approved, waiting to merge"), not its stored state ("in review"). Same rule as the Board and the blocker label.
-      const ticketLanes = new Map<string, { reviewStage: "awaiting_review" | "merging" | "held" | "checking" | null; waitingOnOwner: boolean }>();
-      {
-        const inReview = ts.filter((x) => x.state === "review").map((x) => x.id);
-        const [passed, held, pending, signoffOpen] = await Promise.all([
-          passedReviewTickets(db, inReview),
-          heldTicketIds(db, inReview),
-          inReview.length ? db.select({ ticketId: reviewRequests.ticketId }).from(reviewRequests).where(and(inArray(reviewRequests.ticketId, inReview), eq(reviewRequests.status, "pending"))) : [],
-          inReview.length ? db.select({ ticketId: ticketDependencies.blockedTicketId }).from(ticketDependencies).where(and(inArray(ticketDependencies.blockedTicketId, inReview), isNotNull(ticketDependencies.blockerDecisionId))) : [],
-        ]);
-        const pendingSet = new Set(pending.map((x) => x.ticketId));
-        const ownerCards = new Set(signoffOpen.map((x) => x.ticketId).filter((x): x is string => !!x));
-        for (const x of ts) {
-          if (x.state !== "review") continue;
-          const checking = !!x.checkHoldAt;
-          // Like the Board (BOS-3636): Being checked is not the owner's yet; an open sign-off card, or a ticket with no open review at all, is.
-          const unreviewed = !checking && !pendingSet.has(x.id) && !passed.has(x.id) && !held.has(x.id) && !x.pullRequestUrl;
-          const waitingOnOwner = !checking && (ownerCards.has(x.id) || unreviewed);
-          if (waitingOnOwner) { ticketLanes.set(x.id, { reviewStage: null, waitingOnOwner: true }); continue; }
-          const reviewStage = checking ? ("checking" as const) : held.has(x.id) ? ("held" as const) : passed.has(x.id) || x.pullRequestUrl ? ("merging" as const) : ("awaiting_review" as const);
-          ticketLanes.set(x.id, { reviewStage, waitingOnOwner: false });
-        }
-      }
+      // BOS-3636 / BOS-3711: the Board lane each ticket blocker is shown in, from the one server lane rule, so the ticket
+      // page's "waits on" line names its lane ("approved, waiting to merge") and owner wait just as the Board does.
+      const ticketLanes = await ticketLaneFacts(
+        db,
+        ts.map((x) => ({ id: x.id, systemState: x.state, checkHoldAt: x.checkHoldAt, reviewHeldAt: x.reviewHeldAt, pullRequestUrl: x.pullRequestUrl, companyId: x.companyId, projectId: x.projectId, risk: x.risk })),
+      );
       const eIds = rows.flatMap((r) => (r.blockerEngagementId ? [r.blockerEngagementId] : []));
       const es = eIds.length ? await db.select({ id: engagements.id, title: engagements.title, status: engagements.status }).from(engagements).where(inArray(engagements.id, eIds)) : [];
       const dIds = rows.flatMap((r) => (r.blockerDecisionId ? [r.blockerDecisionId] : []));
-      const ds = dIds.length ? await db.select({ id: decisions.id, question: decisions.question, status: decisions.status, staleAt: decisions.staleAt, recheckStage: decisions.recheckStage, context: decisions.context }).from(decisions).where(inArray(decisions.id, dIds)) : [];
-      // A card being re-checked is not the owner's to answer yet (BOS-1193), so this ticket's page doesn't offer to answer it.
-      const hiddenCards = await hiddenWhileRechecked(db, ds);
+      const ds = dIds.length ? await db.select({ id: decisions.id, companyId: decisions.companyId, question: decisions.question, status: decisions.status }).from(decisions).where(inArray(decisions.id, dIds)) : [];
+      // BOS-4167: the ticket references each open card names, so the ticket page's open-card box links a standalone
+      // BOS-3455 as Decisions does, while a number inside a page address stays plain.
+      const cardRefs = await resolveRefs(db, ds.map((d) => ({ id: d.id, companyId: d.companyId, text: d.question })));
       const t = (id: string) => ts.find((x) => x.id === id);
+      const chain = await waitChain(db, ticketId);
       return {
+        chain,
         waitsOn: rows
           .filter((r) => r.blockedTicketId === ticketId)
           .map((r) => {
@@ -447,7 +450,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
               return { dependencyId: r.id, kind: "engagement" as const, id: r.blockerEngagementId, title: e?.title ?? "", state: e?.status ?? "", open: e?.status !== "signed_off", link: `#/engagements/${r.blockerEngagementId}` };
             }
             const d = ds.find((x) => x.id === r.blockerDecisionId);
-            return { dependencyId: r.id, kind: "decision" as const, id: r.blockerDecisionId!, title: d?.question ?? "", state: d?.status ?? "", open: d?.status === "open" && !hiddenCards.has(r.blockerDecisionId!), rechecking: hiddenCards.has(r.blockerDecisionId!), link: `#/decisions/${r.blockerDecisionId}` };
+            return { dependencyId: r.id, kind: "decision" as const, id: r.blockerDecisionId!, title: d?.question ?? "", state: d?.status ?? "", open: d?.status === "open", link: `#/decisions/${r.blockerDecisionId}`, refs: cardRefs.get(r.blockerDecisionId!) ?? {} };
           }),
         blocks: rows
           .filter((r) => r.blockerTicketId === ticketId)
@@ -469,11 +472,9 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
         .from(tickets)
         .where(eq(tickets.id, ticketId));
       if (!me) throw new WorkError(404, "No such ticket.");
-      const cols = { id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, outcome: tickets.outcome, prefix: companies.ticketPrefix };
+      const cols = { id: tickets.id, number: tickets.number, title: tickets.title, state: tickets.systemState, outcome: tickets.outcome, prefix: companies.ticketPrefix, companyId: tickets.companyId, projectId: tickets.projectId, risk: tickets.risk, checkHoldAt: tickets.checkHoldAt, reviewHeldAt: tickets.reviewHeldAt, pullRequestUrl: tickets.pullRequestUrl };
       const from = () => db.select(cols).from(tickets).innerJoin(companies, eq(companies.id, tickets.companyId));
       type Row = Awaited<ReturnType<ReturnType<typeof from>["limit"]>>[number];
-      const view = (r: Row) => ({ id: r.id, ref: ticketRef(r.prefix, r.number), title: r.title, state: r.state, cancelled: r.state === "done" && r.outcome === "cancelled" });
-      const others = (rows: Row[]) => rows.filter((r) => r.id !== ticketId).map(view);
 
       const [feature] = me.featureId ? await db.select({ id: features.id, title: features.title, status: features.status }).from(features).where(eq(features.id, me.featureId)) : [];
       const [parent] = me.parentId ? await from().where(eq(tickets.id, me.parentId)) : [];
@@ -503,6 +504,21 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
         : [];
       // A ticket shown under a more specific heading isn't repeated under Mentioned.
       const shown = new Set([ticketId, me.parentId, ...children.map((r) => r.id), ...peers.map((r) => r.id), ...waitIds, ...blockIds]);
+      const waitRows = await byIds(waitIds);
+      const blockRows = await byIds(blockIds);
+      const mentionedRows = mentioned.filter((r) => !shown.has(r.id));
+      const allRows = [...(parent ? [parent] : []), ...children, ...peers, ...waitRows, ...blockRows, ...mentionedRows];
+      // BOS-3711: each related ticket carries the same lane facts as the Board, so a task waiting on the owner reads
+      // "Waiting for you" here too, and not its raw stored state.
+      const lanes = await ticketLaneFacts(
+        db,
+        allRows.map((r) => ({ id: r.id, systemState: r.state, checkHoldAt: r.checkHoldAt, reviewHeldAt: r.reviewHeldAt, pullRequestUrl: r.pullRequestUrl, companyId: r.companyId, projectId: r.projectId, risk: r.risk })),
+      );
+      const view = (r: Row) => {
+        const f = lanes.get(r.id);
+        return { id: r.id, ref: ticketRef(r.prefix, r.number), title: r.title, state: r.state, cancelled: r.state === "done" && r.outcome === "cancelled", reviewStage: f?.reviewStage ?? null, waitingOnOwner: f?.waitingOnOwner ?? false };
+      };
+      const others = (rows: Row[]) => rows.filter((r) => r.id !== ticketId).map(view);
 
       return {
         feature: feature ? { id: feature.id, title: feature.title, status: feature.status } : null,
@@ -510,9 +526,9 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
         subtasks: others(children),
         peers: others(peers),
         // "Until merged" or "until done" shows beside each ticket it waits on (BOS-989).
-        waitsOn: others(await byIds(waitIds)).map((r) => ({ ...r, until: edges.find((e) => e.blocked === ticketId && e.blocker === r.id)?.until ?? "done" })),
-        blocks: others(await byIds(blockIds)),
-        mentioned: others(mentioned.filter((r) => !shown.has(r.id))),
+        waitsOn: others(waitRows).map((r) => ({ ...r, until: edges.find((e) => e.blocked === ticketId && e.blocker === r.id)?.until ?? "done" })),
+        blocks: others(blockRows),
+        mentioned: others(mentionedRows),
       };
     },
 
@@ -524,6 +540,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const [d] = await db.select().from(ticketDependencies).where(eq(ticketDependencies.id, id));
       if (!d) throw new WorkError(404, "No such dependency.");
       if (d.blockerDecisionId) throw new WorkError(422, "This ticket waits on a decision. Answer the decision to release it.");
+      const wasWaiting = (await openBlockers(db, d.blockedTicketId)).length > 0;
       await db.delete(ticketDependencies).where(eq(ticketDependencies.id, id));
       // Leave a line in the ticket's history, so it doesn't just start with no sign of why.
       let what = "a ticket";
@@ -541,6 +558,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const [t] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, d.blockedTicketId));
       if (t) await record(db, { companyId: t.companyId, ticketId: d.blockedTicketId, kind: "dependency", summary: `The owner removed the wait on ${what}`, at: new Date() });
       await deps.release(d.blockedTicketId);
+      if (wasWaiting) await deps.unlinked(d.blockedTicketId);
     },
 
     /** Open tickets of a company, for pickers. */

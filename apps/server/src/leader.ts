@@ -16,6 +16,7 @@
 // can only take the lock once Postgres ends this session, and that ends our socket, which steps down here at once.
 import { performance } from "node:perf_hooks";
 import { Client } from "pg";
+import type { Queryable } from "./services/moved-away.js";
 
 /** Advisory-lock key for "this server is in charge". The migrate lock is the next number (db/migrate-lib.ts). */
 export const LEADER_LOCK_KEY = 5_141_440_001;
@@ -25,6 +26,8 @@ export type Role = "leader" | "standby" | "single";
 export type Leader = {
   role(): Role;
   isLeader(): boolean;
+  /** Why this server is refusing to contest the lock (BOS-4041: "moved away"), or null. Shown on /api/health and /api/ready. */
+  standbyReason(): string | null;
   /** Callbacks run when this server becomes, or stops being, the leader. Register before start(). */
   onPromote(cb: () => void | Promise<void>): void;
   onDemote(cb: () => void | Promise<void>): void;
@@ -52,6 +55,12 @@ export type LeaderOptions = {
   queryTimeoutMs?: number;
   /** Heartbeats in a row without a reply before stepping down (BOSSMAN_LEADER_MISSES, default 2; 1 = the old behaviour). */
   maxMisses?: number;
+  /**
+   * BOS-4041: asked on the lock connection before every attempt on the lock (so also for SIGUSR2). A reason means
+   * "do not contest": the server stays standby and says why. null, or a throw, means go ahead: a broken check must
+   * never stop a healthy server from leading.
+   */
+  refuse?: (c: Queryable) => Promise<string | null>;
   log?: (message: string) => void;
 };
 
@@ -133,6 +142,12 @@ export function createLeader(opts: LeaderOptions = {}): Leader {
   // true while a demotion finishes: the connection still holds the lock (advisory locks are re-entrant per session), so no re-acquiring yet.
   let stepping = false;
   let lastErr = "";
+  // BOS-4041: set while refuse() says this server must not contest the lock.
+  let refusal: string | null = null;
+  let lastRefuseErr = "";
+  // true once a server that does not contest (BOSSMAN_ROLE=standby, SIGUSR1) has read the mark without a failure and has nothing to keep watching.
+  let standbyChecked = false;
+  let lastRefuseFailed = false;
   // The heartbeat still waiting for its reply, and how many heartbeats in a row have had none.
   let beat: Promise<unknown> | null = null;
   let beatSince = 0;
@@ -199,6 +214,38 @@ export function createLeader(opts: LeaderOptions = {}): Leader {
     }
   };
 
+  /** BOS-4041: true when refuse() gives a reason (logged once per reason). A failing check counts as "not refused". */
+  const refused = async (c: Client) => {
+    if (!opts.refuse) return false;
+    let why: string | null = null;
+    try {
+      why = await query("moved-away check", opts.refuse(c));
+    } catch (err) {
+      const m = (err as Error).message;
+      if (m !== lastRefuseErr) log(`LEADER: could not read the moved-away mark (${m}); ${refusal ? "keeping the earlier answer: staying standby" : contesting ? "contesting the lock as usual" : "staying standby as configured"}`);
+      lastRefuseErr = m;
+      lastRefuseFailed = true;
+      // A check that got no reply may sit on a dead connection: drop it so the next attempt reconnects (the earlier answer stays).
+      if (err instanceof QueryTimeout) await drop();
+      // A copy already known to be moved away stays out on a blip; one that never read a mark leads as before.
+      return refusal !== null;
+    }
+    lastRefuseFailed = false;
+    lastRefuseErr = "";
+    if (why !== refusal) {
+      log(why ? `LEADER: *** this server stays STANDBY and does not contest the lock: ${why} ***` : contesting ? "LEADER: the moved-away mark is gone; contesting the lock" : "LEADER: the moved-away mark is gone");
+      refusal = why;
+    }
+    return why !== null;
+  };
+
+  /** The connection to the lock went away. A leader steps down; a server that is not leading just forgets it, so the next attempt reconnects. */
+  const connectionLost = (c: Client, why: string) => {
+    if (client !== c) return;
+    if (held) void stepDown(why);
+    else if (!stepping) void drop();
+  };
+
   const attempt = async () => {
     if (stopped || single || stepping) return;
     try {
@@ -206,9 +253,24 @@ export function createLeader(opts: LeaderOptions = {}): Leader {
         if (!(await heartbeat())) await stepDown(`no heartbeat reply ${maxMisses} time(s) in a row`);
         return;
       }
-      if (!contesting) return;
-      client ??= await connect();
-      const r = await query("lock attempt", client.query<{ ok: boolean }>("select pg_try_advisory_lock($1) as ok", [LEADER_LOCK_KEY]));
+      if (!contesting) {
+        // A server told not to contest still reads the mark once (and keeps reading while it is marked), so its log,
+        // /api/health and Settings say "moved away" and not "another copy is in charge". An unmarked live standby
+        // holds no connection afterwards: nothing idles in Postgres.
+        if (!opts.refuse || (standbyChecked && refusal === null)) return;
+        const sc = (client ??= await connect());
+        await refused(sc);
+        if (refusal === null && !lastRefuseFailed) {
+          standbyChecked = true;
+          await drop();
+        }
+        return;
+      }
+      standbyChecked = false;
+      const c = (client ??= await connect());
+      if (await refused(c)) return;
+      if (client !== c) return; // dropped while checking (a dead connection); try again on the next tick
+      const r = await query("lock attempt", c.query<{ ok: boolean }>("select pg_try_advisory_lock($1) as ok", [LEADER_LOCK_KEY]));
       if (!r.rows[0]?.ok) return;
       held = true;
       log("LEADER: *** this server is now the LEADER (holds the lock) ***");
@@ -229,12 +291,8 @@ export function createLeader(opts: LeaderOptions = {}): Leader {
     // Every query here goes through query() instead.
     const c = new Client({ connectionString: opts.url, keepAlive: true, keepAliveInitialDelayMillis: 5000, connectionTimeoutMillis: queryTimeoutMs });
     // An idle connection that dies emits "error" (or just "end"); step down now rather than at the next heartbeat.
-    c.on("error", (err) => {
-      if (client === c) void stepDown(`lost the lock connection: ${err.message}`);
-    });
-    c.on("end", () => {
-      if (client === c) void stepDown("lost the lock connection: it closed");
-    });
+    c.on("error", (err) => connectionLost(c, `lost the lock connection: ${err.message}`));
+    c.on("end", () => connectionLost(c, "lost the lock connection: it closed"));
     try {
       await c.connect();
       // If this process dies without closing (crash, power cut, network drop), Postgres would keep the session, and
@@ -262,6 +320,7 @@ export function createLeader(opts: LeaderOptions = {}): Leader {
   return {
     role: () => (single ? "single" : held ? "leader" : "standby"),
     isLeader: () => held,
+    standbyReason: () => (held ? null : refusal),
     onPromote: (cb) => void promoted.push(cb),
     onDemote: (cb) => void demoted.push(cb),
     async start() {

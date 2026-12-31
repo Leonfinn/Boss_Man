@@ -2,11 +2,12 @@
 // The server holds the key; Docker is reached only from here, with a spec the launcher builds.
 import { timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmod, lstat, readdir, rm } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { DockerError, type ContainerSummary, type Docker } from "./docker.js";
-import { clearPackFault, ensurePackResult, readPackFault, writePackFault, type PackFault } from "./claude-pack.js";
-import { COMPANY_LABEL, companyDir, containerName, containerSpec, guardImageOf, LABEL, legacyActive, legacyOwn, listLabel, previousRunnerImage, runnerImageOf, MOUNTS, netguardDir, netguardName, netguardSpec, NETGUARD_LABEL, otherInstall, ownEntry, NETGUARD_UNAVAILABLE_EXIT, MAX_AGENTS, parseAllow, parseTrusted, planChecks, planMemory, SLUG, STACK_LABEL, tokenFile, withActual, type CompanyNeed, type HostContainer, type LauncherConfig } from "./spec.js";
+import { clearPackFault, clearPackInstalled, clearPackRetryState, ensurePackResult, markPackInstalled, packContainerName, packInstallInFlight, packNextRetry, readPackFault, readPackInstalled, readPackRetryState, writePackFault, writePackRetryState, type PackFault, type PackResult } from "./claude-pack.js";
+import { COMPANY_LABEL, companyDir, containerName, containerSpec, guardImageOf, LABEL, legacyActive, legacyOwn, listLabel, previousRunnerImage, runnerImageOf, MOUNTS, netguardDir, netguardName, netguardSpec, NETGUARD_LABEL, otherInstall, ownEntry, ownServerOrDb, NETGUARD_UNAVAILABLE_EXIT, MAX_AGENTS, parseAllow, parseTrusted, planChecks, planMemory, SLUG, STACK_LABEL, tokenFile, withActual, type CompanyNeed, type HostContainer, type LauncherConfig } from "./spec.js";
 
 /** The Claude pack installer's label (claude-pack.ts packInstallerSpec). */
 const PACK_LABEL = "boss-man.claude-pack";
@@ -45,7 +46,7 @@ export class LauncherError extends Error {
 }
 
 /** `current` is true when the container runs the image `boss-man-runner:current` points at now. */
-export type RunnerStatus = { slug: string; state: string; status: string; image: string; current: boolean; guard: GuardStatus; guardReason?: string; guardSince?: string; /** BOS-3777: the Claude Code install failed the last time this runner was made; absent when it worked. */ packFault?: PackFault };
+export type RunnerStatus = { slug: string; state: string; status: string; image: string; current: boolean; guard: GuardStatus; guardReason?: string; guardSince?: string; /** BOS-3777: the Claude Code install failed the last time this runner was made; absent when it worked. */ packFault?: PackFault; /** BOS-5077: an install (automatic retry or Try again) is running beside the runner right now. */ packInstalling?: boolean; /** BOS-5077 (review): the last install on this stack succeeded (a ready pack is on the shared volume). */ packInstalled?: boolean };
 /**
  * "on": the guard container is running and newer than the runner; "off": turned off by BOSSMAN_NETGUARD=off; "unavailable": this
  * host can't load the rules (BOSSMAN_NETGUARD=auto lets the runner go without); "down": the guard is missing, stopped, unhealthy or
@@ -68,6 +69,41 @@ async function removeSettled(docker: Docker, id: string) {
   await docker.remove(id);
 }
 
+/**
+ * BOS-3869: bytes of the files under a folder (0 when it isn't there), making every directory writable while walking so a
+ * read-only folder left by a package cache doesn't stop removal. Symlinks are counted as links, never followed. Async so a
+ * large folder doesn't block the launcher's answers for other companies.
+ */
+async function folderBytesAndMakeWritable(dir: string): Promise<number> {
+  let st;
+  try {
+    st = await lstat(dir);
+  } catch {
+    return 0;
+  }
+  if (!st.isDirectory()) return st.size;
+  // A directory may itself be read-only (0555): add the owner's rwx before listing and before removing its entries.
+  if ((st.mode & 0o700) !== 0o700) await chmod(dir, (st.mode & 0o777) | 0o700).catch(() => undefined);
+  let entries;
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  let total = 0;
+  for (const e of entries) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) total += await folderBytesAndMakeWritable(p);
+    else
+      try {
+        total += (await lstat(p)).size;
+      } catch {
+        /* gone meanwhile */
+      }
+  }
+  return total;
+}
+
 /** The guard didn't come up. `hostCannot`: it said so itself (exit code 3), so retrying won't help. */
 class GuardUnavailable extends Error {
   constructor(
@@ -88,6 +124,18 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     return c;
   }
 
+  /**
+   * BOS-5077: the image the slug's runner was made from (a rollback leaves it on the previous image), so a retry
+   * installs the pack that runner needs. Unset when the runner isn't there yet: the current image is used then.
+   */
+  async function runnerImageFor(slug: string): Promise<string | undefined> {
+    const c = await ours(slug).catch(() => null);
+    // The running container's image ID, not the tag: if the tag has moved since it was made, the retry must install the
+    // pack this runner actually expects.
+    const image = c?.Image ?? c?.Config.Image;
+    return typeof image === "string" && image ? image : undefined;
+  }
+
   /** The slug's network guard, if there is one; a container of that name that isn't ours is refused. */
   async function guardOf(slug: string) {
     const g = await docker.inspect(netguardName(slug, cfg.stack));
@@ -101,15 +149,21 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
   const chains = new Map<string, Promise<unknown>>();
   /** BOS-1227: how many locked jobs (a runner put, restart, recreate or guard start) are queued or running; the updater reads it through GET /busy. */
   let inFlight = 0;
-  function locked<T>(slug: string, work: () => Promise<T>): Promise<T> {
+  /** Counts work as launcher-busy without taking a company lock, so a long install keeps /busy true without blocking guard repair. */
+  async function countBusy<T>(work: () => Promise<T>): Promise<T> {
     inFlight++;
-    const counted = async () => {
-      try {
-        return await work();
-      } finally {
-        inFlight--;
-      }
-    };
+    try {
+      return await work();
+    } finally {
+      inFlight--;
+    }
+  }
+  /**
+   * Never hold this across a long job such as a download or install: network guard repair, Stop and Restart wait behind it,
+   * and the repair stops for every company.
+   */
+  function locked<T>(slug: string, work: () => Promise<T>): Promise<T> {
+    const counted = () => countBusy(work);
     const run = (chains.get(slug) ?? Promise.resolve()).then(counted, counted);
     const tail = run.catch(() => undefined);
     chains.set(slug, tail);
@@ -270,7 +324,8 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
   // Infra review: this launcher's own guards (counted per runner in planMemory) and Claude pack installers (one-shot, gone within
   // minutes) are left out, so making a runner doesn't move every runner's planned size and start another drain.
   const ownHelper = (c: ContainerSummary) => !otherInstall(c.Labels, cfg) && SLUG.test(c.Labels?.[COMPANY_LABEL] ?? "") && (c.Labels?.[NETGUARD_LABEL] === "1" || c.Labels?.[PACK_LABEL] === "1") && (cfg.stack ? c.Labels?.[STACK_LABEL] === cfg.stack : !c.Labels?.[STACK_LABEL]);
-  async function hostContainers(): Promise<HostContainer[]> {
+  /** `withUse` (BOS-4103): also read what this install's server and database use now, for GET /checks (not for making a runner). */
+  async function hostContainers(withUse = false): Promise<HostContainer[]> {
     if (!docker.listRunning) return [];
     const own = new Set(mineOf(await docker.list(listLabel(cfg.stack))).map((c) => c.Id));
     const out: HostContainer[] = [];
@@ -281,13 +336,18 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
       // BOS-4106: another stack's (or another install's) Boss Man runner is counted idle, not at its limit (planMemory).
       const l = c.Labels ?? {};
       const runner = l[LABEL] === "1" && SLUG.test(l[COMPANY_LABEL] ?? "") && l[NETGUARD_LABEL] !== "1" && l[PACK_LABEL] !== "1";
-      out.push({ name: (c.Names[0] ?? c.Id).replace(/^\//, ""), memoryBytes: info.HostConfig?.Memory ?? 0, ...(runner ? { runner: true } : {}) });
+      // BOS-4103: this install's own server and database are what the host reserve is kept for (planMemory lists, never subtracts them).
+      const reserved = !runner && ownServerOrDb(l, cfg);
+      const limit = info.HostConfig?.Memory ?? 0;
+      // A reading that fails or takes over 5 s is left out: the warning then waits for the next one, and nothing else is held up.
+      const use = withUse && reserved && limit > 0 && docker.memoryUse ? await Promise.race([docker.memoryUse(c.Id), new Promise<null>((r) => setTimeout(() => r(null), 5000).unref())]).catch(() => null) : null;
+      out.push({ name: (c.Names[0] ?? c.Id).replace(/^\//, ""), memoryBytes: limit, ...(runner ? { runner: true } : {}), ...(reserved ? { reserved: true } : {}), ...(use ? { usedBytes: use.usedBytes } : {}) });
     }
     return out;
   }
 
   /** BOS-4032: every company this launcher keeps a runner for (plus `extra`, one being made now), sized together against the host. */
-  async function sizing(extra?: string) {
+  async function sizing(extra?: string, withUse = false) {
     // The same companies as wanted(): a runner of ours exists, or a token file is left (the self-heal makes it again).
     const slugs = new Set(mineOf(await docker.list(listLabel(cfg.stack))).map((c) => c.Labels[COMPANY_LABEL]!));
     try {
@@ -298,7 +358,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     if (extra) slugs.add(extra);
     // Adversarial review: a failed listing (a Docker timeout, most likely when memory is short) keeps the last list that worked,
     // so runners aren't sized as if nothing else had a limit and the over-the-machine card can still fire.
-    const others = await hostContainers().then(
+    const others = await hostContainers(withUse).then(
       (list) => (lastOthers = list),
       (err: unknown) => {
         console.error(JSON.stringify({ at: new Date().toISOString(), msg: `couldn't list the host's other containers; runners are sized with ${lastOthers ? "the last list read" : "no other limits"}`, error: String((err as Error)?.message ?? err) }));
@@ -309,21 +369,62 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
   }
   let lastOthers: HostContainer[] | undefined;
 
+  /** BOS-5077: companies with a runner token (the ones whose fault files and retries this launcher keeps). */
+  function packCompanySlugs(): string[] {
+    try {
+      return readdirSync(path.join(cfg.dataRoot, "companies")).filter((d) => SLUG.test(d) && existsSync(tokenFile(cfg, d)));
+    } catch {
+      return [];
+    }
+  }
+  // The same install promise is shared by companies that start together, so its result object is recorded once.
+  const recordedPackResults = new WeakSet<object>();
+  /**
+   * BOS-5077: remembers an install's outcome for every company on this host (the pack volume is shared), and moves the
+   * automatic retry on: a failed attempt schedules the next with a growing gap up to the limit; a working install clears
+   * every fault and the retry state. A manual try (Reconnect runner or Try again) starts the count again.
+   */
+  function recordPackOutcome(slug: string, pack: PackResult, opts: { reset?: boolean } = {}) {
+    if (recordedPackResults.has(pack)) return;
+    recordedPackResults.add(pack);
+    // Each save stands alone: one that fails must not lose the others (the reason the owner sees comes first).
+    const save = (write: () => void) => {
+      try {
+        write();
+      } catch (err) {
+        console.error(JSON.stringify({ at: new Date().toISOString(), msg: `couldn't note the Claude Code install result for ${slug}: ${String((err as Error)?.message ?? err)}`, slug }));
+      }
+    };
+    const slugs = [...new Set([slug, ...packCompanySlugs()])].filter((s) => SLUG.test(s) && existsSync(tokenFile(cfg, s)));
+    if (pack.ok) {
+      for (const s of slugs) save(() => clearPackFault(companyDir(cfg, s)));
+      save(() => clearPackRetryState(cfg.dataRoot));
+      save(() => markPackInstalled(cfg.dataRoot));
+      return;
+    }
+    const now = new Date();
+    const prev = opts.reset ? null : readPackRetryState(cfg.dataRoot);
+    const attempt = (prev?.attempt ?? 0) + 1;
+    // "The installer couldn't start" is what an image Docker doesn't have looks like (BOS-5082); trying the same
+    // command again cannot change it, so it counts as given up at once. A working install or Try again clears it.
+    const next = pack.kind === "installer" ? null : packNextRetry(attempt, now);
+    const fault = { reason: pack.reason, kind: pack.kind, attempt, ...(next ? { nextTryAt: next.toISOString() } : { gaveUp: true }) };
+    for (const s of slugs) save(() => writePackFault(companyDir(cfg, s), fault, now));
+    save(() => writePackRetryState(cfg.dataRoot, { attempt, nextTryAt: (next ?? now).toISOString(), ...(next ? {} : { gaveUp: true }) }));
+    save(() => clearPackInstalled(cfg.dataRoot));
+  }
+  let packRetrying = false;
+
   async function create(slug: string, image?: string) {
     // Every bind source must exist first: Docker would make a missing one owned by root, which the runner can't write.
     for (const [sub] of MOUNTS) mkdirSync(path.join(companyDir(cfg, slug), sub), { recursive: true, mode: 0o700 });
     if (!existsSync(path.join(netguardDir(cfg, slug), "allow"))) writeAllow(slug, []);
     // The Claude pack (DR-050): install it into the shared named volume before the runner starts. It never
     // blocks the runner: a failure means Claude is absent on this runner, and OpenCode and Codex keep working.
-    const pack = await ensurePackResult(docker, cfg, slug, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg, slug })));
+    const pack = await ensurePackResult(docker, cfg, slug, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg, slug })), image);
     if (!pack.ok) console.error(JSON.stringify({ at: new Date().toISOString(), msg: `Claude Code will be absent on ${slug}'s runner until its pack can install`, slug }));
     // BOS-3777: remembered for the runner list (the server reads it for Settings → Server and runner); gone once an install works.
-    try {
-      if (pack.ok) clearPackFault(companyDir(cfg, slug));
-      else writePackFault(companyDir(cfg, slug), pack.reason);
-    } catch (err) {
-      console.error(JSON.stringify({ at: new Date().toISOString(), msg: `couldn't note the Claude Code install result for ${slug}: ${String((err as Error)?.message ?? err)}`, slug }));
-    }
+    recordPackOutcome(slug, pack, { reset: true });
     await retireLegacy(slug);
     const old = await ours(slug);
     if (old) await removeSettled(docker, old.Id);
@@ -344,6 +445,75 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     }
     await guardThenRelease(slug, id);
     return id;
+  }
+
+  type PurgeResult = { slug: string; removed: boolean; guardRemoved: boolean; freedBytes: number };
+  // BOS-3869: one purge per slug at a time; a repeat POST joins the running one, and GET .../purge reports how it is going,
+  // so the server can wait past one request timeout instead of treating a large folder still being removed as a failure.
+  const purgeJobs = new Map<string, { promise: Promise<PurgeResult>; done?: PurgeResult; error?: string }>();
+  // Slugs purged in this process: a late allow-list push must not make their netguard folder again. Cleared when a runner
+  // is put for the slug (a new company may be given the same slug after the old one is gone).
+  const purgedSlugs = new Set<string>();
+
+  function purgeStatus(slug: string) {
+    const j = purgeJobs.get(slug);
+    if (!j) return { state: "idle" as const };
+    if (j.done) return { state: "done" as const, ...j.done };
+    if (j.error !== undefined) return { state: "failed" as const, error: j.error };
+    return { state: "running" as const };
+  }
+
+  function startPurge(slug: string): Promise<PurgeResult> {
+    const existing = purgeJobs.get(slug);
+    if (existing && !existing.done && existing.error === undefined) return existing.promise;
+    const job: { promise: Promise<PurgeResult>; done?: PurgeResult; error?: string } = { promise: Promise.resolve({ slug, removed: false, guardRemoved: false, freedBytes: 0 }) };
+    // BOS-3869: the 10-minute clean-up starts when the job ends, not when it starts, so a longer purge is not forgotten
+    // and run again (and reported as 0 bytes freed).
+    const scheduleCleanup = () => {
+      const timer = setTimeout(() => {
+        if (purgeJobs.get(slug) === job) purgeJobs.delete(slug);
+      }, 10 * 60_000);
+      timer.unref?.();
+    };
+    job.promise = locked(slug, async (): Promise<PurgeResult> => {
+      await retireLegacy(slug);
+      const c = await ours(slug);
+      const g = await guardOf(slug);
+      if (g) await docker.remove(g.Id);
+      if (c) await removeSettled(docker, c.Id);
+      const p = await docker.inspect(packContainerName(slug, cfg.stack));
+      const pl = p?.Config.Labels ?? {};
+      if (p && pl["boss-man.claude-pack"] === "1" && pl[COMPANY_LABEL] === slug && !otherInstall(pl, cfg)) await docker.remove(p.Id);
+      healing.delete(slug);
+      noRetry.delete(slug);
+      trouble.delete(slug);
+      purgedSlugs.add(slug);
+      const dir = companyDir(cfg, slug);
+      const freedBytes = await folderBytesAndMakeWritable(dir);
+      await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+      let left = false;
+      try {
+        await lstat(dir);
+        left = true;
+      } catch {
+        /* gone, as wanted */
+      }
+      if (left) throw new Error(`The company's folder ${slug} couldn't be removed.`);
+      return { slug, removed: !!c, guardRemoved: !!g, freedBytes };
+    }).then(
+      (r) => {
+        job.done = r;
+        scheduleCleanup();
+        return r;
+      },
+      (e: unknown) => {
+        job.error = String((e as Error)?.message ?? e);
+        scheduleCleanup();
+        throw e;
+      },
+    );
+    purgeJobs.set(slug, job);
+    return job.promise;
   }
 
   return {
@@ -395,7 +565,7 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
     // host's memory is shared out. With no per-company list from the server (an older one) every runner has the same plan, and the
     // top-level size is that plan's, so an older server's "every runner on lc.memoryBytes" comparison still settles.
     async checks() {
-      const { budget, sizes } = await sizing();
+      const { budget, sizes } = await sizing(undefined, true);
       let plan = planChecks(cfg);
       const common = Object.values(sizes)[0];
       if (!cfg.companies && common) plan = { ...plan, memoryBytes: common.memoryBytes, slots: common.slots, why: common.why };
@@ -410,11 +580,14 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
         runners.push({ slug: r.slug, slots, memoryBytes: c.HostConfig?.Memory ?? 0, ...(s ? { plannedBytes: s.memoryBytes, plannedSlots: s.slots, why: s.why, ...(s.neededBytes !== undefined ? { neededBytes: s.neededBytes } : {}) } : {}) });
       }
       // Infra review: `over` also from what the runners were really made with, so runners still on an old, larger limit count.
-      return { ...plan, runners, budget: budget ? withActual(budget, sizes, actual) : budget, ...(cfg.companies ? { companies: cfg.companies } : {}) };
+      // BOS-5070: whether this Docker can apply a memory limit at all (some kernels have memory limits turned off).
+      const info = await docker.hostInfo().catch(() => null);
+      return { ...plan, runners, budget: budget ? withActual(budget, sizes, actual) : budget, ...(cfg.companies ? { companies: cfg.companies } : {}), memoryLimitSupported: typeof info?.memoryLimit === "boolean" ? info.memoryLimit : null };
     },
 
     /** Writes the token, then creates (or recreates) and starts the runner. Data folders are kept. */
     put: (slug: string, token: string, allow?: string[], trusted: Set<string> = new Set()) => locked(slug, async () => {
+      purgedSlugs.delete(slug);
       mkdirSync(companyDir(cfg, slug), { recursive: true, mode: 0o700 });
       // Written beside the target and renamed, so a runner never reads half a token.
       const tmp = `${tokenFile(cfg, slug)}.tmp`;
@@ -430,6 +603,8 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
 
     /** Replaces the company's tool-server allow list (host:port); no restart, the guard re-reads it. */
     setAllow: (slug: string, allow: string[], trusted: Set<string> = new Set()) => locked(slug, async () => {
+      // A push that arrives behind a purge must not make the deleted company's folder again; a later put clears the mark.
+      if (purgedSlugs.has(slug)) return { slug, allow: parseAllow(allow) };
       writeAllow(slug, parseAllow(allow), trusted);
       return { slug, allow: parseAllow(allow) };
     }),
@@ -467,14 +642,30 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
       trouble.delete(slug);
       rmSync(tokenFile(cfg, slug), { force: true });
       clearPackFault(companyDir(cfg, slug));
+      if (!packCompanySlugs().some((s) => readPackFault(companyDir(cfg, s)))) clearPackRetryState(cfg.dataRoot);
       return { slug, removed: !!c };
     }),
+
+    /**
+     * BOS-3869: the company is being deleted. Everything `remove` does, then its one-shot Claude installer if one was left, then
+     * its whole folder (workspaces, runner data, sessions, guard rules, token). Containers are found by the launcher's own names
+     * and labels (the same ownership checks as `remove`), never by a host path, so this works the same on any Docker host.
+     * Nothing else is the company's: runners share the stack network, and the only named volume (the Claude pack) is shared.
+     * Safe to repeat: a missing container or folder is not an error. A file that can't be removed throws, so the server's
+     * delete stops and says so rather than leaving disk used with no one knowing.
+     */
+    purge: (slug: string) => startPurge(slug),
+    purgeStatus: (slug: string) => purgeStatus(slug),
 
     async list(): Promise<RunnerStatus[]> {
       const all = await docker.list(listLabel(cfg.stack));
       const current = await docker.imageId(runnerImageOf(cfg));
       // BOS-2904: a runner stamped with another install's label is never ours, whatever its name.
       const mine = mineOf(all);
+      // BOS-5077: whether an install is running beside the runner now (automatic retry or Try again); the screens use it
+      // for the "Installing Claude Code" state instead of showing an old fault as if it were still waiting.
+      const packInstalling = packInstallInFlight(cfg.stack);
+      const packInstalled = readPackInstalled(cfg.dataRoot);
       return Promise.all(
         mine.map(async (c) => {
           const slug = c.Labels[COMPANY_LABEL]!;
@@ -483,9 +674,48 @@ export function launcher(cfg: LauncherConfig, docker: Docker) {
           // DR-007: a guard being started again, or one that didn't come back, is named as such; the owner sees why.
           const t = read === "off" || read === "unavailable" || read === "on" ? undefined : trouble.get(slug);
           const packFault = readPackFault(companyDir(cfg, slug));
-          return { slug, state: c.State, status: c.Status, image: c.Image, current: !!current && c.ImageID === current, guard: t ? t.state : read, ...(t ? { guardReason: t.reason, guardSince: new Date(t.since).toISOString() } : {}), ...(packFault ? { packFault } : {}) };
+          return { slug, state: c.State, status: c.Status, image: c.Image, current: !!current && c.ImageID === current, guard: t ? t.state : read, ...(t ? { guardReason: t.reason, guardSince: new Date(t.since).toISOString() } : {}), ...(packFault ? { packFault } : {}), ...(packInstalling ? { packInstalling: true } : {}), ...(packInstalled ? { packInstalled: true } : {}) };
         }),
       );
+    },
+
+    /**
+     * BOS-5077: retries a failed Claude Code install by itself when its gap has passed, up to the limit in
+     * `PACK_RETRY_GAPS_MS`. The one-shot installer runs beside the running runner and never recreates it, so
+     * running work is not disturbed; a runner whose pack at first failed picks the pack up when a run starts.
+     * Returns whether an attempt was made. Runs on the launcher's 5 s timer and resumes after a launcher restart
+     * from the retry state kept under the data folder.
+     */
+    async retryPackInstalls(nowMs = Date.now()) {
+      if (packRetrying || packInstallInFlight(cfg.stack)) return false;
+      const state = readPackRetryState(cfg.dataRoot);
+      if (!state || state.gaveUp || nowMs < Date.parse(state.nextTryAt)) return false;
+      const slugs = packCompanySlugs();
+      const slug = slugs.find((s) => readPackFault(companyDir(cfg, s))) ?? slugs[0];
+      if (!slug) return false;
+      packRetrying = true;
+      try {
+        // The installer runs outside the company lock: a slow download must not block guard repair, Stop or Restart.
+        const image = await runnerImageFor(slug);
+        const result = await countBusy(() => ensurePackResult(docker, cfg, slug, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg: `Claude Code install retry (attempt ${state.attempt + 1}): ${msg}`, slug })), image));
+        if (!result.ok) console.error(JSON.stringify({ at: new Date().toISOString(), msg: `Claude Code will be absent on ${slug}'s runner until its pack can install (retry failed: ${result.reason})`, slug }));
+        recordPackOutcome(slug, result);
+        return true;
+      } finally {
+        packRetrying = false;
+      }
+    },
+
+    /** BOS-5077: the "Try again" button: runs the installer now, beside the runner, and restarts the automatic retries on failure. */
+    retryPack: async (slug: string) => {
+      if (!existsSync(tokenFile(cfg, slug)) && !(await ours(slug))) throw new LauncherError(404, "There's no runner for that company.");
+      // Outside the company lock, like the automatic retry: guard repair and Stop must not wait on an install.
+      const image = await runnerImageFor(slug);
+      const result = await countBusy(() => ensurePackResult(docker, cfg, slug, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg, slug })), image));
+      recordPackOutcome(slug, result, { reset: true });
+      if (result.ok) return { ok: true as const };
+      const state = readPackRetryState(cfg.dataRoot);
+      return { ok: false as const, reason: result.reason, kind: result.kind, ...(state ? { attempt: state.attempt, ...(state.gaveUp ? { gaveUp: true } : { nextTryAt: state.nextTryAt }) } : {}) };
     },
 
     /**
@@ -748,17 +978,30 @@ export function launcherServer(api: Api, key: Buffer, log: Log = (e) => console.
         if (req.method !== "GET") throw new LauncherError(405, "Only GET here.");
         return send(200, await api.wanted());
       }
-      const m = /^\/runners\/([^/]+)(\/restart|\/recreate|\/previous|\/allow)?$/.exec(url.pathname);
+      const m = /^\/runners\/([^/]+)(\/restart|\/recreate|\/previous|\/allow|\/purge|\/pack\/retry)?$/.exec(url.pathname);
       if (!m) throw new LauncherError(404, "Unknown call.");
       const slug = decodeURIComponent(m[1]!);
       if (!SLUG.test(slug)) throw new LauncherError(400, "Bad company slug.");
       entry.slug = slug;
       const body = await readJson(req);
 
+      if (m[2] === "/pack/retry") {
+        if (req.method !== "POST") throw new LauncherError(405, "Only POST here.");
+        if (body !== undefined && !(typeof body === "object" && body && Object.keys(body).length === 0)) throw new LauncherError(400, "Retrying the Claude Code install takes no body.");
+        return send(200, await api.retryPack(slug));
+      }
       if (m[2] === "/allow") {
         if (req.method !== "PUT") throw new LauncherError(405, "Only PUT here.");
         const { allow, trusted } = allowFrom(body);
         return send(200, await api.setAllow(slug, allow, trusted));
+      }
+      if (m[2] === "/purge") {
+        // BOS-3869: only for a company being deleted; the server calls it from the owner's Delete a company page.
+        // GET reports how the purge is going (running, done or failed), so a long one isn't mistaken for a failure.
+        if (req.method === "GET") return send(200, api.purgeStatus(slug));
+        if (req.method !== "POST") throw new LauncherError(405, "Only GET or POST here.");
+        if (body !== undefined && !(typeof body === "object" && body && Object.keys(body).length === 0)) throw new LauncherError(400, "Purge takes no body.");
+        return send(200, await api.purge(slug));
       }
       if (m[2]) {
         if (req.method !== "POST") throw new LauncherError(405, "Only POST here.");

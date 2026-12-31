@@ -159,16 +159,22 @@ export type CheckStage = {
   skipped?: true;
 };
 export const MAX_CHECK_STAGES = 60;
+/** BOS-4026: one file's report-only squeeze result (scripts/check-quick.sh), read from SQUEEZE lines as they stream. */
+export type CheckSqueezeResult = "pass" | "failed" | "no_answer" | "error";
+export type CheckSqueeze = { file: string; result: CheckSqueezeResult };
+export const MAX_CHECK_SQUEEZE = 20;
 
 /**
- * Reads a check's per-step times from its output, for a record kept even when the check passes. A full check prints
- * "check-all: step NAME took Ns" (exact). check-quick prints "PASS  label" / "FAIL  label" per step with no time, so its
- * seconds are the gap since the previous step line (or since the slot was taken). The runner slot wait and the squeeze
- * are stages too ("runner slot wait", "squeeze report"; BOS-3814). `full` is true once any check-all step
- * line was seen, i.e. the full check ran after the quick one. Feed it chunks with a clock reading; it keeps no log text.
+ * Reads a check's per-step times and per-file squeeze results from its output, for a record kept even when the check
+ * passes. A full check prints "check-all: step NAME took Ns" (exact). check-quick prints "PASS  label" / "FAIL  label"
+ * per step with no time, so its seconds are the gap since the previous step line (or since the slot was taken). The
+ * runner slot wait and the squeeze are stages too ("runner slot wait", "squeeze report"; BOS-3814). `full` is true
+ * once any check-all step line was seen, i.e. the full check ran after the quick one. Feed it chunks with a clock
+ * reading; it keeps no log text.
  */
 export function createStageTracker(startMs: number) {
   const stages: CheckStage[] = [];
+  const squeeze: CheckSqueeze[] = [];
   let full = false;
   let mark = startMs;
   let partial = "";
@@ -177,6 +183,10 @@ export function createStageTracker(startMs: number) {
   let pendingFiles: number | null = null;
   const add = (name: string, seconds: number, extra: { files?: number; skipped?: true } = {}) => {
     if (stages.length < MAX_CHECK_STAGES) stages.push({ name: name.slice(0, 60), seconds, ...extra });
+  };
+  const addSqueeze = (file: string, result: CheckSqueezeResult) => {
+    const clean = file.trim().slice(0, 200);
+    if (clean && squeeze.length < MAX_CHECK_SQUEEZE) squeeze.push({ file: clean, result });
   };
   const line = (l: string, nowMs: number) => {
     const filesLine = /^check-quick: test files (\d+)\s*$/.exec(l);
@@ -208,13 +218,26 @@ export function createStageTracker(startMs: number) {
       mark = nowMs;
       return;
     }
+    if (l.startsWith("SQUEEZE  ")) {
+      // BOS-4026: record each squeezed file's outcome so the squeeze report can be counted over 14 days (BOS-2506).
+      // Non-file summary lines ("skipped: N files...", "N more changed test file(s)...") do not match and are ignored;
+      // mark is untouched so "squeeze report" still measures the whole squeeze step.
+      const m = /^SQUEEZE  (pass|FAILED|no answer|could not run)(?: [^:]*)?: (.+)$/.exec(l);
+      if (m) {
+        const result: CheckSqueezeResult = m[1] === "pass" ? "pass" : m[1] === "FAILED" ? "failed" : m[1] === "no answer" ? "no_answer" : "error";
+        addSqueeze(m[2]!, result);
+      }
+      return;
+    }
     if (l.startsWith("check-quick: squeeze (report only)")) {
       // BOS-3814: the report-only squeeze (BOS-2484) prints no PASS line, only this closing one after its runs.
       add("squeeze report", Math.max(0, Math.round((nowMs - mark) / 1000)));
       mark = nowMs;
       return;
     }
-    const quick = /^(PASS|FAIL)  (.{1,80}?)(?: \(exit \d+\))?\s*$/.exec(l);
+    // BOS-4517: no cap on the label. check-quick's "PASS  shell tests (N: file file ...)" is 113 to 600+ characters, and an 80-character
+    // cap dropped it, so the shell tests' minutes were billed to the next stage (squeeze report). add() cuts the stored name to 60.
+    const quick = /^(PASS|FAIL)  (.+?)(?: \(exit \d+\))?\s*$/.exec(l);
     if (quick) {
       add(quick[2]!, Math.max(0, Math.round((nowMs - mark) / 1000)), pendingFiles === null ? {} : { files: pendingFiles });
       pendingFiles = null;
@@ -224,9 +247,11 @@ export function createStageTracker(startMs: number) {
   return {
     feed(chunk: string, nowMs: number) {
       const parts = (partial + chunk).split("\n");
-      partial = (parts.pop() ?? "").slice(-300);
+      // BOS-4517: keep the start of an unfinished line (the "PASS  " marker is there), not its end, so a long shell-tests label split
+      // across two chunks is still read.
+      partial = (parts.pop() ?? "").slice(0, 2000);
       for (const p of parts) line(p.replace(/\r$/, "").replace(/\u001b\[[0-9;]*m/g, ""), nowMs);
     },
-    result: () => ({ stages: [...stages], full }),
+    result: () => ({ stages: [...stages], full, squeeze: [...squeeze] }),
   };
 }

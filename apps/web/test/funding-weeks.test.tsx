@@ -49,7 +49,7 @@ describe("Who used it fold on a funding card", () => {
     };
     stub([], who);
     render(<FundingCards />);
-    expect(await screen.findByText("Who used it, last 7 days")).toBeTruthy();
+    expect(await screen.findByText("Who used it")).toBeTruthy(); // BOS-4144: the label alone, the meta is "· last 7 days".
     expect(screen.getByText("Zippy")).toBeTruthy();
     expect(screen.getByText("Everyone else (2)")).toBeTruthy();
     expect(screen.getByText(/engagement work/)).toBeTruthy();

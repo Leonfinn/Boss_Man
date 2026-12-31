@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { OWNER_SECTIONS } from "@boss-man/shared";
 import { checkAsk } from "../src/services/decisions.js";
 import { hasWalkingSettingsPath, walkingMenuRoot } from "../src/services/owner-screens.js";
 import { THIS_HOST_POINTER, lintOwnerSteps } from "../src/services/steps.js";
@@ -209,6 +210,117 @@ describe("R8: a path part must exist (BOS-1649)", () => {
 
   it("does not hold a menu item without a page list to unknown words", () => {
     expect(r8(["Open Dashboard → Overview."])).toEqual([]);
+  });
+});
+
+// BOS-3680: on 5 Dec a card sent the owner to "Projects → Edit settings (on the Development row) → Cost correction", a panel
+// that wasn't on the live server yet (BOS-3719 later landed it). Anything unknown under Projects was taken as a project's
+// name, the bracketed remark ended the path before the panel name was read, and a project page or row form had no closed
+// list of what it holds. Each refusal below failed (the step passed) on the code before this change.
+describe("R8: Projects paths name real projects and real panels (BOS-3680)", () => {
+  const projects = ["Development", "Boss Man Docs"];
+  const r8p = (s: string, names: readonly string[] | null = projects, sections?: Record<string, readonly string[]>) =>
+    lintOwnerSteps([s], { ...(names ? { projects: names } : {}), ...(sections ? { sections } : {}) }).refuse.filter((f) => f.rule === "R8");
+
+  it("refuses the 5 Dec card's panel while the list lacks 'Cost correction', and passes once it is added", () => {
+    const s = "Open Projects → Edit settings (on the Development row) → Cost correction and set it to 5.";
+    const withoutCostCorrection = { ...OWNER_SECTIONS, "Projects → Edit settings": [] };
+    for (const names of [projects, null]) {
+      const [f, ...more] = r8p(s, names, withoutCostCorrection);
+      expect(more).toEqual([]);
+      expect(f?.problem).toContain('there is no "Cost correction" under Projects → Edit settings');
+      // BOS-3719 landed "Cost correction" on the Projects row form, so with the live list it passes.
+      expect(r8p(s, names)).toEqual([]);
+    }
+  });
+
+  it("refuses a project that is not one of the company's, and lists the real ones", () => {
+    const [f, ...more] = r8p("Open Projects → Atlantis → Config and press Save.");
+    expect(more).toEqual([]);
+    expect(f?.problem).toContain('there is no "Atlantis" under Projects');
+    expect(f?.problem).toContain("Development, Boss Man Docs");
+    // Without the names (a caller that has none) a project name is not judged, as before.
+    expect(r8p("Open Projects → Atlantis → Config and press Save.", null)).toEqual([]);
+  });
+
+  it("passes a real project in any case, its tabs and the listed headings, buttons and fields", () => {
+    for (const s of [
+      "Open Projects → development → Config and press Save.",
+      "Open Projects → Boss Man Docs → Budget → Cap.",
+      "Open Projects → Development → Config → Project brief.",
+      "Open Projects → Development → Config → Archive this project.",
+      "Open Projects → Development → Kanban.",
+      "Open Projects → New project and set Name to Docs.",
+      "Open Projects → Check now.",
+      "Open Projects → Edit settings and set Git repo to example.com/acme/app.",
+      "Open Projects → Edit settings (on the Development row) → Default branch and set it to main.",
+      "Open Projects → Edit settings (on the Development row) → Cost correction.",
+    ])
+      expect(r8p(s), s).toEqual([]);
+  });
+
+  it("refuses a panel that is on neither the project page, its tab nor the row form", () => {
+    for (const s of [
+      "Open Projects → Development → Cost correction.",
+      "Open Projects → Development → Config → Cost correction.",
+      "Open Projects → Development → Project brief.",
+      "Open Projects → Cost correction.",
+      "Open Projects → Edit settings → Phantom panel.",
+      "Open Projects → Edit settings (on the Development row) → Phantom panel.",
+      // BOS-3680: a project name with "and" in it no longer ends the row form early and hides the panel after it.
+      "Open Projects → Edit settings on the Research and Development row → Phantom panel.",
+    ]) {
+      const [f, ...more] = r8p(s);
+      expect(more, s).toEqual([]);
+      expect(f?.problem, s).toMatch(/there is no "Cost correction"|there is no "Project brief"|there is no "Phantom panel"/);
+    }
+  });
+
+  it("passes the real project names other companies choose, with ordinary words after them", () => {
+    const names = ["Research and Development", "Acme, Inc", "Marketing page", "The Website", "Website (new)", "Development", "Boss Man Docs"];
+    for (const s of [
+      "Open Projects → Research and Development → Config and press Save.",
+      "Open Projects → Acme, Inc → Config and press Save.",
+      "Open Projects → Marketing page → Config and press Save.",
+      "Open Projects → The Website → Config and press Save.",
+      "Open Projects → Website (new) → Config and press Save.",
+      "Open Projects → Development to change the setting.",
+      "Open Projects → Development in Boss Man and press Save.",
+      "Open Projects → Boss Man Docs for the figures.",
+      "Open Projects → Marketing page shows the repo settings.",
+    ])
+      expect(r8p(s, names), s).toEqual([]);
+  });
+
+  it("passes the row form written with 'on the X row' (no brackets) and its Archive section", () => {
+    for (const s of [
+      "Open Projects → Edit settings on the Development row → Cost correction.",
+      "Open Projects → Edit settings → Archive this project.",
+      "Open Projects → Edit settings on the Development row → Archive this project.",
+      "Open Projects → Edit settings → Archived.",
+      "Open Projects → Edit settings (on the Development row) → GitHub feedback watcher.",
+      "Open Projects → Edit settings (on the Development row) → GitHub feedback watcher → Watch this repo.",
+    ])
+      expect(r8p(s), s).toEqual([]);
+  });
+
+  it("passes a project's Kanban headings, including the shown 'In review', lane names directly under the project, and owner-renamed columns", () => {
+    for (const lane of ["Review", "In review", "Done", "In progress", "Being checked", "Passed, held", "Parked until", "Backlog", "Ready", "Blocked", "Watching", "Approved, merging", "Your review"])
+      expect(r8p(`Open Projects → Development → Kanban → ${lane}.`), lane).toEqual([]);
+    // A column the owner renamed (Board.tsx RenameColumn) is a real place, so the Kanban tab accepts any lane name.
+    for (const lane of ["QA", "Doing", "Phantom lane"])
+      expect(r8p(`Open Projects → Development → Kanban → ${lane}.`), lane).toEqual([]);
+    // A default lane named straight under the project (its default page is the Kanban board) also passes.
+    for (const lane of ["Review", "In review", "Done"])
+      expect(r8p(`Open Projects → Development → ${lane}.`), lane).toEqual([]);
+    // An unknown word under the project itself or its Config tab is still refused.
+    const [f, ...more] = r8p("Open Projects → Development → Phantom lane.");
+    expect(more).toEqual([]);
+    expect(f?.problem).toContain('there is no "Phantom lane" under Projects → (the project)');
+  });
+
+  it("still sends a Settings page named under Projects to where it is", () => {
+    expect(r8p("Open Projects → Secrets.")[0]?.problem).toMatch(/Secrets isn't under Projects: it is Settings → Secrets/);
   });
 });
 

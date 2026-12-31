@@ -6,8 +6,10 @@ import { eq } from "drizzle-orm";
 import { isFailingCheck } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { settings } from "../db/schema.js";
+import { releaseClearedKey } from "./card-keys.js";
 import { HOST_FACTS_KEY, HOST_REPORT_FRESH_MS, type HostFactsRecord } from "./host-facts.js";
 import { ownerFollowUp } from "./owner-follow-up.js";
+import { isStraightToOwner } from "./work-kind-settings.js";
 
 const STREAK_KEY = "host_warning_streaks";
 /** Reports in a row that show the same warning before the CEO is told. */
@@ -18,20 +20,23 @@ export const hostWarningOwnerKey = (key: string) => `alert:host-warning-owner:${
 export const HOST_WARNING_OWNER_AFTER_MS = 30 * 60_000;
 
 /**
- * `cardId` (BOS-3369): the CEO's card raised for this run of reports. A streak gets one card: answering an `alert:` card frees
- * its dedupe key (decisions.ts), so the key alone let every later report raise a new card. The entry goes when the warning
- * does, so a warning that comes back starts a new streak, a new card, and a panel line without the old answer.
+ * `cardId` (BOS-3369): the CEO's card raised for this run of reports. A streak gets one card, so no later report raises
+ * another. The entry goes when the warning does, and the answered card's key is let go then (BOS-4788), so a warning that
+ * comes back starts a new streak, a new card, and a panel line without the old answer.
  */
 type Streaks = Record<string, { reports: number; since: string; cardId?: string }>;
 type Streak = { lastReportedAt: string | null; warnings: Streaks };
 
-/** The reported facts that are a warning now: a failing check, or an add-on that is not running. */
+/** Add-on states that are not a warning: running, or taken down on purpose (set up before, containers gone, BOS-4485). */
+export const ADDON_NOT_A_WARNING = new Set(["running", "taken_down"]);
+
+/** The reported facts that are a warning now: a failing check, or an add-on that is neither running nor taken down. */
 export function warningKeys(facts: Record<string, { value: string }>): string[] {
   const out: string[] = [];
   for (const [k, f] of Object.entries(facts)) {
     const v = f.value.trim();
     if (!v) continue;
-    if (k.startsWith("addon.") ? v.toLowerCase() !== "running" : isFailingCheck(k, v)) out.push(k);
+    if (k.startsWith("addon.") ? !ADDON_NOT_A_WARNING.has(v.toLowerCase()) : isFailingCheck(k, v)) out.push(k);
   }
   return out.sort();
 }
@@ -58,7 +63,7 @@ export type HostWarningDeps = {
   isOpen: (dedupeKey: string) => Promise<boolean>;
   /** The newest card with this dedupe key, open or answered (BOS-2721): when it was raised and what the CEO answered. */
   card?: (dedupeKey: string) => Promise<Card | null>;
-  /** BOS-3369: the card by id, answered or not (an answered card's dedupe key is freed, so `card` no longer finds it). */
+  /** BOS-3369: the card by id, answered or not (`card` no longer finds a card whose key was let go). */
   cardById?: (id: string) => Promise<Card | null>;
   /**
    * The open ticket that names this warning key, if any, with its assignee and the first work run they started on it (BOS-2737).
@@ -74,20 +79,20 @@ export type HostWarningDeps = {
   log?: (m: string) => void;
 };
 
-type Card = { id?: string; status: string; createdAt: Date; answer: string | null };
+type Card = { id?: string; status: string; tier?: string; createdAt: Date; answer: string | null };
 
 /** BOS-3369: how long after the CEO's card is raised, with no host-warning run started, the CEO is woken again. */
 export const HOST_WARNING_REWAKE_MS = 5 * 60_000;
 
 /** `ticket` is the open ticket that names this warning's key in its title or body (the card asks the CEO to put it there). */
 export type WarningHandling = {
-  /** watching: no card yet. ceo_told: the CEO's card is open and unanswered. ceo_answered: the CEO answered the card. */
-  state: "watching" | "ceo_told" | "ceo_answered";
+  /** watching: no card yet. ceo_told / ceo_answered: CEO card. owner_told / owner_answered: sent straight to the owner. */
+  state: "watching" | "ceo_told" | "ceo_answered" | "owner_told" | "owner_answered";
   reports: number;
   since: string;
-  /** When the CEO's card was raised (ISO), with the states that have a card. */
+  /** When the card was raised (ISO), with the states that have a card. */
   alertedAt?: string;
-  /** The CEO's note on the card, with ceo_answered. */
+  /** The answer note on the card, with ceo_answered / owner_answered. */
   answer?: string;
   ticket?: WarningTicket;
 };
@@ -100,7 +105,8 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
     /** One pass: count each warning once per host report; raise the CEO's alert when it has lasted. Returns the keys raised. */
     async check(): Promise<string[]> {
       const rec = await deps.facts();
-      if (!rec.reportedAt) return [];
+      // BOS-4655: an image install has no host deployer (hostName is null); container-only readings are not host reports.
+      if (!rec.reportedAt || !rec.hostName) return [];
       const age = deps.now().getTime() - Date.parse(rec.reportedAt);
       if (!Number.isFinite(age) || age > HOST_REPORT_FRESH_MS) return []; // a silent host is the stale-record warning's business, not a repeat of the old report
       const prev = await readStreak(db);
@@ -115,6 +121,11 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
         const value: Streak = { lastReportedAt: rec.reportedAt, warnings: next };
         await db.insert(settings).values({ key: STREAK_KEY, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
       };
+      for (const k of Object.keys(prev.warnings)) {
+        if (next[k]) continue;
+        await releaseClearedKey(db, hostWarningAlertKey(k));
+        await releaseClearedKey(db, hostWarningOwnerKey(k));
+      }
       if (fresh || JSON.stringify(next) !== JSON.stringify(prev.warnings)) await save();
       const raised: string[] = [];
       const lasting = keys.filter((k) => next[k]!.reports >= WARNING_REPORTS);
@@ -138,10 +149,14 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
           continue;
         }
         const value = rec.facts[k]!.value.trim();
+        const straight = await isStraightToOwner(db, companyId, "update_alerts");
+        const question = straight
+          ? `Settings → This host has shown "${k}" = "${value}" in ${next[k]!.reports} host reports in a row (since ${next[k]!.since}). Check Settings → This host for details. This card closes by itself when the host stops reporting it. No agent checked this first because “Update and host alerts” is set to “Straight to me”.`
+          : `Settings → This host has shown "${k}" = "${value}" in ${next[k]!.reports} host reports in a row (since ${next[k]!.since}). The owner has not been asked to do anything. Find out what is behind it (host facts, the runner and server status, the open tickets), say on Settings → This host whether it matters, and open a ticket if it needs work (put the exact key "${k}" in the ticket's title or body: the panel links the ticket by it). This card closes by itself when the host stops reporting it.`;
         const card = await deps.raise({
           companyId,
           kind: "host_warning",
-          question: `Settings → This host has shown "${k}" = "${value}" in ${next[k]!.reports} host reports in a row (since ${next[k]!.since}). The owner has not been asked to do anything. Find out what is behind it (host facts, the runner and server status, the open tickets), say on Settings → This host whether it matters, and open a ticket if it needs work (put the exact key "${k}" in the ticket's title or body: the panel links the ticket by it). This card closes by itself when the host stops reporting it.`,
+          question,
           from: "ceo",
           why: "a host warning has lasted across reports and nobody is handling it yet",
           dedupeKey: hostWarningAlertKey(k),
@@ -152,7 +167,7 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
           const id = (card as { id?: unknown }).id;
           if (typeof id === "string") (next[k]!.cardId = id), (tagged = true);
           raised.push(k);
-          deps.log?.(`host warning: told the CEO about ${k}`);
+          deps.log?.(`host warning: told the ${straight ? "owner" : "CEO"} about ${k}`);
         }
       }
       if (tagged) await save();
@@ -167,7 +182,8 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
     async rewake(companyId: string, k: string): Promise<void> {
       if (!deps.ceoRanSince || !deps.wakeCeo) return;
       const card = await deps.card?.(hostWarningAlertKey(k));
-      if (!card || card.status !== "open") return;
+      // BOS-5039: when "Update and host alerts" is "Straight to me", the card is already with the owner, so never re-wake the CEO.
+      if (!card || card.status !== "open" || card.tier === "owner") return;
       if (deps.now().getTime() - card.createdAt.getTime() < HOST_WARNING_REWAKE_MS) return;
       if (await deps.ceoRanSince(companyId, card.createdAt)) return;
       await deps.wakeCeo(
@@ -182,10 +198,11 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
      * never climbs by itself; one info notice goes to the owner's queue instead, and closes with the warning.
      */
     async escalate(companyId: string, k: string, value: string, raised: string[], cardId?: string): Promise<void> {
-      // BOS-3397: the streak's own card by id, so an answered card is seen as answered (its key is freed); else the open card by key.
+      // BOS-3397: the streak's own card by id, so an answered card is seen as answered; else the open card by key.
       const card = (cardId && deps.cardById ? await deps.cardById(cardId).catch(() => null) : null) ?? (await deps.card?.(hostWarningAlertKey(k)));
       const id = card?.id ?? cardId;
-      if (!card || !id) return;
+      // BOS-5039: when the host-warning card itself is already on the owner's queue, do not raise a second owner follow-up card.
+      if (!card || !id || card.tier === "owner") return;
       const result = await ownerFollowUp(db, { now: deps.now, raise: deps.raise })({
         companyId,
         ceoCard: { id, status: card.status, createdAt: card.createdAt, answer: card.answer },
@@ -211,13 +228,14 @@ export function hostWarningService(db: Db, deps: HostWarningDeps) {
       const out: Record<string, WarningHandling> = {};
       for (const [k, w] of Object.entries(s.warnings)) {
         const ticket = (await deps.ticketFor?.(k).catch(() => null)) ?? undefined;
-        // BOS-3369: this streak's own card by id (an answered card's key is freed); without one, the open card by key.
+        // BOS-3369: this streak's own card by id (by key, a later card could be found); without one, the open card by key.
         const own = w.cardId && deps.cardById ? await deps.cardById(w.cardId).catch(() => null) : null;
         const card = own ?? (await deps.card?.(hostWarningAlertKey(k)).catch(() => null)) ?? ((await deps.isOpen(hostWarningAlertKey(k))) ? { status: "open", createdAt: null, answer: null } : null);
         const alertedAt = card?.createdAt ? { alertedAt: card.createdAt.toISOString() } : {};
+        const ownerCard = (card as Card | null)?.tier === "owner";
         if (!card) out[k] = { state: "watching", reports: w.reports, since: w.since };
-        else if (card.status === "open") out[k] = { state: "ceo_told", reports: w.reports, since: w.since, ...alertedAt };
-        else out[k] = { state: "ceo_answered", reports: w.reports, since: w.since, ...alertedAt, ...(card.answer ? { answer: card.answer } : {}) };
+        else if (card.status === "open") out[k] = { state: ownerCard ? "owner_told" : "ceo_told", reports: w.reports, since: w.since, ...alertedAt };
+        else out[k] = { state: ownerCard ? "owner_answered" : "ceo_answered", reports: w.reports, since: w.since, ...alertedAt, ...(card.answer ? { answer: card.answer } : {}) };
         if (ticket) out[k]!.ticket = ticket;
       }
       return out;

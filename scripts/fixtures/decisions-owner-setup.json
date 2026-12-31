@@ -1,0 +1,83 @@
+{
+  "/api/decisions": [
+    {
+      "id": "d-setup-single",
+      "companyId": "c1",
+      "kind": "question",
+      "question": "\"Penpot over the network\" is live.\n\nWhy: Lets you open Penpot from your laptop on any network without starting a tunnel by hand each time you want to draw.\nIf you skip it: Nothing breaks; Penpot stays reachable only from the server, so you cannot open it from your laptop until you start a tunnel by hand.\nWhere: Step 1: Boss Man, in Settings;\nStep 2: The machine that runs Boss Man\n\nSteps:\n\n1. Open Settings → Server and runner and press Save.\n2. Restart Boss Man on the server host.",
+      "options": ["Done", "It partly worked"],
+      "recommendedOption": "Done",
+      "tier": "owner",
+      "createdAt": "2026-12-20T17:35:00.000Z",
+      "companyName": "Boss Man Co",
+      "agentName": "Bungle",
+      "blocks": [],
+      "about": [],
+      "projects": [],
+      "score": 10,
+      "parts": { "blocking": 0, "urgency": 0, "age": 0, "liveRun": 0 },
+      "reasons": [],
+      "ageReason": "",
+      "dueDate": null,
+      "context": {
+        "type": "owner_setup",
+        "ticketId": "t1",
+        "tickets": [
+          {
+            "ticketId": "t1",
+            "title": "Penpot over the network",
+            "why": "Lets you open Penpot from your laptop on any network without starting a tunnel by hand each time you want to draw.",
+            "ifSkipped": "Nothing breaks; Penpot stays reachable only from the server, so you cannot open it from your laptop until you start a tunnel by hand."
+          }
+        ],
+        "steps": ["Open Settings → Server and runner and press Save.", "Restart Boss Man on the server host."],
+        "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "id": "d-setup-shared",
+      "companyId": "c1",
+      "kind": "question",
+      "question": "\"Backup rotation\" and \"Backup pruning\" are live.\n\n\"Backup rotation\"\nWhy: Backups are written to the new folder and old ones are kept for a week.\nIf you skip it: Backups stay where they are and nothing about them changes.\n\n\"Backup pruning\"\nWhy: Old backup files are removed after the week is up, keeping the disk from filling.\nIf you skip it: Old backups stay on the disk until you remove them by hand.\n\nSteps for them all:\n\n1. Open Settings → Server and runner and press Save.",
+      "options": ["Done", "It partly worked"],
+      "recommendedOption": "Done",
+      "tier": "owner",
+      "createdAt": "2026-12-20T18:35:00.000Z",
+      "companyName": "Boss Man Co",
+      "agentName": "Bungle",
+      "blocks": [],
+      "about": [],
+      "projects": [],
+      "score": 10,
+      "parts": { "blocking": 0, "urgency": 0, "age": 0, "liveRun": 0 },
+      "reasons": [],
+      "ageReason": "",
+      "dueDate": null,
+      "context": {
+        "type": "owner_setup",
+        "ticketId": "t2",
+        "tickets": [
+          {
+            "ticketId": "t2",
+            "title": "Backup rotation",
+            "why": "Backups are written to the new folder and old ones are kept for a week.",
+            "ifSkipped": "Backups stay where they are and nothing about them changes."
+          },
+          {
+            "ticketId": "t3",
+            "title": "Backup pruning",
+            "why": "Old backup files are removed after the week is up, keeping the disk from filling.",
+            "ifSkipped": "Old backups stay on the disk until you remove them by hand."
+          }
+        ],
+        "steps": ["Open Settings → Server and runner and press Save."],
+        "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    }
+  ],
+  "/api/decisions/tally": { "open": 2, "waiting": 0 },
+  "/api/decisions/advised": [],
+  "/api/decisions/with-team": [],
+  "/api/decisions/closed-notices": [],
+  "/api/decisions/answered": { "items": [], "next": null }
+}

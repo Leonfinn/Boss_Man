@@ -13,7 +13,7 @@ type ImportPreview = {
   /** BOS-3268: the last three are absent from a server from before it. `imported` agents come from another tool and get a role pick. */
   agents: Array<{ name: string; role: string; title: string | null; agentKind: string; model: string | null; instructions: string | null; imported?: boolean; suggestedTemplate?: string | null; oldToolLines?: string[] }>;
   templates?: Array<{ id: string; title: string }>;
-  skills: Array<{ name: string; renamedFrom: string | null; description: string; scripts: string[] }>;
+  skills: Array<{ name: string; renamedFrom: string | null; description: string; scripts?: string[]; fetchedFrom?: string }>;
   secrets: Array<{ name: string; envName: string; agents: string[] }>;
   projects: Array<{ name: string; verifyCommand: string | null; deepVerifyCommand: string | null }>;
   toolServers: Array<{ name: string; url: string; opens: string | null; stackService: boolean }>;
@@ -82,7 +82,7 @@ export function ImportCompany({ go, onChanged }: { go: (to: string) => void; onC
   };
   // A new name is checked again before Import is offered, so a clash is caught here, not by the server.
   const nameChanged = !!preview && name.trim() !== preview.company.name;
-  const scripts = preview?.skills.filter((s) => s.scripts.length) ?? [];
+  const scripts = preview?.skills.filter((s) => (s.scripts?.length ?? 0) > 0) ?? [];
   const stackTools = preview?.toolServers.filter((t) => t.stackService) ?? [];
   const stackGit = preview?.gitHosts.filter((g) => g.stackService) ?? [];
   return (
@@ -152,7 +152,7 @@ export function ImportCompany({ go, onChanged }: { go: (to: string) => void; onC
               <ul>
                 {scripts.map((s) => (
                   <li key={s.name}>
-                    {s.name}: {s.scripts.join(", ")}
+                    {s.name}: {(s.scripts ?? []).join(", ")}
                   </li>
                 ))}
               </ul>

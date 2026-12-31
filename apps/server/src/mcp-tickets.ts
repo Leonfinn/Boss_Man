@@ -1,10 +1,10 @@
 // The ticket tools, moved out of mcp.ts unchanged (BOS-298 step 15): create_ticket, update_ticket,
 // assign_ticket, set_ticket_state, set_ticket_risk, schedule_check and clear_check. Registered from the
 // same places and in the same order as before, so every kind of run sees the same tools.
-import { and, asc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, like, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { EVENT_WATCH_DAYS, eventWatchEndsAt, eventWatchPhrase, longWatchPhrase, carriedCriteria as criteriaToCarry, addsUsabilityCriterion, holdEarlyAfterMergePasses, WATCH_DAILY_CHECKS, WATCH_TRIGGERS, WATCH_DEFAULT_DAYS, WATCH_MAX_DAYS, REAL_USE_ASK, USABILITY_ADDED_NOTE, withUsabilityCriterion, goLiveWaitWords, type GoLiveWait, acceptanceCriteriaSchema, criterionText, pageClauseRefusal, pageClauses, runnerBlindRefusal, BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_DATE_MAX_DAYS, BLOCKED_DATE_MAX_MS, BLOCKED_UNTIL_REASON_MAX, criteriaText, isAfterMerge, isTaskSize, latestAfterMergeFails, readCriteria, missingVerdicts, planFirstByDefault, RISK_TIERS, SIZE_SCALE, ticketRef } from "@boss-man/shared";
+import { EVENT_WATCH_DAYS, eventWatchEndsAt, eventWatchPhrase, longWatchPhrase, carriedCriteria as criteriaToCarry, addsUsabilityCriterion, hasLanded, holdEarlyAfterMergePasses, WATCH_DAILY_CHECKS, WATCH_TRIGGERS, WATCH_DEFAULT_DAYS, WATCH_MAX_DAYS, watchEndFor, watchEndsAt, REAL_USE_ASK, USABILITY_ADDED_NOTE, withUsabilityCriterion, goLiveWaitWords, type GoLiveWait, acceptanceCriteriaSchema, criterionText, pageClauseRefusal, pageClauses, runnerBlindRefusal, BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_DATE_MAX_DAYS, BLOCKED_DATE_MAX_MS, BLOCKED_UNTIL_REASON_MAX, criteriaText, isAfterMerge, isTaskSize, latestAfterMergeFails, readCriteria, missingVerdicts, planFirstByDefault, RISK_TIERS, SIZE_SCALE, ticketRef } from "@boss-man/shared";
 import type { Db } from "./db/client.js";
 import { agents, companies, decisions as decisionsTable, engagements as engagementsTable, features, projects, reviewRequests, runs as runsTable, ticketDependencies, ticketImages, tickets, workflowColumns } from "./db/schema.js";
 import { record } from "./services/activity.js";
@@ -12,11 +12,13 @@ import { DAILY_WATCH_NOTE } from "./services/check-wording.js";
 import { DUPLICATE_HELP, duplicateRefusal, similarTickets } from "./services/duplicate-titles.js";
 import { ticketMeaningSearch } from "./services/ticket-meaning.js";
 import { FIXES_LIVE_MAX, fixesLiveProblem } from "./services/decisions.js";
+import { bookCeoCheckWatch, clearCeoCheckWatch, clearLiveFixTrusted, setLiveFixTrusted, trustedLiveFixTicketIds } from "./services/ceo-check-watch.js";
 import { LINT_OVERRIDE_HELP, type LintOverrideInput, lintOverrideSchema, parseStoredOverride } from "./services/lint-override.js";
 import { HOST_TOKEN_HELP, type OwnerSetupFacts, SETUP_LINE_MAX, ownerSetupFacts, ownerSetupShapeProblem, ownerSetupWriteCheck } from "./services/owner-setup-check.js";
 import { loadCompanyFacts } from "./services/company-facts.js";
 import { purposeToggleOn } from "./services/purpose.js";
 import { approvedReview, moverReviewNote } from "./services/review-kinds.js";
+import { NO_CODE_CHANGE_REASON_MAX, hasUnansweredChangeRequests, noCodeChangeReasonProblem, openChangeRequestsNote, openChangeRequestsOnHead, recordChangesAnsweredInWords, type OpenChangeRequest } from "./services/review-change-requests.js";
 import { splitSteps } from "./services/runner-image.js";
 import { EngagementError } from "./services/engagements.js";
 import { baselineRefusal, carryAssignmentRefusal, criterionCarryRefusal, FOLLOW_UP_HELP, followUpCriteria, followUpLiveRefusal, followUpNotReadyRefusal, followUpsSchema, handOffRefusal, openFollowUps, resolveFollowUpAssignees } from "./services/hand-offs.js";
@@ -25,32 +27,36 @@ import { NOTHING_CHANGED, ReviewError } from "./services/review.js";
 import { NO_VISUAL_CHANGE_MAX, noVisualChangeProblem, noVisualChangeVsShotCriterion } from "./services/render-check-gate.js";
 import { readVerdicts, authorNewWordsRefusal, describeRecurSchedule, parseRecurSchedule, HOW_TO_WAIT, settledFactRefusal } from "@boss-man/shared";
 import { renderCheckForMove } from "./services/render-check-move.js";
+import { siteCheckForMove } from "./services/site-shots-move.js";
 import { NO_CHECK_COMMAND } from "./services/check-request.js";
-import { otherProducts, serverIsGoLive } from "./services/go-live-wait.js";
+import { otherProducts, projectNames, serverIsGoLive } from "./services/go-live-wait.js";
 import { ownerFacingFiles, SURFACES_MAX, surfacesProblem, surfacesRefusal } from "./services/surfaces-gate.js";
 import { figuresCardFiles, FIGURES_READING_MAX, figuresReadingProblem, figuresReadingRefusal, summaryHasFiguresReading } from "./services/figures-reading-gate.js";
 import { termsOnBranch } from "./services/branch-owner-terms.js";
 import { diffOnce, LIST_GUARD_WRONG_MAX, listGuardForMove, listGuardWrongProblem } from "./services/list-guard-move.js";
 import { reviewTicketWriteRefusal } from "./services/skill-proposals.js";
-import { wipQueuedNote } from "./services/agent-wip.js";
-import { moveTicket } from "./services/ticket-moves.js";
+import { unstartedReviewRefusal, wipQueuedNote } from "./services/agent-wip.js";
+import { forgetMergeFix, startMergeCheckFix } from "./services/merge-check-fix.js";
+import { moveTicket, needsPlanApproval, PLAN_APPROVAL_REFUSAL } from "./services/ticket-moves.js";
+import { keptMarkColumns } from "./services/kept-mark.js";
+import { planSaveCheck } from "./services/plan-refs.js";
 import { ceoMoveNote, ceoPlanText, IN_PROGRESS_BLOCKED_WARNING, leavesPlan, planHoldsAlerts, planMoveWarning, REVIEW_BLOCKED_REFUSAL, unexpiredPlan, urgentBackwards } from "./services/ceo-plan.js";
 import { conflictNote } from "./services/merge-line-conflicts.js";
 import { subscribeTicket, unsubscribeTicket } from "./services/event-subscriptions.js";
 import { checkTicketDoneRefusal, closableChecks, holdableUnreported, longWatchNote, moveWatchToChecks, noteSkippedFollowUps, openCheckersOf, openLongWatchChecks, retieCheckLinks, retieChecks, retiedCheckNote, retiedNote, tiedCriteria, unreportedUntied } from "./services/after-merge-check-tickets.js";
 import { CARD_CITE_REFUSAL, asksOutsideServiceResult, hostFactRefusal, noCriteriaOutsideServiceRefusal, outsideServiceEvidenceRefusal, ownerTextReceiptRefusal, ownSiteHosts, pageShotRefusal, submitReply, uncitedCardPasses } from "./services/host-fact-gate.js";
 import { READBACK_MAX_MS, startReadback } from "./services/stuck-ledger.js";
-import { addTicketDependency, blockedHolds, doneLinkRefusal, openBlockers, openCardIds, openOwnerOnlyCard } from "./services/ticket-links.js";
-import { MERGED_BLOCKED_REFUSAL, mergedOrChecksMerged, WATCHING_REFUSAL, watchingRule } from "./services/watching-state.js";
+import { addTicketDependency, blockedHolds, checkWaitsOnBuildMerge, doneLinkRefusal, openBlockers, openCardIds, openOwnerOnlyCard } from "./services/ticket-links.js";
+import { MERGED_BLOCKED_REFUSAL, mergedOrChecksMerged, WATCHING_REFUSAL, WATCH_NAMES_NOTHING, watchingRule } from "./services/watching-state.js";
 import { noteBlockedPark, refusalForNamedAgent, refusalForNamedTicket } from "./services/blocked-who-acts.js";
 import { linkParkedWaits, undoParkedLinks, type ParkLinks } from "./services/park-waits.js";
 import { githubOnlyMarkWarning } from "./services/line-holder.js";
 import { OWNER_WAIT_REFUSAL, WAIT_LINK_REFUSAL, ticketHasOpenCard, waitsForNote, waitsOnOwnerNote } from "./services/owner-todo.js";
-import { systemMoveTicket } from "./services/ticket-transition.js";
 import { SIGNED_OFF_HEAD_REFUSAL, signedOffHeadOutsideReview } from "./services/signoff.js";
 import { SETUP_CARD_RAISED, staleVersionMessage, startRefusal, WorkError } from "./services/work.js";
-import { criteriaWarning, delegateTarget, findProject, fail, FINISHED_STAYS_IN_REVIEW, FIXES_LIVE_HELP, FIXES_MERGE_CHECK_HELP, managerIn, planningIn, REF, stagingTexts, stagingWarning, STATES, waitsOnAdvice, text, thinTicketWarning, treeRefusal, unlinkedOrderWarning, type Scope } from "./mcp-common.js";
+import { criteriaWarning, delegateTarget, findProject, fail, FINISHED_STAYS_IN_REVIEW, FIXES_LIVE_HELP, FIXES_MERGE_CHECK_HELP, managerIn, planningIn, REF, stagingTexts, stagingWarning, STATES, waitsOnAdvice, text, thinTicketWarning, treeRefusal, unbackedPromise, unbackedPromiseStateNoteHeld, unlinkedOrderWarning, type Scope } from "./mcp-common.js";
 import type { McpHooks, Services } from "./mcp.js";
+import { TOOL_AUDIENCE } from "./mcp-audience.js";
 import { CHAT_REASON } from "./services/chat.js";
 import { describeWait, resolveWaitFor, WAIT_EVENTS, WAIT_STATES } from "./services/event-waits.js";
 
@@ -72,7 +78,7 @@ const runPassedHold = async (db: Db, runId: string | undefined | null) => {
 const runTicketNoter =(scope: Scope, hooks: McpHooks) => (ticketId: string) => (scope.agentId ? Promise.resolve(hooks.onRunTicket?.(ticketId, scope.runId)).catch(() => undefined) : undefined);
 
 /** The words every ownerSetup field adds to its help (DR-052). */
-const SETUP_HELP = `${HOST_TOKEN_HELP} Each step is checked like an owner card when you write it; a vague host step (".env" with no path, "restart the add-on" with no command or button path) is refused. lintOverride (CEO only) lets a wrong finding through with a reason. With steps, also give ownerSetupWhy (what it changes for the owner) and ownerSetupIfSkipped (what happens if they skip it, or "nothing breaks"): the go-live card opens with them. No "If …", "Only if …", "Unless …" or "nothing to do" in a step: start a step that applies only sometimes with [when <fact>] (known facts: network guard allow line can go) and Boss Man keeps or drops it from its own record at go-live.`;
+const SETUP_HELP = `${HOST_TOKEN_HELP} Each step is checked like an owner card when you write it; a vague host step (".env" with no path, "restart the add-on" with no command or button path) is refused. lintOverride (CEO only) lets a wrong finding through with a reason. With steps, also give ownerSetupWhy (what it changes for the owner) and ownerSetupIfSkipped (what happens if they skip it, or "nothing breaks"): the go-live card opens with them. No "If …", "Only if …", "Unless …" or "nothing to do" in a step: start a step that applies only sometimes with [when <fact>] (known facts: network guard allow line can go) and Boss Man keeps or drops it from its own record at go-live. Start a step whose result Boss Man can read back with [reread <fact>] (known facts: runner memory cap removed): about 15 minutes after the owner presses Done, Boss Man reads it, and if the old state still shows it opens the card again with what it read.`;
 const LINT_OVERRIDE = lintOverrideSchema.optional().describe(`${LINT_OVERRIDE_HELP} The reason is for the owner, to let ownerSetup past a card-check finding you judge wrong. It can't let through a command that isn't copy-safe or a value Boss Man doesn't have. Rewriting the steps without it clears it.`);
 
 /** BOS-1650: the two one-line fields the go-live card opens with. Required whenever a ticket has setup steps. */
@@ -105,7 +111,8 @@ async function setupFacts(db: Db, hostFacts: Services["hostFacts"] | undefined, 
   if (!steps.length) return {};
   const company = await loadCompanyFacts(db, companyId, steps);
   const products = await otherProducts(db, companyId);
-  return { ...(hostFacts ? await ownerSetupFacts(hostFacts) : {}), ...(company ? { company } : {}), ...(products.length ? { products } : {}) };
+  const projects = await projectNames(db, companyId);
+  return { ...(hostFacts ? await ownerSetupFacts(hostFacts) : {}), ...(company ? { company } : {}), ...(products.length ? { products } : {}), ...(projects.length ? { projects } : {}) };
 }
 
 /**
@@ -167,14 +174,14 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
       inputSchema: { ticketId: z.string().uuid(), risk: z.enum(RISK_TIERS), reason: z.string().min(1).max(240) },
     },
     async ({ ticketId, risk, reason }) => {
-      if (!(await isManager())) return fail("Only your company's CEO or a manager can rate a ticket's risk.");
-      const [t] = await db.select({ risk: tickets.risk }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
+      if (!(await isManager())) return fail(TOOL_AUDIENCE.set_ticket_risk!.refusal);
+      const [t] = await db.select({ risk: tickets.risk, planFirst: tickets.planFirst }).from(tickets).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
       if (!t) return fail("No ticket with that ID in your company.");
       if (t.risk && RISK_TIERS.indexOf(risk) < RISK_TIERS.indexOf(t.risk)) return fail(`Nothing changed: it is already rated ${t.risk}, and only the owner can lower a rating. Keep ${t.risk} or raise it.`);
       if (t.risk === risk) return text(`Ticket ${ticketId} is already rated ${risk}.`);
       try {
-        // updateTicket also sets planFirst for tasks that haven't started.
-        const u = await work.updateTicket(ticketId, { risk });
+        // updateTicket also sets planFirst for tasks that haven't started; BOS-4900 keeps planning on when it is already on.
+        const u = await work.updateTicket(ticketId, { risk, byAgentId: scope.agentId, ...(t.planFirst ? { planFirst: true } : {}) });
         const [me] = scope.agentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, scope.agentId)) : [];
         await record(db, { companyId: scope.companyId, agentId: scope.agentId, ticketId, kind: "risk", summary: `${me?.name ?? "An agent"} rated it ${risk}: ${reason.trim()}` });
         return text(`Ticket ${ticketId} is now rated ${risk} (version ${u.version}).`);
@@ -204,10 +211,10 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
         exceptionReason: z.string().trim().min(1).max(240).optional().describe("Only to join a released (baselined) feature: one line saying what is broken, for a bug fix that restores what the feature promised. Kept on the ticket and in Activity. Leave it off for new work: file that as a new feature (create_feature)."),
         parent: z.string().uuid().optional(),
         assignee: z.string().optional(),
-        waitsOn: z.union([z.string().uuid(), z.array(z.string().uuid()).min(1).max(10)]).optional().describe("One ticket id, or a list of ids, this ticket waits on. If the text says it comes after BOS-n, link BOS-n here."),
+        waitsOn: z.union([z.string().uuid(), z.array(z.string().uuid()).min(1).max(10)]).optional().describe("One ticket id, or a list of ids, this ticket waits on. If the text says it comes after BOS-n, link BOS-n here. The new ticket waits in Backlog with the link (nobody has started it, so it is not Blocked) and Boss Man moves it to Ready and wakes its assignee when the link is met."),
         waitsOnUntil: z.enum(["merged", "done"]).optional().describe("With waitsOn: when each wait ends, the other ticket's merge on main (merged, the default) or its done state (done)."),
         waitsOnUntilReason: z.string().trim().min(1).max(240).optional().describe("With waitsOnUntil done: one line on why the wait must last until done, kept on the link. Required when a ticket you wait on has an after-merge watch of a day or more (done comes only when the watch ends). Its assignee confirms once, when the ticket merges, that done is still needed."),
-        acceptanceCriteria: acceptanceCriteriaSchema.optional().describe("What done looks like, as checks someone could run: a string each (checked before merge), or {text, after: \"merge\"} for a check only a live host can settle; up to 10. An after-merge criterion that needs a watch of a day or more (\"over 3 days live\", \"a week on\", \"for 48 hours\") or waits on a future event (\"after the next beta release\", \"on the next real runner update\", \"one real install\") is opened as its own check ticket, waiting on this one's merge, so this ticket can close once it is live. A feature's ticket, or one with ownerSetup, gets a built-in \"Usability gate\" criterion added (does it deliver its value in real use without the owner on hand: day 1, after routine updates and restarts, a week on); don't write your own."),
+        acceptanceCriteria: acceptanceCriteriaSchema.optional().describe("What done looks like, as checks someone could run: a string each (checked before merge), or {text, after: \"merge\"} for a check only a live host can settle; up to 10. An after-merge criterion that needs a watch of a day or more (\"over 3 days live\", \"a week on\", \"for 48 hours\") or waits on a future event (\"after the next beta release\", \"on the next real runner update\", \"one real install\") stays on this ticket until it merges, when Boss Man opens it as its own check ticket so this ticket can close once it is live. A feature's ticket, or one with ownerSetup, gets a built-in \"Usability gate\" criterion added (does it deliver its value in real use without the owner on hand: day 1, after routine updates and restarts, a week on); don't write your own."),
         noCode: z.boolean().optional().describe("true for research, wiki, docs or deploy-only work that changes nothing in the repository; such a ticket can reach review and be closed with an empty diff. Leave it off for anything that changes code."),
         ownerSetup: z.string().max(4000).optional().describe(`What the owner has to do once this change is live (a setting, a secret, a button), in plain words by button path, one step per line, e.g. Settings → Funding → Add funding source. Boss Man raises their card with these steps only when the change goes live, not at merge. Leave it off when there is nothing for them to do. ${SETUP_HELP}`),
         ownerSetupWhy: SETUP_WHY,
@@ -219,7 +226,7 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
         checksCriterion: z
           .object({ ticket: z.string().uuid(), criterion: z.number().int().min(1).max(10) })
           .optional()
-          .describe("Make this the check for one after-merge criterion of another ticket (its id, and the criterion's number in its list), when that criterion needs a later event. That ticket's assignee, the CEO or a manager may do it. That ticket then waits on this one until done; when this one is done, its pass or fail (fail if any of its own criteria failed, pass if all passed) is written on that criterion and that ticket's assignee is woken. Without acceptanceCriteria this ticket gets that criterion's text as its own."),
+          .describe("Make this the check for one after-merge criterion of another ticket (its id, and the criterion's number in its list), when that criterion needs a later event. That ticket's assignee, the CEO or a manager may do it. If that ticket has merged, it waits on this one until done; if not, this check waits on its merge. When this one is done, its pass or fail (fail if any of its own criteria failed, pass if all passed) is written on that criterion and that ticket's assignee is woken. Without acceptanceCriteria this ticket gets that criterion's text as its own."),
       },
     },
     async ({ title, body: bodyGiven, project, size, engagementId, risk, planFirst, feature, parent, assignee, exceptionReason, waitsOn: waitsOnGiven, waitsOnUntil, waitsOnUntilReason, acceptanceCriteria: criteriaGiven, noCode, ownerSetup, ownerSetupWhy, ownerSetupIfSkipped, lintOverride, fixesLive, checksCriterion, notDuplicateOf, notDuplicateReason, ...rest }) => {
@@ -231,8 +238,8 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
         return text(`No new ticket was created: ${ticketRef(existing.prefix, existing.number) ?? existing.id} (${existing.id}) "${existing.title}" (${existing.state}) already covers this. Work on that ticket instead.`);
       }
       const body = notDuplicateReason?.trim() ? `${bodyGiven ? `${bodyGiven}\n\n` : ""}**Not a duplicate (said when created):** ${notDuplicateReason.trim()}` : bodyGiven;
-      // BOS-1794: a check split out of a merged ticket's after-merge criterion, linked so it reports back when it closes.
-      let checked: { id: string; text: string } | null = null;
+      // BOS-1794: a check split out of a ticket's after-merge criterion, linked so it reports back when it closes.
+      let checked: { id: string; text: string; waitsOnMerge: boolean } | null = null;
       if (checksCriterion) {
         const [target] = await db.select().from(tickets).where(and(eq(tickets.id, checksCriterion.ticket), eq(tickets.companyId, scope.companyId)));
         if (!target) return fail(`No ticket ${checksCriterion.ticket} in your company for checksCriterion.`);
@@ -242,7 +249,7 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
         const c = readCriteria(target.acceptanceCriteria)[checksCriterion.criterion - 1];
         if (!c) return fail(`That ticket has no criterion ${checksCriterion.criterion}.`);
         if (!isAfterMerge(c)) return fail(`Criterion ${checksCriterion.criterion} of that ticket ("${criterionText(c)}") is checked before merge, in review; only an after-merge criterion can be split out to a check ticket.`);
-        checked = { id: target.id, text: criterionText(c) };
+        checked = { id: target.id, text: criterionText(c), waitsOnMerge: await checkWaitsOnBuildMerge(db, target) };
       }
       const acceptanceCriteria = criteriaGiven?.length || !checked ? criteriaGiven : [checked.text];
       // BOS-3695: the settled-facts lint over the ticket's own words (title, body), not only owner cards and plans.
@@ -343,27 +350,47 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
       const criteria = withUsabilityCriterion(acceptanceCriteria ?? [], gate);
       const [t] = await db
         .insert(tickets)
-        .values({ companyId: scope.companyId, projectId: p.id, title, body, engagementId: engagementId ?? null, createdByAgentId: scope.agentId, risk: risk ?? null, size: isTaskSize(size) ? size : null, planFirst: planFirst ?? (risk ? planFirstByDefault(risk) : false), featureId, parentTicketId: parentTask?.id ?? null, ...(checked ? { checksTicketId: checked.id, checksCriterion: checksCriterion!.criterion } : {}), ...(criteria.length ? { acceptanceCriteria: criteria } : {}), ...(noCodeSet ? { noCode: true } : {}), ...(ownerSetup?.trim() ? { ownerSetup: ownerSetup.trim(), ownerSetupOverride: setup.override, ownerSetupWhy: ownerSetupWhy?.trim() || null, ownerSetupIfSkipped: ownerSetupIfSkipped?.trim() || null } : {}), ...(fixesLive?.trim() ? { fixesLive: fixesLive.trim() } : {}) })
+        .values({ companyId: scope.companyId, projectId: p.id, title, body, engagementId: engagementId ?? null, createdByAgentId: scope.agentId, risk: risk ?? null, size: isTaskSize(size) ? size : null, planFirst: planFirst ?? (risk ? planFirstByDefault(risk) : false), featureId, parentTicketId: parentTask?.id ?? null, ...(checked ? { checksTicketId: checked.id, checksCriterion: checksCriterion!.criterion } : {}), ...(criteria.length ? { acceptanceCriteria: criteria } : {}), ...(noCodeSet ? { noCode: true } : {}), ...(ownerSetup?.trim() ? { ownerSetup: ownerSetup.trim(), ownerSetupOverride: setup.override, ownerSetupWhy: ownerSetupWhy?.trim() || null, ownerSetupIfSkipped: ownerSetupIfSkipped?.trim() || null } : {}), ...(fixesLive?.trim() ? { fixesLive: fixesLive.trim(), ...(await keptMarkColumns(db, { agentId: scope.agentId }, new Date())) } : {}) })
         .returning({ id: tickets.id });
+      // BOS-4234: setting fixesLive books the CEO a wake for the end of this ticket's next check (skip noCode tickets).
+      // Only CEO/manager creates get automatic queue priority; a worker's mark still shows on the deploy card for review.
+      if (fixesLive?.trim()) {
+        if (await isManager()) await setLiveFixTrusted(db, t!.id, "manager");
+        if (!noCodeSet) await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId: t!.id, trigger: "fixesLive" });
+      }
+      const isUnmergedOwnCheck = Boolean(checked?.waitsOnMerge && parentTask?.id === checked.id);
       // Held through moveTicket (DR-047 point 5, BOS-922): the column and the history line follow, not a blocked insert.
-      if (parentTask) await work.waitOnSubtask(parentTask, t!.id, scope.agentId);
-      // The checked ticket waits on its check until done (a sub-task link already does that), so it is held in Blocked and woken.
-      if (checked && parentTask?.id !== checked.id) await work.addDependency(checked.id, { ticketId: t!.id, until: "done", untilReason: "The checked ticket closes only when its check reports." }, scope.agentId);
+      // BOS-4565: a check ticket created as a sub-task of its own unmerged build must not block the build before merge;
+      // the check waits on the build's merge below instead.
+      if (parentTask && !isUnmergedOwnCheck) await work.waitOnSubtask(parentTask, t!.id, scope.agentId);
+      // BOS-4565: a build that will get a merge commit and has none yet: the check waits on its merge, so the check never
+      // holds the build's merge or blocks adding waitsOn. Otherwise (merged, noCode, no repo: checkWaitsOnBuildMerge) the
+      // build waits on its check until done (a sub-task link already does that); mergeWaits ignores that link.
+      if (checked) {
+        if (!checked.waitsOnMerge) {
+          if (parentTask?.id !== checked.id) {
+            await work.addDependency(checked.id, { ticketId: t!.id, until: "done", untilReason: "The checked ticket closes only when its check reports." }, scope.agentId);
+          }
+        } else if (!waitsOn.includes(checked.id)) {
+          await work.addDependency(t!.id, { ticketId: checked.id, until: "merged" }, scope.agentId);
+        }
+      }
       for (const id of waitsOn) await work.addDependency(t!.id, { ticketId: id, until: waitsOnUntil ?? "merged", untilReason: waitsOnUntilReason }, scope.agentId);
-      // Held only while something still blocks it: a blocker already merged (until merged) holds nothing (BOS-1458).
-      // BOS-3886: a check ticket (checksCriterion) waits in Backlog with its link; the release sweep moves it on.
-      if (!checked && waitsOn.length && (await openBlockers(db, t!.id)).some((b) => b.kind === "ticket")) await systemMoveTicket(db, { ticketId: t!.id, from: ["backlog"], to: "blocked", reason: "Boss Man: created waiting on another ticket", now: new Date() });
+      // BOS-3890 (BOS-3886 did it for check tickets): a new ticket that waits on another ticket is work nobody has started, so it
+      // waits in Backlog with its link, never in Blocked. The release sweep moves it to Ready, and wakes its assignee, when
+      // the last blocker finishes; a blocker already merged (until merged) holds nothing (BOS-1458), so it stays where any
+      // new ticket starts.
       await feedback.syncFeature(featureId);
       await record(db, { companyId: scope.companyId, agentId: scope.agentId, ticketId: t!.id, kind: "ticket_created", summary: `Created "${title}" in ${p.name}` });
       // BOS-2682: the reason for joining a released (baselined) feature stays on the ticket.
       if (featureId && !parentTask && exceptionReason?.trim()) await record(db, { companyId: scope.companyId, agentId: scope.agentId, ticketId: t!.id, kind: "reorganised", summary: `Joined the released feature "${(await db.select({ title: features.title }).from(features).where(eq(features.id, featureId)))[0]?.title ?? featureId}" as an exception: ${exceptionReason.trim()}` });
       if (to) await work.updateTicket(t!.id, { assigneeAgentId: to.id, byAgentId: scope.agentId });
-      // BOS-2643: a watch of a day or more goes to its own check ticket, with the same assignee (none when unassigned).
-      const longWatches = await openLongWatchChecks(db, work, t!.id, { byAgentId: scope.agentId, assigneeAgentId: to?.id ?? null });
       // A code ticket nobody can pick up cleanly gets a nudge, but it is still created (BOS-595).
       const thin = noCodeSet ? "" : thinTicketWarning(body, assignee);
-      const checkNote = checked ? ` It is the check for criterion ${checksCriterion!.criterion} of ticket ${checked.id}, which now waits on it until done; when it is done, its pass or fail is recorded on that criterion and that ticket's assignee is woken.${to ? "" : " Ask your CEO to assign it."}` : "";
-      return text(`Created ticket ${t!.id} in ${p.name}${assignee ? `, assigned to ${assignee}` : ""}.${checkNote}${longWatchNote(longWatches)}${gateAdded ? ` ${USABILITY_ADDED_NOTE}` : ""}${await wipQueuedNote(db, t!.id)}${criteriaWarning(acceptanceCriteria)}${await stagingWarning(db, scope.companyId, stagingTexts(acceptanceCriteria, body))}${thin}${unlinkedOrderWarning([title, body], new Set(blockers.flatMap((b) => (b.number === null ? [] : [b.number]))))}`);
+      const checkNote = checked
+        ? ` It is the check for criterion ${checksCriterion!.criterion} of ticket ${checked.id}${checked.waitsOnMerge ? " and waits for that ticket to merge" : ", which now waits on it until done"}; when it is done, its pass or fail is recorded on that criterion and that ticket's assignee is woken.${to ? "" : " Ask your CEO to assign it."}`
+        : "";
+      return text(`Created ticket ${t!.id} in ${p.name}${assignee ? `, assigned to ${assignee}` : ""}.${checkNote}${gateAdded ? ` ${USABILITY_ADDED_NOTE}` : ""}${await wipQueuedNote(db, t!.id)}${criteriaWarning(acceptanceCriteria)}${await stagingWarning(db, scope.companyId, stagingTexts(acceptanceCriteria, body))}${thin}${unlinkedOrderWarning([title, body], new Set(blockers.flatMap((b) => (b.number === null ? [] : [b.number]))))}`);
     },
   );
 }
@@ -452,6 +479,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
   const isManager = () => managerIn(db, scope);
   const resolveProject = (project?: string) => findProject(db, scope, project);
   const outsideTree = (ticketId: string | undefined) => treeRefusal(db, scope, ticketId);
+  const log = hooks.log ?? ((message: string) => console.error(message));
   // In chat a worker may only start or pause its own ticket (BOS-1300): in_progress and blocked, so "the wait is over" can restart
   // a Blocked ticket. moveRefusal below still limits it to tickets assigned to it, and the WIP limit applies in moveTicket.
   const chatRefusal = async (state?: string) =>
@@ -464,7 +492,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
     "update_ticket",
     {
       description:
-        "For CEOs and managers (a product manager may use only featureId, to attach any ticket to a feature or take it out): reorganise one of your company's tickets. Move it to another project (project: name or id; its sub-tasks go with it; not while it is in progress or in review), put it under a feature (featureId, or null to take it out; a released feature is baselined, so joining it is refused unless exceptionReason says what is broken), make it a sub-task of a task (parentTicketId, or null to take it out; it joins the parent's feature and the parent waits on it), fix its title or description, or set who it is assigned to (assignee: an agent's name, or null to leave it unassigned; the new assignee is woken), or mark it as not needing code (noCode true for research, wiki, docs or deploy-only work, so it can reach review with an empty diff; false to clear it), or mark it urgent (urgent true: it always passes the subscription quota hold; false to clear it), or mark it as a standing, repeated job that stays on the board (recurring true: the board and ticket page show a Recurring label; false to clear it and any schedule), or give a regular job a schedule (recurSchedule: every N hours, a weekday and time, or a day of the month and time, in the server's time zone; Boss Man then reopens the ticket by itself when it is done or parked and wakes its assignee, so nobody books a re-check; recurPaused pauses and resumes it), or add or clear the owner's setup steps (ownerSetup: what they do once this is live, in plain words by button path; null to clear; the ticket's own assignee may also send ownerSetup alone; after merge only the assignee or the CEO may correct them, until the owner's card is raised at go-live), or mark that it fixes a live problem (fixesLive: one sentence naming the symptom; null to clear), or mark it as the fix for a broken merge check (fixesMergeCheck true: other approved work waits on it in review instead of being checked and sent back; false to clear), or change its size (1, 2, 3, 5 or 8; null to clear it; compare with sizing_guide first), or (CEO only) set a plan with a deadline (ceoPlan and ceoPlanDeadline: the looks-stuck alert stays quiet until the deadline plus a grace, then one card says it passed; ceoPlan null clears it), or (CEO only, on its own) mark a merged ticket live (markLive: the commit sha or a short note), when your company puts its own work live rather than through the Boss Man server update. Give at least one change and a reason up to 240 characters; the reason is kept on the ticket. Pass expected_version so it is refused if the ticket changed since you read it. To close a duplicate, use set_ticket_state done with outcome cancelled.",
+        "For CEOs and managers (a product manager may use only featureId, to attach any ticket to a feature or take it out): reorganise one of your company's tickets. Move it to another project (project: name or id; its sub-tasks go with it; not while it is in progress or in review), put it under a feature (featureId, or null to take it out; a released feature is baselined, so joining it is refused unless exceptionReason says what is broken), make it a sub-task of a task (parentTicketId, or null to take it out; it joins the parent's feature and the parent waits on it), fix its title or description, or set who it is assigned to (assignee: an agent's name, or null to leave it unassigned; the new assignee is woken), or mark it as not needing code (noCode true for research, wiki, docs or deploy-only work, so it can reach review with an empty diff; false to clear it), or mark it urgent (urgent true: it always passes the subscription quota hold; false to clear it), or mark it as a standing, repeated job that stays on the board (recurring true: the board and ticket page show a Recurring label; false to clear it and any schedule), or give a regular job a schedule (recurSchedule: every N hours, a weekday and time, or a day of the month and time, in the server's time zone; Boss Man then reopens the ticket by itself when it is done or parked and wakes its assignee, so nobody books a re-check; recurPaused pauses and resumes it), or add or clear the owner's setup steps (ownerSetup: what they do once this is live, in plain words by button path; null to clear; the ticket's own assignee may also send ownerSetup alone; after merge only the assignee or the CEO may correct them, until the owner's card is raised at go-live), or mark that it fixes a live problem (fixesLive: one sentence naming the symptom; null to clear), or mark it as the fix for a broken merge check (fixesMergeCheck true: other approved work waits on it in review instead of being checked and sent back; false to clear), or change its size (1, 2, 3, 5 or 8; null to clear it; compare with sizing_guide first), or (CEO only) set a plan with a deadline (ceoPlan and ceoPlanDeadline: the looks-stuck alert and stale-blocker cards stay quiet until the deadline plus a grace, then one card says it passed; ceoPlan null clears it), or (CEO only, on its own) mark a merged ticket live (markLive: the commit sha or a short note), when your company puts its own work live rather than through the Boss Man server update. Give at least one change and a reason up to 240 characters; the reason is kept on the ticket. Pass expected_version so it is refused if the ticket changed since you read it. To close a duplicate, use set_ticket_state done with outcome cancelled.",
       inputSchema: {
         ticketId: z.string().uuid(),
         project: z.string().min(1).optional(),
@@ -486,7 +514,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         fixesLive: z.string().max(FIXES_LIVE_MAX).nullable().optional().describe(`${FIXES_LIVE_HELP} Null or an empty string clears it.`),
         size: z.number().nullable().optional(),
         fixesMergeCheck: z.boolean().optional().describe(FIXES_MERGE_CHECK_HELP),
-        ceoPlan: z.string().trim().min(1).max(2000).nullable().optional().describe("The CEO's plan for this ticket, in plain words. Needs ceoPlanDeadline. While the plan stands the \"looks stuck\" alert stays quiet; after the deadline plus a short grace one card says the deadline passed. Null clears the plan. Only the CEO sets it."),
+        ceoPlan: z.string().trim().min(1).max(2000).nullable().optional().describe("The CEO's plan for this ticket, in plain words. Needs ceoPlanDeadline. While the plan stands the \"looks stuck\" alert and stale-blocker cards stay quiet; after the deadline plus a short grace one card says the deadline passed. Null clears the plan. Only the CEO sets it."),
         ceoPlanDeadline: z.string().datetime({ offset: true }).nullable().optional().describe("When the plan should be done (ISO 8601 with a time zone, in the future, within 30 days). Required with ceoPlan."),
         waitsOn: z.object({
           add: z.array(z.string().min(1).max(40)).max(10).optional().describe("Tickets (BOS-12 or id) this ticket should wait on."),
@@ -529,7 +557,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         try {
           const r = await review.markLive(ticketId, scope.companyId, { evidence: markLive, by: me.name });
           await record(db, { companyId: scope.companyId, agentId: scope.agentId, ticketId, kind: "reorganised", summary: `${me.name} marked it live: ${reason}` });
-          return text(`Marked live. ${r.woken ? "The wait for go-live ended and the assignee was woken to report the after-merge checks." : r.wasWaiting ? "The wait for go-live ended; the assignee had nothing left to report." : "It wasn't waiting for go-live; the evidence is recorded on the ticket."}`);
+          return text(`Marked live. ${r.woken ? "The wait for go-live ended and the assignee was woken to report the after-merge checks." : r.waitingFor ? (r.unchecked ? "The merge is marked live, but the runner couldn't be asked yet whether its branch has later unmerged commits, so the wait for go-live continues and the assignee is not woken until it can be checked. Boss Man tries again by itself." : "The merge is marked live, but this ticket is only partly live: later commits on its branch aren't merged yet, so the wait for go-live continues and the assignee is not woken until then.") : r.wasWaiting ? "The wait for go-live ended; the assignee had nothing left to report." : "It wasn't waiting for go-live; the evidence is recorded on the ticket."}`);
         } catch (err) {
           if (err instanceof ReviewError) return fail(err.message);
           throw err;
@@ -546,6 +574,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       if (!manager && !featureOnly && !setupOnly && (otherChange || waitsOn === undefined || !scope.agentId)) return fail("Only your company's CEO or a manager can reorganise tickets. Your own ticket's assignee can change its waitsOn, or its ownerSetup alone. A product manager can attach a ticket to a feature or detach it (featureId alone).");
       if (setupOnly && !scope.agentId) return fail("Only an agent's run can change a ticket's setup steps here.");
       const planGiven = ceoPlan !== undefined || ceoPlanDeadline !== undefined;
+      let planWarning = "";
       if (planGiven) {
         const [me] = scope.agentId ? await db.select({ role: agents.role }).from(agents).where(eq(agents.id, scope.agentId)) : [];
         if (me?.role !== "ceo") return fail("Only the CEO sets a plan with a deadline on a ticket.");
@@ -554,6 +583,10 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
           const at = new Date(ceoPlanDeadline).getTime();
           if (at <= Date.now()) return fail("ceoPlanDeadline must be in the future.");
           if (at > Date.now() + 30 * 86_400_000) return fail("ceoPlanDeadline must be within 30 days.");
+          // BOS-3953: a plan naming a card that is no longer open is refused; a done ticket is a warning in the reply.
+          const planCheck = await planSaveCheck(db, scope.companyId, ceoPlan);
+          if (planCheck.refusal) return fail(planCheck.refusal);
+          planWarning = planCheck.warning;
         } else if (ceoPlanDeadline) return fail("ceoPlanDeadline goes with ceoPlan. To clear a plan, pass ceoPlan null.");
       }
       if (size !== undefined && size !== null && !isTaskSize(size)) return fail(`${size} is not a size: ${SIZE_SCALE}, or null to clear it.`);
@@ -618,7 +651,10 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         const onlyPlan = planGiven && waitsOn === undefined && fixesMergeCheck === undefined && !fieldsGiven;
         const onlyMark = fixesMergeCheck !== undefined && !fieldsGiven && !planGiven && waitsOn === undefined;
         const noFieldWrite = onlyPlan || onlyMark || (waitsOn !== undefined && !otherChange);
-        const u =noFieldWrite ?{ version: t.version } : await work.updateTicket(ticketId, { byAgentId: scope.agentId, expectedVersion: expected_version, ...(assigneeId !== undefined ? { assigneeAgentId: assigneeId } : {}), ...(p ? { projectId: p.id } : {}), ...(featureId !== undefined ? { featureId, ...(exceptionReason !== undefined ? { featureExceptionReason: exceptionReason } : {}) } : {}), ...(parentTicketId !== undefined ? { parentTicketId } : {}), ...(title !== undefined ? { title } : {}), ...(body !== undefined ? { body } : {}), ...(noCode !== undefined ? { noCode } : {}), ...(ownerSetup !== undefined ? { ownerSetup, ownerSetupOverride: setup?.error === null ? setup.override : null, ...(ownerSetupWhy !== undefined ? { ownerSetupWhy } : {}), ...(ownerSetupIfSkipped !== undefined ? { ownerSetupIfSkipped } : {}) } : {}), ...(urgent !== undefined ? { urgent } : {}), ...(recurring !== undefined ? { recurring } : {}), ...(recurSchedule !== undefined ? { recurSchedule: recurSchedule === null ? null : parsedSchedule!.schedule } : {}), ...(recurPaused !== undefined ? { recurPaused } : {}), ...(fixesLive !== undefined ? { fixesLive } : {}), ...(size !== undefined ? { size } : {}), ...(acceptanceCriteria !== undefined ? { acceptanceCriteria, stateNote: CRITERIA_REPLACED_NOTE } : {}) });
+        // BOS-3890: an assignment wake waits for the links this same call adds; a removed link may free the ticket.
+        const holdAssignWake = waitIds.add.length > 0 && assigneeId != null && assigneeId !== t.assignee;
+        const wasWaiting = waitIds.remove.length > 0 && (await openBlockers(db, ticketId)).length > 0;
+        let u =noFieldWrite ?{ version: t.version } : await work.updateTicket(ticketId, { byAgentId: scope.agentId, expectedVersion: expected_version, ...(assigneeId !== undefined ? { assigneeAgentId: assigneeId } : {}), ...(p ? { projectId: p.id } : {}), ...(featureId !== undefined ? { featureId, ...(exceptionReason !== undefined ? { featureExceptionReason: exceptionReason } : {}) } : {}), ...(parentTicketId !== undefined ? { parentTicketId } : {}), ...(title !== undefined ? { title } : {}), ...(body !== undefined ? { body } : {}), ...(noCode !== undefined ? { noCode } : {}), ...(ownerSetup !== undefined ? { ownerSetup, ownerSetupOverride: setup?.error === null ? setup.override : null, ...(ownerSetupWhy !== undefined ? { ownerSetupWhy } : {}), ...(ownerSetupIfSkipped !== undefined ? { ownerSetupIfSkipped } : {}) } : {}), ...(urgent !== undefined ? { urgent } : {}), ...(recurring !== undefined ? { recurring } : {}), ...(recurSchedule !== undefined ? { recurSchedule: recurSchedule === null ? null : parsedSchedule!.schedule } : {}), ...(recurPaused !== undefined ? { recurPaused } : {}), ...(fixesLive !== undefined ? { fixesLive } : {}), ...(size !== undefined ? { size } : {}), ...(acceptanceCriteria !== undefined ? { acceptanceCriteria, stateNote: CRITERIA_REPLACED_NOTE } : {}) }, { holdAssignWake });
         // A new plan starts its own clock: the "deadline passed" card comes once per plan (BOS-612).
         if (planGiven) {
           // A plan-only call has no updateTicket write, so its own write carries the version check (BOS-897).
@@ -627,28 +663,39 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         }
         // The merge-check mark (BOS-1173): alone, its own write carries the version check, as a plan's does.
         if (fixesMergeCheck !== undefined) {
-          const marked = await db.update(tickets).set({ fixesMergeCheck }).where(and(eq(tickets.id, ticketId), onlyMark && expected_version !== undefined ? eq(tickets.version, expected_version) : undefined)).returning({ id: tickets.id });
+          const marked = await db.update(tickets).set({ fixesMergeCheck, ...(fixesMergeCheck ? await keptMarkColumns(db, { agentId: scope.agentId }, new Date()) : {}) }).where(and(eq(tickets.id, ticketId), onlyMark && expected_version !== undefined ? eq(tickets.version, expected_version) : undefined)).returning({ id: tickets.id });
           if (!marked.length) return fail(await staleVersionMessage(db, scope.companyId, ticketId, expected_version!));
+          if (!fixesMergeCheck) await forgetMergeFix(db, ticketId);
         }
         // The ordering links go in once the ticket's own fields were written, so a stale version refuses the whole call.
         const waitsLines: string[] = [];
-        for (const id of waitIds.remove) if (await work.removeDependency(ticketId, id, scope.agentId)) waitsLines.push(`no longer waits on ${id}`);
-        for (const id of waitIds.add) {
-          const dep = await work.addDependency(ticketId, { ticketId: id, until: waitsOn?.until ?? "merged", untilReason: waitsOn?.untilReason }, scope.agentId);
-          waitsLines.push(`waits on ${id} until ${dep.until}`);
+        let removed = false;
+        try {
+          for (const id of waitIds.remove) if (await work.removeDependency(ticketId, id, scope.agentId)) { removed = true; waitsLines.push(`no longer waits on ${id}`); }
+          for (const id of waitIds.add) {
+            const dep = await work.addDependency(ticketId, { ticketId: id, until: waitsOn?.until ?? "merged", untilReason: waitsOn?.untilReason }, scope.agentId);
+            waitsLines.push(`waits on ${id} until ${dep.until}`);
+          }
+          for (const cardId of waitsOn?.addCards ?? []) {
+            const [has] = await db.select({ id: ticketDependencies.id }).from(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, ticketId), eq(ticketDependencies.blockerDecisionId, cardId))).limit(1);
+            if (!has) await addTicketDependency(db, { companyId: scope.companyId, blockedTicketId: ticketId, blockerDecisionId: cardId, actor: { type: "agent", agentId: scope.agentId ?? null }, hold: true });
+            waitsLines.push(`waits on card ${cardId}`);
+          }
+        } finally {
+          // After the adds, so swapping one link for another wakes nobody.
+          if (holdAssignWake) await work.assigned(ticketId);
+          if (wasWaiting && removed) {
+            await work.releaseUnlinked(ticketId);
+            const [freed] = await db.select({ version: tickets.version }).from(tickets).where(eq(tickets.id, ticketId));
+            u = { version: freed!.version };
+          }
         }
-        for (const cardId of waitsOn?.addCards ?? []) {
-          const [has] = await db.select({ id: ticketDependencies.id }).from(ticketDependencies).where(and(eq(ticketDependencies.blockedTicketId, ticketId), eq(ticketDependencies.blockerDecisionId, cardId))).limit(1);
-          if (!has) await addTicketDependency(db, { companyId: scope.companyId, blockedTicketId: ticketId, blockerDecisionId: cardId, actor: { type: "agent", agentId: scope.agentId ?? null }, hold: true });
-          waitsLines.push(`waits on card ${cardId}`);
-        }
-        // BOS-2643: criteria set at assignment (BOS-2302's were) get the same split as at creation, on a code ticket not done;
-        // BOS-3016: after its merge too, then the check waits for the build's close instead of its merge.
-        // BOS-3036: first the open checks follow their criterion's words to its new number, so a reorder opens no second check.
+        // BOS-3036: first any open checks follow their criterion's words to its new number, so a reorder opens no second check.
         const retied = acceptanceCriteria !== undefined ? await retieChecks(db, ticketId, t.criteria, { byAgentId: scope.agentId }) : [];
         // BOS-4278: on a check ticket, its own links move by text with the criteria and removed ones let go (with a word to their source).
         const retiedLinks = acceptanceCriteria !== undefined ? await retieCheckLinks(db, ticketId, t.criteria, { byAgentId: scope.agentId }) : [];
         const [nowAssigned] = acceptanceCriteria !== undefined ? await db.select({ id: tickets.assigneeAgentId }).from(tickets).where(eq(tickets.id, ticketId)) : [];
+        // BOS-3016 / BOS-4460: on an already-merged build, new watch criteria open check tickets now; unmerged builds wait until merge.
         const longWatches = acceptanceCriteria !== undefined ? await openLongWatchChecks(db, work, ticketId, { byAgentId: scope.agentId, assigneeAgentId: nowAssigned?.id ?? null }) : [];
         const [me] = scope.agentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, scope.agentId)) : [];
         await record(db, { companyId: scope.companyId, agentId: scope.agentId, ticketId, kind: "reorganised", summary: `${me?.name ?? "An agent"} reorganised it${!planGiven ? "" : ceoPlan ? ` (plan set, due ${ceoPlanDeadline})` : " (plan cleared)"}${noCode === undefined ? "" : noCode ? " (marked no code)" : " (no longer marked no code)"}${urgent === undefined ? "" : urgent ? " (marked urgent)" : " (no longer urgent)"}${recurring === undefined ? "" : recurring ? " (marked recurring)" : " (no longer marked recurring)"}${recurSchedule === undefined ? "" : recurSchedule === null ? " (schedule cleared)" : ` (regular job: ${describeRecurSchedule(parsedSchedule!.schedule)})`}${recurPaused === undefined ? "" : recurPaused ? " (schedule paused)" : " (schedule resumed)"}${fixesLive === undefined ? "" : fixesLive?.trim() ? ` (fixes live: ${fixesLive.trim()})` : " (no longer marked fixes live)"}${fixesMergeCheck === undefined ? "" : fixesMergeCheck ? " (marked as fixing the merge check: approved work in the project waits on it in Passed, held)" : " (no longer marked as fixing the merge check)"}${size === undefined ? "" : size === null ? " (size cleared)" : ` (size ${size})`}${ownerSetup === undefined ? "" : setupCorrected ? ` (owner setup steps corrected after merge, before the owner's card; they passed the card check again${ownerSetup?.trim() ? "" : " and are now cleared"})` : ownerSetup?.trim() ? " (owner setup steps changed)" : " (owner setup steps cleared)"}${acceptanceCriteria === undefined ? "" : ` (acceptance criteria replaced: ${acceptanceCriteria.length ? acceptanceCriteria.map((c, i) => `${i + 1}. ${criteriaText([c])}`).join(" ") : "none now"})`}${waitsLines.length ? ` (${waitsLines.join("; ")})` : ""}: ${reason}` });
@@ -658,14 +705,16 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         for (const reviewerId of told) {
           await Promise.resolve(hooks.wake?.(reviewerId, { reason: "setup steps corrected", ticketId, causedByRunId: scope.runId, note: `${me?.name ?? "An agent"} corrected the owner's setup steps on a ticket you approved, after it merged and before the owner's card went out. Reason: ${reason}\nNew steps:\n${ownerSetup?.trim() || "(none: cleared)"}\nOld steps:\n${t.ownerSetup?.trim() || "(none)"}\nIf the new steps are wrong, say so on the ticket (ticket_reply) and tell the CEO; nothing else is needed.` })).catch(() => undefined);
         }
-        // Marking it urgent (BOS-1411, warning 2): a real conflict with a ticket ahead in the merge line is said here,
+        // Marking it urgent (BOS-1411, warning 2): a real conflict with a ticket ahead in the merge queue is said here,
         // where the order gets chosen. Read-only; nothing is linked, and the merge is not held.
         const urgentNote = urgent === true ? await conflictWarning(review, ticketId).catch(() => "") : "";
         // R40: marking a main-CI ticket says what the mark will and won't hold. Advice only.
         const markNote = fixesMergeCheck === true ? await githubOnlyMarkWarning(db, ticketId).catch(() => "") : "";
+        // BOS-4386: the fix is started by the mark itself: Backlog goes to Ready, its assignee is woken at once, the CEO is told.
+        const startNote = fixesMergeCheck === true ? await startMergeCheckFix(db, hooks.wake, { ticketId, byAgentId: scope.agentId ?? null, runId: scope.runId ?? null }).catch((e) => `It is marked as the fix, but starting it failed (${e instanceof Error ? e.message : "unknown error"}): assign and wake its assignee by hand.`) : "";
         // The new title or body says "after BOS-n" with no link to it (BOS-1375): advice only, read after the links above are written.
         const orderWarn = title !== undefined || body !== undefined ? unlinkedOrderWarning([title, body], new Set((await db.select({ number: tickets.number }).from(ticketDependencies).innerJoin(tickets, eq(tickets.id, ticketDependencies.blockerTicketId)).where(eq(ticketDependencies.blockedTicketId, ticketId))).flatMap((r) => (r.number === null ? [] : [r.number])))) : "";
-        return text(`Ticket ${ticketId} updated (version ${u.version}).${setupCorrected ? ` The merged ticket's setup steps are corrected; the owner's card will be raised from them at go-live. ${told.length ? `The ${told.length === 1 ? "reviewer" : `${told.length} reviewers`} who approved ${told.length === 1 ? "was" : "were"} told.` : "No approving reviewer to tell."}` : ""}${waitsLines.length ? ` ${waitsLines.join("; ")}.` : waitsOn ? " No waitsOn link changed." : ""}${acceptanceCriteria !== undefined ? ` Its acceptance criteria are replaced and none is reported yet.${t.state === "review" ? " It is in review: reviews were NOT re-requested, so tell the assignee and reviewers the criteria changed." : ""}${criteriaWarning(acceptanceCriteria)}${retiedNote(retied)}${retiedCheckNote(retiedLinks)}${longWatchNote(longWatches)}` : ""}${acceptanceCriteria !== undefined || body !== undefined ? await stagingWarning(db, scope.companyId, stagingTexts(acceptanceCriteria, body)) : ""}${orderWarn}${urgentNote}${markNote}`);
+        return text(`Ticket ${ticketId} updated (version ${u.version}).${setupCorrected ? ` The merged ticket's setup steps are corrected; the owner's card will be raised from them at go-live. ${told.length ? `The ${told.length === 1 ? "reviewer" : `${told.length} reviewers`} who approved ${told.length === 1 ? "was" : "were"} told.` : "No approving reviewer to tell."}` : ""}${waitsLines.length ? ` ${waitsLines.join("; ")}.` : waitsOn ? " No waitsOn link changed." : ""}${acceptanceCriteria !== undefined ? ` Its acceptance criteria are replaced and none is reported yet.${t.state === "review" ? " It is in review: reviews were NOT re-requested, so tell the assignee and reviewers the criteria changed." : ""}${criteriaWarning(acceptanceCriteria)}${retiedNote(retied)}${retiedCheckNote(retiedLinks)}${longWatchNote(longWatches)}` : ""}${acceptanceCriteria !== undefined || body !== undefined ? await stagingWarning(db, scope.companyId, stagingTexts(acceptanceCriteria, body)) : ""}${orderWarn}${urgentNote}${markNote}${startNote ? ` ${startNote}` : ""}${planWarning}`);
       } catch (err) {
         if (err instanceof WorkError) return fail(err.message);
         throw err;
@@ -676,10 +725,10 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
   server.registerTool(
     "set_ticket_state",
     {
-      description: `Move one of your company's tickets to a new state. Call it with state "review" when your code is finished (commit first; do not wait in In progress for the quick check: Boss Man queues it, holds the ticket in Review as "Being checked", opens the reviews on a pass and sends it back to you with the failing step on a failure), or "done" when it is finished (a no-code ticket assigned to you can be closed by you); ending your turn does not move the ticket. Moving to review, done or blocked needs a summary (up to 240 characters): what you did, or what you are waiting on. Blocked is for a ticket that has not finished its own work and waits on something, and does not count toward the in-progress limits; a ticket whose work is finished and reviewed never goes to Blocked to wait for another ticket's merge (a move from review to Blocked for that reason is refused; it waits in review). Blocked is accepted for a waits-on ticket, an open card (plan cards too), or a blocked_until date at most ${BLOCKED_DATE_MAX_DAYS} days ahead (a longer wait goes to backlog with blocked_until as its re-check date); anything else is refused. A merged ticket with after-merge checks not yet reported, and a check ticket whose build merged, are in Watching (DR-080): Boss Man moves them there and closes them when the checks are reported or the watch ends (not observed, not a fail); Blocked is refused for them, and state watching is accepted only for them. If you are waiting on the owner (to run something, answer or sign off), call raise_decision with blocksTicketId first, and only after you have tried every way to do it yourself. Naming the owner in the summary does not reach them. It is kept on the ticket for whoever reads it next, so write it in plain words with no file paths unless essential. If the ticket has acceptance criteria to check before merge, the summary must say pass or fail for each; a criterion marked checked after merge is reported once the work is live, and the ticket cannot be marked done until it is, unless the work is live and that criterion is tied to an open check ticket (create_ticket checksCriterion): then it can close, the check reports its result here later, and this ticket's watch moves to the check. Pass expected_version (the ticket's version as you last saw it) so the move is refused if the ticket has changed since. When blocking on something with a known time (e.g. a scheduled deployment), pass blocked_until (a future date and time at most ${BLOCKED_DATE_MAX_DAYS} days ahead, ISO 8601 with a time zone) and optionally blocked_reason (one line, up to 240 characters): the Scrum Master watchdog then stays quiet until that time plus a grace period. Without blocked_until the normal blocked limit applies. ${HOW_TO_WAIT} ${FINISHED_STAYS_IN_REVIEW} Moving it back to review on code its reviews already passed keeps those approvals and the owner's sign-off; no new review round is opened. When you hand work on to someone else, pass followUps on review or done so it lands on their queue (the followUps parameter describes it in full). A move to done is refused when the summary or your last reply hands work on ("the CEO will", "for X to", "hand to", "next: someone") and neither followUps nor noFollowUpReason is given. The same refusal applies when they name a known edge case, limitation or "not handled" case with no ticket id in that sentence (BOS-2679).`,
-      inputSchema: { ticketId: z.string().uuid(), state: z.enum(STATES), outcome: z.enum(["completed", "cancelled"]).optional(), expected_version: z.number().int().optional(), summary: z.string().max(240).optional(), watch_trigger: z.enum(WATCH_TRIGGERS).optional().describe("With watching_for: the event Boss Man knows that wakes you on this ticket: gate_ci_failed (a GitHub CI wait at the merge gate failed, on any ticket) or github_main_failed (a GitHub CI run failed on main) or host_script_live (the host's deployer script now matches the repo, so a host-script change is live) or server_update (a server update went in, failed or was switched back) or runner_update (a runner update's swap ended, or its build failed); an update wake names the commit, the times and whether a wrap-up was pressed for it. Left out, Boss Man books a daily re-read for you and says so in the reply."), blocked_until: z.string().datetime({ offset: true }).optional(), blocked_reason: z.string().max(BLOCKED_UNTIL_REASON_MAX).optional(), watching_for: z.string().max(200).optional().describe("With state watching, on a ticket that is merged with after-merge checks still unreported, or on a check ticket (create_ticket checksCriterion) whose build is merged and live: one line saying what you are watching for (e.g. a week of real use with no new stuck alerts). The board card shows it."), watch_until: z.string().datetime({ offset: true }).optional().describe(`With watching_for: when the watch ends (ISO 8601 with a time zone, at most ${WATCH_MAX_DAYS} days ahead). Left out, it is ${WATCH_DEFAULT_DAYS} days from go-live. Nothing alerts before this date; after it Boss Man alerts you once, then the CEO. A watch on an event (a watch_trigger, or words like "the next real update") ends ${EVENT_WATCH_DAYS} days after go-live when you leave it out; an earlier date is fine, a later one needs watch_until_reason.`), watch_until_reason: z.string().max(200).optional().describe(`With watch_until on an event watch: one line on why the event may still come after ${EVENT_WATCH_DAYS} days from go-live. Needed only for a date later than that.`), ownerSetup: z.string().max(4000).optional().describe(`The owner's steps, for a ticket whose change needs them to do something once it is live (a setting, a secret, a button): plain words by button path, one step per line, e.g. Settings → Funding → Add funding source. Boss Man raises their card with these steps when the change goes live, not at merge. Pass an empty string to clear it. Only the ticket's own assignee, CEO or a manager may set it, and not here once the ticket is merged (until the owner's card is raised at go-live, the assignee or the CEO corrects them with update_ticket ownerSetup and a reason; after that only the owner changes them on the ticket page). ${SETUP_HELP}`), ownerSetupWhy: SETUP_WHY, ownerSetupIfSkipped: SETUP_IF_SKIPPED, lintOverride: LINT_OVERRIDE, fixesLive: z.string().max(FIXES_LIVE_MAX).optional().describe(`${FIXES_LIVE_HELP} An empty string clears it. Only the ticket's own assignee, CEO or a manager may set it here; a reviewer adds it with the review tool.`), followUps: followUpsSchema.optional().describe(`With state review or done. ${FOLLOW_UP_HELP}`), noFollowUpReason: z.string().max(240).optional().describe("With state done: why nothing is handed on although the summary or last reply sounds like it does."), noVisualChange: z.string().max(NO_VISUAL_CHANGE_MAX).optional().describe("With state review, on a branch that changes apps/web/src/styles.css or page/component JSX: one line on why the layout doesn't change (a handler, a label's wording). Without it such a move needs a *-render.test that measures geometry and before/after screenshots attached to the ticket (BOS-2511). Kept in the state note; the reviewer must agree."), surfaces: z.string().max(SURFACES_MAX).optional().describe("With state review, on a branch that changes owner-facing code (a non-test file under apps/web/src, or a server file that builds owner card text): one line naming every screen, card or command form you checked the change applies to (BOS-2733). Kept in the state note as \"Surfaces: …\"; the reviewer judges whether the list is complete."), figuresReading: z.string().max(FIGURES_READING_MAX).optional().describe("With state review, on a branch that adds or changes a figures card (a total and its parts: disk, Funding tokens, Spend page and the other TOTALS_CARDS cards, or the shared breakdown pieces): one reading on real data, \"parts + leftover = total, leftover N%\" (BOS-3472). Kept in the state note as \"Figures reading: ...\"; a summary that already holds a reading in that shape counts."), listGuardWrong: z.string().max(LIST_GUARD_WRONG_MAX).optional().describe("With state review, only after a move was refused for a list guard (BOS-2522) with an edit you are sure is wrong: one line on why. The move then goes ahead, the reason is kept in the state note, and the queued quick check still runs the real guards.") },
+      description: `Move one of your company's tickets to a new state. Call it with state "review" when your code is finished (commit first; do not wait in In progress for the quick check: Boss Man queues it, holds the ticket in Review as "Being checked", opens the reviews on a pass and sends it back to you with the failing step on a failure), or "done" when it is finished (a no-code ticket assigned to you can be closed by you); ending your turn does not move the ticket. Moving to review, done or blocked needs a summary (up to 240 characters): what you did, or what you are waiting on. Blocked is for a ticket that has not finished its own work and waits on something, and does not count toward the in-progress limits; a ticket whose work is finished and reviewed never goes to Blocked to wait for another ticket's merge (a move from review to Blocked for that reason is refused; it waits in review). Blocked is accepted for a waits-on ticket, an open card (plan cards too), or a blocked_until date at most ${BLOCKED_DATE_MAX_DAYS} days ahead (a longer wait goes to backlog with blocked_until as its re-check date); anything else is refused. A merged ticket with after-merge checks not yet reported, and a check ticket whose build merged, are in Watching (DR-080): Boss Man moves them there and closes them when the checks are reported or the watch ends (not observed, not a fail); Blocked is refused for them, and state watching is accepted only for them. If you are waiting on the owner (to run something, answer or sign off), call raise_decision with blocksTicketId first, and only after you have tried every way to do it yourself. Naming the owner in the summary does not reach them. It is kept on the ticket for whoever reads it next, so write it in plain words with no file paths unless essential. If the ticket has acceptance criteria to check before merge, the summary must say pass or fail for each; a criterion marked checked after merge is reported once the work is live, and the ticket cannot be marked done until it is, unless the work is live and that criterion is tied to an open check ticket (create_ticket checksCriterion): then it can close, the check reports its result here later, and this ticket's watch moves to the check. Pass expected_version (the ticket's version as you last saw it) so the move is refused if the ticket has changed since. When blocking on something with a known time (e.g. a scheduled deployment), pass blocked_until (a future date and time at most ${BLOCKED_DATE_MAX_DAYS} days ahead, ISO 8601 with a time zone) and optionally blocked_reason (one line, up to 240 characters): the Scrum Master watchdog then stays quiet until that time plus a grace period. Without blocked_until the normal blocked limit applies. ${HOW_TO_WAIT} ${FINISHED_STAYS_IN_REVIEW} Moving it back to review on code its reviews already passed keeps those approvals and the owner's sign-off; no new review round is opened. When you hand work on to someone else, pass followUps on review or done so it lands on their queue (the followUps parameter describes it in full). A move to done is refused when the summary or your last reply hands work on ("the CEO will", "for X to", "hand to", "next: someone") and neither followUps nor noFollowUpReason is given. The same refusal applies when they name a known edge case, limitation or "not handled" case with no ticket id in that sentence (BOS-2679). A summary on a move to review, blocked or done that promises later work ("I'll make sure…", "a follow-up will…", "I'll file…") is refused unless this run created a ticket, the summary names one (BOS-n), or the move carries followUps (BOS-4524).`,
+      inputSchema: { ticketId: z.string().uuid(), state: z.enum(STATES), outcome: z.enum(["completed", "cancelled"]).optional(), expected_version: z.number().int().optional(), summary: z.string().max(240).optional(), watch_trigger: z.enum(WATCH_TRIGGERS).optional().describe("With watching_for: the event Boss Man knows that wakes you on this ticket: gate_ci_failed (a GitHub CI wait at the merge gate failed, on any ticket) or github_main_failed (a GitHub CI run failed on main) or host_script_live (the host's deployer script now matches the repo, so a host-script change is live) or server_update (a server update went in, failed or was switched back) or runner_update (a runner update's swap ended, or its build failed); an update wake names the commit, the times and whether a wrap-up was pressed for it. Words in watching_for never wake you; only this does. A watch names this or watch_outside (BOS-3707)."), watch_outside: z.string().max(200).optional().describe("With watching_for, instead of watch_trigger: one line naming what Boss Man cannot see that this watch waits for (for example: a panel only the owner can open, a third-party status page, a real image install on the owner's own machine). Only a watch with this gets a daily re-read. A time alone (a week of use) is not a reason: name the event or end the watch."), blocked_until: z.string().datetime({ offset: true }).optional(), blocked_reason: z.string().max(BLOCKED_UNTIL_REASON_MAX).optional(), watching_for: z.string().max(200).optional().describe("With state watching, on a ticket that is merged with after-merge checks still unreported, or on a check ticket (create_ticket checksCriterion) whose build is merged and live: one line saying what you are watching for (e.g. a week of real use with no new stuck alerts). The board card shows it."), watch_until: z.string().datetime({ offset: true }).optional().describe(`With watching_for: when the watch ends (ISO 8601 with a time zone, at most ${WATCH_MAX_DAYS} days ahead). Left out, it is ${WATCH_DEFAULT_DAYS} days from go-live; on a ticket already in Watching, the watch keeps the end date it has. Nothing alerts before this date; after it Boss Man alerts you once, then the CEO. A watch on an event (a watch_trigger, or words like "the next real update") ends ${EVENT_WATCH_DAYS} days after go-live when you leave it out; an earlier date is fine, a later one needs watch_until_reason.`), watch_until_reason: z.string().max(200).optional().describe(`With watch_until on an event watch: one line on why the event may still come after ${EVENT_WATCH_DAYS} days from go-live. Needed only for a date later than that.`), ownerSetup: z.string().max(4000).optional().describe(`The owner's steps, for a ticket whose change needs them to do something once it is live (a setting, a secret, a button): plain words by button path, one step per line, e.g. Settings → Funding → Add funding source. Boss Man raises their card with these steps when the change goes live, not at merge. Pass an empty string to clear it. Only the ticket's own assignee, CEO or a manager may set it, and not here once the ticket is merged (until the owner's card is raised at go-live, the assignee or the CEO corrects them with update_ticket ownerSetup and a reason; after that only the owner changes them on the ticket page). ${SETUP_HELP}`), ownerSetupWhy: SETUP_WHY, ownerSetupIfSkipped: SETUP_IF_SKIPPED, lintOverride: LINT_OVERRIDE, fixesLive: z.string().max(FIXES_LIVE_MAX).optional().describe(`${FIXES_LIVE_HELP} An empty string clears it. Only the ticket's own assignee, CEO or a manager may set it here; a reviewer adds it with the review tool.`), followUps: followUpsSchema.optional().describe(`With state review or done. ${FOLLOW_UP_HELP}`), noFollowUpReason: z.string().max(240).optional().describe("With state done: why nothing is handed on although the summary or last reply sounds like it does."), noVisualChange: z.string().max(NO_VISUAL_CHANGE_MAX).optional().describe("With state review, on a branch that changes apps/web/src/styles.css or page/component JSX: one line on why the layout doesn't change (a handler, a label's wording). Without it such a move needs a *-render.test that measures geometry and before/after screenshots attached to the ticket (BOS-2511). Kept in the state note; the reviewer must agree."), surfaces: z.string().max(SURFACES_MAX).optional().describe("With state review, on a branch that changes owner-facing code (a non-test file under apps/web/src, or a server file that builds owner card text): one line naming every screen, card or command form you checked the change applies to (BOS-2733). Kept in the state note as \"Surfaces: …\"; the reviewer judges whether the list is complete."), figuresReading: z.string().max(FIGURES_READING_MAX).optional().describe("With state review, on a branch that adds or changes a figures card (a total and its parts: disk, Funding tokens, Spend page and the other TOTALS_CARDS cards, or the shared breakdown pieces): one reading on real data, \"parts + leftover = total, leftover N%\" (BOS-3472). Kept in the state note as \"Figures reading: ...\"; a summary that already holds a reading in that shape counts."), listGuardWrong: z.string().max(LIST_GUARD_WRONG_MAX).optional().describe("With state review, only after a move was refused for a list guard (BOS-2522) with an edit you are sure is wrong: one line on why. The move then goes ahead, the reason is kept in the state note, and the queued quick check still runs the real guards."), noCodeChangeReason: z.string().max(NO_CODE_CHANGE_REASON_MAX).optional().describe("With state review, when a review asked for changes and the code has not changed since: one line on why no code change is needed (for example, the review asked for a missing write-up). Without it that move is refused. The reason is kept in the state note, where the reviewers see it.") },
     },
-    async ({ ticketId, state, outcome, expected_version, summary, watch_trigger, blocked_until, blocked_reason, watching_for, watch_until, watch_until_reason, ownerSetup,ownerSetupWhy, ownerSetupIfSkipped, lintOverride, fixesLive, followUps, noFollowUpReason, noVisualChange, surfaces, figuresReading, listGuardWrong }) => {
+    async ({ ticketId, state, outcome, expected_version, summary, watch_trigger, watch_outside, blocked_until, blocked_reason, watching_for, watch_until, watch_until_reason, ownerSetup,ownerSetupWhy, ownerSetupIfSkipped, lintOverride, fixesLive, followUps, noFollowUpReason, noVisualChange, surfaces, figuresReading, listGuardWrong, noCodeChangeReason }) => {
       if (followUps?.length && state !== "review" && state !== "done") return fail("followUps goes with state review or done.");
       const followUpManager = followUps?.length ? await managerIn(db, scope) : false;
       const followUpWho = followUps?.length ? await resolveFollowUpAssignees(db, scope.companyId, followUps, followUpManager) : null;
@@ -694,6 +743,14 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       if (reviewWrite) return fail(reviewWrite);
       const notMine = await moveRefusal(db, scope, ticketId, state === "done" && outcome === "cancelled");
       if (notMine) return fail(notMine);
+      // BOS-4900: refuse handing in an unapproved plan-first ticket before running repo/diff checks, pre-writes, or queueing a quick check/CI push.
+      if (state === "review" || (state === "done" && outcome !== "cancelled")) {
+        const [plan] = await db
+          .select({ planFirst: tickets.planFirst, planApprovedAt: tickets.planApprovedAt, systemState: tickets.systemState, outcome: tickets.outcome })
+          .from(tickets)
+          .where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
+        if (plan && needsPlanApproval(plan, state, { by: scope.agentId, outcome })) return fail(PLAN_APPROVAL_REFUSAL);
+      }
       // In a project with a repo, a ticket is done when its branch is merged after review (R46, R47).
       if (state === "done") {
         const [t] = await db
@@ -731,7 +788,12 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       if (watch_trigger && !watching_for?.trim()) return fail("watch_trigger goes with watching_for: say in one line what you are watching for.");
       if (watch_until && !watching_for?.trim()) return fail("watch_until goes with watching_for: say in one line what you are watching for.");
       if (watching_for && /[\r\n]/.test(watching_for.trim())) return fail("watching_for must be one line.");
+      // BOS-3707: a watch names the event that wakes it, or the one thing Boss Man cannot see that it waits for.
+      if (watch_outside && !watching_for?.trim()) return fail("watch_outside goes with watching_for: say in one line what you are watching for.");
+      if (watch_trigger && watch_outside?.trim()) return fail("Give watch_trigger (an event Boss Man records) or watch_outside (what it cannot see), not both.");
+      if (watch_outside && /[\r\n]/.test(watch_outside.trim())) return fail("watch_outside is one line: say in a few words what Boss Man cannot see.");
       let eventWatchDefault = false;
+      let keptEnd = false;
       let watchUntil = watch_until ? new Date(watch_until) : null;
       if (watch_until_reason && !watch_until) return fail("watch_until_reason goes with watch_until.");
       if (watchUntil && watchUntil.getTime() <= Date.now()) return fail("watch_until must be in the future.");
@@ -757,7 +819,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // With criteria on the ticket, moving to review is only allowed once the state note reports
       // pass or fail for each of them; the refusal names the ones it can't find.
       const [withCriteria] = await db
-        .select({ criteria: tickets.acceptanceCriteria, current: tickets.stateNote, prev: tickets.systemState, ceoPlan: tickets.ceoPlan, ceoPlanDeadline: tickets.ceoPlanDeadline, urgent: tickets.urgent, title: tickets.title, assigneeId: tickets.assigneeAgentId, featureId: tickets.featureId, ownerSetup: tickets.ownerSetup, noCode: tickets.noCode, checksTicketId: tickets.checksTicketId, checksCriterion: tickets.checksCriterion })
+        .select({ criteria: tickets.acceptanceCriteria, current: tickets.stateNote, prev: tickets.systemState, ceoPlan: tickets.ceoPlan, ceoPlanDeadline: tickets.ceoPlanDeadline, urgent: tickets.urgent, title: tickets.title, assigneeId: tickets.assigneeAgentId, featureId: tickets.featureId, ownerSetup: tickets.ownerSetup, noCode: tickets.noCode, checksTicketId: tickets.checksTicketId, checksCriterion: tickets.checksCriterion, watchingFor: tickets.watchingFor, watchUntil: tickets.watchUntil })
         .from(tickets)
         .where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
       if (withCriteria) {
@@ -780,20 +842,39 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // DR-080 (BOS-3108): merged work (or a check of merged work) waits in Watching, never Blocked; only it may be Watching.
       if (state === "blocked" && (await mergedOrChecksMerged(db, ticketId))) return fail(MERGED_BLOCKED_REFUSAL);
       if (state === "watching" && !(await watchingRule(db, ticketId))) return fail(WATCHING_REFUSAL);
+      // BOS-3707: setting a watch, or moving a ticket into Watching, names the event that wakes it or an outside reason.
+      // A note-only call on a ticket already in Watching keeps the watch it has.
+      if (state === "watching" && (watching_for?.trim() || withCriteria.prev !== "watching") && !watch_trigger && !watch_outside?.trim()) return fail(WATCH_NAMES_NOTHING);
       if (watching_for?.trim()) {
-        let [m] = await db.select({ mergeCommit: tickets.mergeCommit, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, goLiveWait: tickets.goLiveWait }).from(tickets).where(eq(tickets.id, ticketId));
+        let [m] = await db.select({ mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, goLiveWait: tickets.goLiveWait }).from(tickets).where(eq(tickets.id, ticketId));
         // BOS-2967: a check ticket never merges; it watches on behalf of the build it checks, once that build is live,
         // and its watch ends from that build's go-live (the same rule event-check-end.ts applies to it).
-        if (!m?.mergeCommit && withCriteria.checksTicketId && withCriteria.checksCriterion) {
-          const [p] = await db.select({ mergeCommit: tickets.mergeCommit, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, goLiveWait: tickets.goLiveWait }).from(tickets).where(and(eq(tickets.id, withCriteria.checksTicketId), eq(tickets.companyId, scope.companyId)));
-          if (!p?.mergeCommit) return fail("A watch on a check ticket starts once the ticket it checks has merged and is live. That ticket has not merged yet.");
-          if (p.goLiveWait && !p.liveAt) return fail("The ticket this checks has merged but is not live yet. Set the watch once it is live; Boss Man wakes you at go-live.");
+        if (!hasLanded(m) && withCriteria.checksTicketId && withCriteria.checksCriterion) {
+          const [p] = await db.select({ mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, liveAt: tickets.liveAt, mergedAt: tickets.mergedAt, goLiveWait: tickets.goLiveWait }).from(tickets).where(and(eq(tickets.id, withCriteria.checksTicketId), eq(tickets.companyId, scope.companyId)));
+          if (!hasLanded(p)) return fail("A watch on a check ticket starts once the ticket it checks has merged and is live. That ticket has not merged yet.");
+          if (p!.goLiveWait && !p!.liveAt) return fail("The ticket this checks has merged but is not live yet. Set the watch once it is live; Boss Man wakes you at go-live.");
           m = p;
         }
-        if (!m?.mergeCommit) return fail("A watch is for a merged ticket whose after-merge checks wait for a later event. This ticket has not merged.");
+        if (!m || !hasLanded(m)) return fail("A watch is for a merged ticket whose after-merge checks wait for a later event. This ticket has not merged.");
+        // BOS-3707: naming the event or outside reason of a watch that is already on keeps the end date it has.
+        // BOS-4626: use the ticket's criteria-aware end (7-day event, 14-day duration floor) when it has landed.
+        const held =
+          !watchUntil && withCriteria.prev === "watching" && withCriteria.watchingFor
+            ? await (async () => {
+                const [own] = await db
+                  .select({ mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, mergedAt: tickets.mergedAt, liveAt: tickets.liveAt, watchUntil: tickets.watchUntil, acceptanceCriteria: tickets.acceptanceCriteria, stateNote: tickets.stateNote })
+                  .from(tickets)
+                  .where(eq(tickets.id, ticketId));
+                return own && hasLanded(own) ? watchEndFor(own).endsAt : watchEndsAt({ watchUntil: withCriteria.watchUntil, liveAt: m.liveAt, mergedAt: m.mergedAt });
+              })()
+            : null;
+        if (held && held.getTime() > Date.now()) {
+          watchUntil = held;
+          keptEnd = true;
+        }
         // BOS-2863: a watch on an event (a named trigger, or words like "the next real update") ends EVENT_WATCH_DAYS after go-live
         // by default; an earlier date is fine, a later one (up to WATCH_MAX_DAYS) needs a one-line reason.
-        if (watch_trigger || (eventWatchPhrase(watching_for) && !longWatchPhrase(watching_for))) {
+        if (!keptEnd && (watch_trigger || (eventWatchPhrase(watching_for) && !longWatchPhrase(watching_for)))) {
           const day = 24 * 60 * 60 * 1000;
           const ends = eventWatchEndsAt(m);
           // Go-live more than a week ago: the default is a day from now, so the watch is still a real window.
@@ -825,6 +906,13 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       if (lintOverride !== undefined && ownerSetup === undefined) return fail("lintOverride goes with ownerSetup.");
       // Same state again (DR-010): only the note changes. No enter-state hooks, no new review round.
       const sameState = withCriteria.prev === state;
+      // BOS-4524: a state note that promises later work needs a ticket behind it, just like a reply. A move carrying
+      // followUps backs it (except a same-state move, which opens no follow-ups); a ticket created in this run or named
+      // in the note is checked by unbackedPromise.
+      if ((state === "review" || state === "blocked" || state === "done") && summary && !(followUps?.length && !sameState)) {
+        const promise = await unbackedPromise(db, scope, summary);
+        if (promise) return fail(unbackedPromiseStateNoteHeld(promise));
+      }
       // BOS-1755: the owner's own question on this ticket is unanswered, so closing it as completed would lose their answer.
       if (state === "done" && !sameState && outcome !== "cancelled") {
         const card = await openOwnerOnlyCard(db, ticketId);
@@ -923,14 +1011,14 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // Every criterion is held there, after-merge ones included; see holdableUnreported.
       let holdAll = false;
       if (state === "done" && !sameState && (outcome ?? "completed") === "completed" && !(await managerIn(db, scope))) {
-        const [own] = await db.select({ mergeCommit: tickets.mergeCommit }).from(tickets).where(eq(tickets.id, ticketId));
-        holdAll = await holdableUnreported(db, { id: ticketId, mergeCommit: own?.mergeCommit ?? null, criteria: withCriteria.criteria, note: withCriteria.current }, await review.needsChanges(ticketId, scope.companyId).catch(() => false));
+        const [own] = await db.select({ mergeCommit: tickets.mergeCommit, noCode: tickets.noCode, mergedAt: tickets.mergedAt }).from(tickets).where(eq(tickets.id, ticketId));
+        holdAll = await holdableUnreported(db, { id: ticketId, mergeCommit: own?.mergeCommit ?? null, noCode: own?.noCode ?? null, mergedAt: own?.mergedAt ?? null, criteria: withCriteria.criteria, note: withCriteria.current }, await review.needsChanges(ticketId, scope.companyId).catch(() => false));
       }
       // G1: a done that hands a failed or not-reported criterion on closes the ticket and carries that criterion to the
       // follow-up, so closing is the way to finish a ticket whose outcome can't be settled now (a receipt, an owner step).
       const carried = state === "done" && !sameState && (outcome ?? "completed") === "completed" && followUps?.length ? criteriaToCarry(withCriteria.criteria, reported, followUps.flatMap((f) => (f.criterion !== undefined ? [f.criterion] : []))) : [];
       const carriedTexts: Set<string> = new Set((carried ?? []).map(criterionText));
-      const missing = state === "review" ? missingVerdicts(withCriteria.criteria, note, "before") : state === "done" ? (holdAll ? missingVerdicts(withCriteria.criteria, reported).filter((m) => !carriedTexts.has(m)) : unreportedUntied(withCriteria.criteria, reported, tied).filter((m) => !carriedTexts.has(m))) : [];
+      const missing = state === "review" ? missingVerdicts(withCriteria.criteria, note, "before") : state === "done" && (outcome ?? "completed") === "completed" ? (holdAll ? missingVerdicts(withCriteria.criteria, reported).filter((m) => !carriedTexts.has(m)) : unreportedUntied(withCriteria.criteria, reported, tied).filter((m) => !carriedTexts.has(m))) : [];
       if (missing.length)
         return fail(
           state === "done"
@@ -939,6 +1027,9 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
               : `This ticket's work is merged, and its after-merge acceptance criteria aren't reported yet. Not reported: ${missing.map((m) => `"${m}"`).join(", ")}. Say whether each one passes or fails, then move it again. If one can only be checked by the owner, put a card in front of them (raise_decision with blocksTicketId set to this ticket, and criterion set to that check's number): their answer records the check's pass or fail, so you can close it once they have. If one needs a later event (a week of use, a future run), split it out to a check ticket (create_ticket checksCriterion): a criterion tied to an open check ticket doesn't hold the close, and the check reports here when it is done. A fail still closes this ticket: Boss Man opens the follow-up for it, assigned to this ticket's assignee.`
             : `This ticket has acceptance criteria to report before it merges, and the summary must give pass or fail for each of them. Not reported: ${missing.map((m) => `"${m}"`).join(", ")}. Say whether each one passes or fails, then move it again. Numbered verdicts in criteria order work too and are shorter, e.g. "1 pass; 2 pass; 3 fail: reason".${withCriteria.criteria.some(isAfterMerge) ? " The after-merge criteria don't need a verdict at review." : ""}${gateAdded ? ` The last one, "Usability gate", is built in for feature tickets and tickets with owner setup steps (criterion ${withCriteria.criteria.length}): ${REAL_USE_ASK}` : ""}`,
         );
+      // BOS-4466: going to Review without ever starting is a start; refused before the runner is asked or a check is queued.
+      const overInHand = state === "review" && !sameState ? await unstartedReviewRefusal(db, ticketId) : null;
+      if (overInHand) return fail(overInHand);
       // A code ticket with nothing changed in the repository can't be reviewed; research and wiki
       // tickets are marked "no code" and are not held to this.
       if (state === "review" && (await review.needsChanges(ticketId, scope.companyId).catch(() => false))) return fail(NOTHING_CHANGED);
@@ -947,6 +1038,12 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       if (state === "review" && !sameState) {
         const stray = await review.unsyncedReason(ticketId, scope.companyId).catch(() => null);
         if (stray) return fail(`Not moved to review: the ticket's copy holds commits the ticket's branch doesn't have, so a review would approve them and the merge would bring in nothing. ${stray}. Put the work on the ticket's branch, commit, then move the ticket to review again.`);
+      }
+      // BOS-4619: uncommitted files are not on the branch, so a review would read code the check never tested and the
+      // merge would send it back. No-code tickets skip this; Boss Man's own moves and the owner's hand moves use moveTicket directly.
+      if (state === "review" && !sameState && !withCriteria.noCode) {
+        const dirty = await review.uncommittedRefusal(ticketId, scope.companyId).catch(() => null);
+        if (dirty) return fail(dirty);
       }
       // BOS-1664: a branch that changes CI or image files needs GitHub's own jobs green (or marked not applicable) first.
       if (state === "review" && !sameState && checkRequests) {
@@ -974,6 +1071,38 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         const bad = listGuardWrongProblem(listGuardWrong);
         if (bad) return fail(bad);
       }
+      // BOS-4580: a move to review on the same head a reviewer asked for changes on is refused once, naming the open
+      // requests; noCodeChangeReason lets it through when the request was answered in words, and reviewers see the reason.
+      if (noCodeChangeReason !== undefined && state !== "review") return fail("noCodeChangeReason goes with state review.");
+      if (noCodeChangeReason !== undefined) {
+        const bad = noCodeChangeReasonProblem(noCodeChangeReason);
+        if (bad) return fail(bad);
+      }
+      let sameHeadRequests: OpenChangeRequest[] = [];
+      let sameHead: string | null = null;
+      if (state === "review" && !sameState && (await hasUnansweredChangeRequests(db, ticketId))) {
+        const head = await review.head(ticketId).catch(() => null);
+        if (!head && noCodeChangeReason?.trim()) {
+          return fail(
+            withCriteria.noCode
+              ? "Not moved to review: this ticket has no code, so it does not need noCodeChangeReason. Nothing was changed. Make the same move again without it."
+              : "Not moved to review: Boss Man could not read your branch, so it could not record noCodeChangeReason. Nothing was changed. Make the same move again in a few minutes.",
+          );
+        }
+        if (head) {
+          const open = await openChangeRequestsOnHead(db, ticketId, head);
+          if (open.length) {
+            if (!noCodeChangeReason?.trim()) {
+              return fail(
+                `Not moved to review: the code has not changed since a review asked for changes (it is still at commit ${head.slice(0, 8)}). Still to answer:\n${openChangeRequestsNote(open)}\n\nChange the code and commit, then move the ticket again. If no code change is needed (for example, the review asked for a missing write-up), move it again with noCodeChangeReason saying why. The reviewers will see your reason.`,
+              );
+            }
+            sameHeadRequests = open;
+            sameHead = head;
+            summary = `${summary?.trim() ?? ""}\nNo code change needed (author's reason): ${noCodeChangeReason.trim()}`.trim();
+          }
+        }
+      }
       // BOS-2733: owner-facing code needs a surfaces line; the diff is the one the checks below read.
       if (surfaces !== undefined && state !== "review") return fail("surfaces goes with state review.");
       if (surfaces?.trim()) {
@@ -991,9 +1120,13 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // its render tests), so they run only for the company whose merges this server deploys. Another company's repo
       // may use the same folder names for its own app, and was asked for Boss Man's Surfaces, render test and words.
       if (state === "review" && !sameState && !withCriteria.noCode && (await serverIsGoLive(db, scope.companyId))) {
-        // Both checks read the branch diff; diffOnce asks the runner for it once. Both refusals are given together.
+        // All diff-based move checks share diffOnce so the runner is asked once. Refusals are given together.
         const reads = diffOnce(review);
-        const [r, g] = await Promise.all([renderCheckForMove(db, reads, { ticketId, companyId: scope.companyId, noVisualChange }), listGuardForMove(db, reads, { ticketId, companyId: scope.companyId })]);
+        const [r, g, site] = await Promise.all([
+          renderCheckForMove(db, reads, { ticketId, companyId: scope.companyId, noVisualChange }),
+          listGuardForMove(db, reads, { ticketId, companyId: scope.companyId }),
+          siteCheckForMove(db, reads, { ticketId, companyId: scope.companyId }),
+        ]);
         const guardRefusal = listGuardWrong?.trim() ? undefined : g.refusal;
         // BOS-2733: the same cached diff; one that can't be read skips the check, like the others.
         const [withRepo] = surfaces?.trim() ? [] : await db.select({ url: projects.repoUrl }).from(tickets).innerJoin(projects, eq(projects.id, tickets.projectId)).where(and(eq(tickets.id, ticketId), eq(tickets.companyId, scope.companyId)));
@@ -1014,11 +1147,12 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
                 const files = figuresCardFiles(d);
                 return files.length ? figuresReadingRefusal(files) : undefined;
               }, () => undefined);
-        if (r.refusal || guardRefusal || surfacesRefused || wordsRefused || figuresRefused) return fail([r.refusal, guardRefusal, surfacesRefused, wordsRefused, figuresRefused].filter(Boolean).join("\n\n"));
+        if (r.refusal || guardRefusal || surfacesRefused || wordsRefused || figuresRefused || site.refusal) return fail([r.refusal, guardRefusal, surfacesRefused, wordsRefused, figuresRefused, site.refusal].filter(Boolean).join("\n\n"));
         if (surfaces?.trim()) summary = `${summary?.trim() ?? ""}\nSurfaces: ${surfaces.trim()}`;
         if (figuresReading?.trim()) summary = `${summary?.trim() ?? ""}\nFigures reading: ${figuresReading.trim()}`;
         if (r.skipped) renderUnread = "\n\nThe branch's diff couldn't be read, so the screen-change check (BOS-2511) was skipped: if this changes a screen's layout, add a render test and before/after screenshots anyway; the reviewer will ask for them.";
         if (g.skipped && !r.skipped) renderUnread += "\n\nThe list-guard check (BOS-2522) couldn't run, so the queued quick check is the first to run the owner-controls, wake-classes and update-waits guards.";
+        if (site.skipped) renderUnread += "\n\nThe website screenshot check (BOS-4147) was skipped because the branch's own changes couldn't be read or told apart from main's: if this changes apps/site/, attach Chromium and WebKit laptop and phone screenshots anyway; the reviewer will check them.";
         // Kept with the move so the reviewer reads it and agrees or not.
         if (r.layout && noVisualChange?.trim()) summary = `${summary?.trim() ?? ""}\nNo visual change (author's reason): ${noVisualChange.trim()}`;
         if (g.refusal && listGuardWrong?.trim()) summary = `${summary?.trim() ?? ""}\nList-guard check overruled (author's reason): ${listGuardWrong.trim()}`;
@@ -1069,6 +1203,25 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // the merge line's "left" event, and the done, review and feature steps after a real change. This tool
       // only says whom to wake: the chain depth of this run goes with each wake.
       const at = new Date();
+      // BOS-4234: when a manager/CEO moves to review and sets fixesLive in the same call, pre-write fixesLive and
+      // live_fix_trusted (guarded by expected_version, rolled back if moveTicket fails) before holdForReview so
+      // checkPlace reports the lifted position and there is no window before the trusted mark is stored.
+      let preLiveFix: { prevFixesLive: string | null; hadTrusted: boolean } | null = null;
+      if (state === "review" && !sameState && checkRequests && fixesLive?.trim() && (await managerIn(db, scope))) {
+        const [cur] = await db.select({ fixesLive: tickets.fixesLive, version: tickets.version }).from(tickets).where(eq(tickets.id, ticketId));
+        if (cur && (expected_version === undefined || cur.version === expected_version)) {
+          const hadTrusted = (await trustedLiveFixTicketIds(db, [ticketId])).has(ticketId);
+          const updated = await db
+            .update(tickets)
+            .set({ fixesLive: fixesLive.trim() })
+            .where(expected_version === undefined ? eq(tickets.id, ticketId) : and(eq(tickets.id, ticketId), eq(tickets.version, expected_version)))
+            .returning({ id: tickets.id });
+          if (updated.length) {
+            await setLiveFixTrusted(db, ticketId, "manager", at);
+            preLiveFix = { prevFixesLive: cur.fixesLive, hadTrusted };
+          }
+        }
+      }
       // BOS-1906: with no passing quick check on the head, Boss Man queues it and the ticket waits in review as "Being checked":
       // no review round opens and no reviewer is woken until it passes.
       const beingChecked = state === "review" && !sameState && checkRequests ? await checkRequests.holdForReview({ companyId: scope.companyId, agentId: scope.agentId, ticketId }) : { held: false as const };
@@ -1085,7 +1238,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
           note: summary,
           blockedUntil: state === "blocked" || state === "backlog" ? until : undefined,
           blockedUntilReason: blocked_reason?.trim() || null,
-          fields: { ...(watching_for?.trim() ? { watchingFor: watching_for.trim(), watchUntil, watchTrigger: watch_trigger ?? null } : {}), ...(beingChecked.held ? { checkHoldAt: at } : {}), ...(gateAdded ? { acceptanceCriteria: withCriteria.criteria } : {}), ...(summary?.trim() ? { stateNote: summary.trim(), stateNoteAt: at, stateNoteStaleAt: null, lastPostAt: at } : {}), ...(carried?.length ? { stateNote: reported, stateNoteAt: at, stateNoteStaleAt: null } : {}), ...(ownerSetup !== undefined ? { ownerSetup: ownerSetup.trim() || null, ownerSetupOverride: setup?.error === null && ownerSetup.trim() ? setup.override : null } : {}), ...(ownerSetupWhy !== undefined ? { ownerSetupWhy: ownerSetupWhy.trim() || null } : {}), ...(ownerSetupIfSkipped !== undefined ? { ownerSetupIfSkipped: ownerSetupIfSkipped.trim() || null } : {}), ...(fixesLive !== undefined ? { fixesLive: fixesLive.trim() || null } : {}) },
+          fields: { ...(watching_for?.trim() ? { watchingFor: watching_for.trim(), watchUntil, watchTrigger: watch_trigger ?? null, watchOutside: watch_outside?.trim() || null } : {}), ...(beingChecked.held ? { checkHoldAt: at } : {}), ...(gateAdded ? { acceptanceCriteria: withCriteria.criteria } : {}), ...(summary?.trim() ? { stateNote: summary.trim(), stateNoteAt: at, stateNoteStaleAt: null, lastPostAt: at } : {}), ...(carried?.length ? { stateNote: reported, stateNoteAt: at, stateNoteStaleAt: null } : {}), ...(ownerSetup !== undefined ? { ownerSetup: ownerSetup.trim() || null, ownerSetupOverride: setup?.error === null && ownerSetup.trim() ? setup.override : null } : {}), ...(ownerSetupWhy !== undefined ? { ownerSetupWhy: ownerSetupWhy.trim() || null } : {}), ...(ownerSetupIfSkipped !== undefined ? { ownerSetupIfSkipped: ownerSetupIfSkipped.trim() || null } : {}), ...(fixesLive !== undefined ? { fixesLive: fixesLive.trim() || null, ...(fixesLive.trim() ? await keptMarkColumns(db, { agentId: scope.agentId }, at) : {}) } : {}) },
           hooks: {
             onDone: () => hooks.onTicketDone?.(ticketId, scope.runId),
             onReview: beingChecked.held ? undefined : () => hooks.onTicketReview?.(ticketId, scope.agentId, scope.runId),
@@ -1094,10 +1247,32 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
           now: at,
         });
       } catch (e) {
+        if (preLiveFix) {
+          await db.update(tickets).set({ fixesLive: preLiveFix.prevFixesLive }).where(eq(tickets.id, ticketId)).catch(() => undefined);
+          if (!preLiveFix.hadTrusted) await clearLiveFixTrusted(db, ticketId).catch(() => undefined);
+        }
         await undoParkedLinks(db, ticketId, parkMade).catch(() => undefined);
         if (e instanceof WorkError) return fail(e.message);
         throw e;
       }
+      if (sameHeadRequests.length && sameHead) {
+        await recordChangesAnsweredInWords(db, { companyId: scope.companyId, ticketId, agentId: scope.agentId, head: sameHead, reason: noCodeChangeReason!.trim(), requests: sameHeadRequests, at }).catch((err) =>
+          log(`BOS-4580: could not record noCodeChangeReason for ticket ${ticketId} on head ${sameHead}: ${err instanceof Error ? err.message : String(err)}`),
+        );
+      }
+      // BOS-4234: setting fixesLive books the CEO a wake for the end of this ticket's next check; clearing drops a fixesLive booking.
+      // Only CEO/manager sets grant automatic queue priority (assignee self-set marks do not jump the shared check queue).
+      if (fixesLive !== undefined) {
+        if (fixesLive.trim() && state !== "done" && !moved.ticket.mergeCommit) {
+          if (!preLiveFix && (await managerIn(db, scope))) await setLiveFixTrusted(db, ticketId, "manager", at);
+          if (!moved.ticket.noCode) await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId, trigger: "fixesLive" }, at);
+        } else if (!fixesLive.trim()) {
+          await clearLiveFixTrusted(db, ticketId);
+          await clearCeoCheckWatch(db, ticketId, "fixesLive");
+        }
+      }
+      // BOS-4743: marking a held ticket as a live fix re-checks its same-files hold at once.
+      if (fixesLive?.trim() && moved.ticket.systemState === "review" && moved.ticket.reviewHeldAt) await hooks.reconsiderPriorityHold?.(ticketId).catch(() => undefined);
       // BOS-3249 (design 4F): a ticket parked on an outside service's receipt (Blocked, Watching or Done) gets a readback
       // deadline: the date the agent gave, at most 3 days. The ledger raises one fault to the assignee if it passes with no
       // result recorded. The reading it expects is the note's own words.
@@ -1112,6 +1287,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // A move out of Blocked (the watch is over, or the ticket is back at work) drops its rows. watch_trigger always comes with watching_for here.
       if (watching_for?.trim()) {
         await unsubscribeTicket(db, ticketId).catch(() => undefined);
+        // BOS-3707: only a named trigger subscribes; the watch's words never do.
         await subscribeTicket(db, ticketId, watching_for.trim(), watch_trigger ?? null).catch(() => undefined);
       } else if (state !== "blocked") {
         await unsubscribeTicket(db, ticketId).catch(() => undefined);
@@ -1199,7 +1375,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       const setupHint = state === "review" && !sameState && !setupNow?.ownerSetup?.trim() ? "\n\nIf the owner has to do anything once this is live (a setting, a secret, a button), add the steps in plain words by button path with set_ticket_state ownerSetup." : "";
       // BOS-734: a head that moves after the owner's sign-off card is raised can void it.
       const signoffHint = state === "review" && !sameState ? "\n\nWhile this waits on review or the owner's sign-off, don't merge main into the branch unless the merge gate says it clashes. Boss Man carries a sign-off over only when main was merged in automatically with no clashes and no new code; a hand-fixed merge or a new commit means the owner must sign off again." : "";
-      if (moved.held) return text(`Ticket ${ticketId} did not start: ${moved.held} It is in Ready, assigned to you. Finish or hand over one of your in-progress tickets first, and it starts by itself.`);
+      if (moved.held) return text(`Ticket ${ticketId} did not start: ${moved.held} It is in Ready and starts by itself when there is room.`);
       // BOS-1958: still in review, so no new round opens; the reviewers who asked for changes and haven't seen the new code are asked again.
       const reAsked = state === "review" && sameState ? await review.reAskChangesRequested(ticketId, scope.companyId, scope.runId).catch(() => []) : [];
       // BOS-1509: the CEO's plan and urgent tickets. The move stands; the mover is told, and so is the CEO, once per move.
@@ -1225,13 +1401,17 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
       // BOS-2288: a watch names the event that wakes it; with none named, a daily re-read is booked so it can't go silent.
       let watchNote = "";
       if (eventWatchDefault && watchUntil) watchNote = `\n\nThis is a watch on an event, so it ends ${EVENT_WATCH_DAYS} days after go-live (${watchUntil.toISOString()}) unless you gave a date.`;
+      if (keptEnd && watchUntil) watchNote = `\n\nThe watch keeps its end date, ${watchUntil.toISOString()}. Pass watch_until to change it.`;
       if (watching_for?.trim()) {
+        // BOS-3707: a watch with no outside reason any more keeps no daily re-read from the one before.
+        if (!watch_outside?.trim()) await db.update(tickets).set({ monitorAt: null, monitorNote: null, monitorOutside: null, monitorAttempts: 0 }).where(and(eq(tickets.id, ticketId), like(tickets.monitorNote, `${DAILY_WATCH_NOTE}%`)));
         if (watch_trigger) watchNote += `\n\nWatch trigger: ${watch_trigger}. Boss Man wakes you on this ticket when it happens.`;
-        else {
-          const booked = await work.setMonitor(ticketId, { at: new Date(Date.now() + 24 * 60 * 60 * 1000), note: `${DAILY_WATCH_NOTE}${watching_for.trim()}`, maxChecks: WATCH_DAILY_CHECKS, by: { agentId: scope.agentId!, companyId: scope.companyId } }).then(() => true).catch(() => false);
+        else if (watch_outside?.trim()) {
+          // BOS-3707: only a watch for what Boss Man can't see is re-read every day.
+          const booked = await work.setMonitor(ticketId, { at: new Date(Date.now() + 24 * 60 * 60 * 1000), note: `${DAILY_WATCH_NOTE}${watching_for.trim()}`, maxChecks: WATCH_DAILY_CHECKS, by: { agentId: scope.agentId!, companyId: scope.companyId }, outside: watch_outside.trim() }).then(() => true).catch(() => false);
           watchNote += booked
-            ? `\n\nYou named no watch_trigger, so Boss Man booked a re-read of this watch once a day (up to ${WATCH_DAILY_CHECKS} times) and will wake you on it. Pass watch_trigger (${WATCH_TRIGGERS.join(" or ")}) to be woken by an event instead.`
-            : `\n\nYou named no watch_trigger and Boss Man could not book the daily re-read. Call schedule_check yourself, or pass watch_trigger (${WATCH_TRIGGERS.join(" or ")}).`;
+            ? `\n\nOutside reason: ${watch_outside.trim()}. Boss Man booked a re-read of this watch once a day (up to ${WATCH_DAILY_CHECKS} times) and will wake you on it. Pass watch_trigger (${WATCH_TRIGGERS.join(" or ")}) to be woken by an event instead.`
+            : `\n\nOutside reason: ${watch_outside.trim()}. Boss Man could not book the daily re-read. Call schedule_check yourself with outside, or pass watch_trigger (${WATCH_TRIGGERS.join(" or ")}).`;
         }
       }
       const heldNote = heldEarly.length ? `\n\nNot counted yet: ${heldEarly.map((h) => `"${h}"`).join(", ")} ${heldEarly.length > 1 ? "are checks" : "is a check"} for after the work is live, so the pass was stored as "not yet checked". Report it once the ticket is live.` : "";
@@ -1241,7 +1421,7 @@ export function registerTicketMoves(server: McpServer, db: Db, { review, work, f
         const [co] = await db.select({ prefix: companies.ticketPrefix }).from(companies).where(eq(companies.id, scope.companyId));
         ownReviewNote = await moverReviewNote(db, moved.ticket, scope.agentId, ticketRef(co?.prefix, moved.ticket.number) ?? ticketId).catch(() => "");
       }
-      return text(`Ticket ${ticketId} is now ${state}.${heldNote}${moved.urgentOver ? " It started over your WIP limit because it is urgent." : ""}${beingChecked.held ? ` Boss Man queued its quick check (${beingChecked.where}), so it waits in Review as "Being checked" and no reviewer is woken until the check passes. A pass opens the reviews by itself; ${scope.agentId === moved.ticket.assigneeAgentId ? "you are woken only if it fails" : "its assignee is woken if it fails"}. End your turn; don't call request_check or poll.` : ""}${noCheck ? ` ${NO_CHECK_COMMAND} The reviews opened straight away.` : ""}${ownReviewNote}${sameState ? (reAsked.length ? ` It was already in review, so the note changed and no new round opened. ${reAsked.join(" and ")} asked for changes on earlier code and ${reAsked.length > 1 ? "were" : "was"} asked to review again; reviewers who approved were not asked.` : " It was already there, so only the note changed and no reviews were re-requested (no reviewer who asked for changes needed to look again).") : ""}${followUp}${tieNote}${watchNote}${planNote}${parkLinked.length ? `\n\n${parkLinked.join("\n")}` : ""}${warn}${setupHint}${signoffHint}${(await getHold(db)) && !(await runPassedHold(db, scope.runId)) ? ` ${WRAP_UP}` : ""}${waitsOnAdvice(summary)}`);
+      return text(`Ticket ${ticketId} is now ${state}.${heldNote}${moved.urgentOver ? " It started in a kept place, past your usual limit, because the owner or the CEO marked it urgent, Boss Man opened it as one that can't wait, or it is the root of a wait." : ""}${beingChecked.held ? ` Boss Man queued its quick check (${beingChecked.where}), so it waits in Review as "Being checked" and no reviewer is woken until the check passes. A pass opens the reviews by itself; ${scope.agentId === moved.ticket.assigneeAgentId ? "you are woken only if it fails" : "its assignee is woken if it fails"}. End your turn; don't call request_check or poll.` : ""}${noCheck ? ` ${NO_CHECK_COMMAND} The reviews opened straight away.` : ""}${ownReviewNote}${sameState ? (reAsked.length ? ` It was already in review, so the note changed and no new round opened. ${reAsked.join(" and ")} asked for changes on earlier code and ${reAsked.length > 1 ? "were" : "was"} asked to review again; reviewers who approved were not asked.` : " It was already there, so only the note changed and no reviews were re-requested (no reviewer who asked for changes needed to look again).") : ""}${followUp}${tieNote}${watchNote}${planNote}${parkLinked.length ? `\n\n${parkLinked.join("\n")}` : ""}${warn}${setupHint}${signoffHint}${(await getHold(db)) && !(await runPassedHold(db, scope.runId)) ? ` ${WRAP_UP}` : ""}${waitsOnAdvice(summary)}`);
     },
   );
 }
@@ -1268,7 +1448,7 @@ async function conflictWarning(review: Services["review"], ticketId: string): Pr
 
 /** What Blocked accepts (BOS-1171); the refusal names every kind. Blocked tickets never count toward the in-progress limits. */
 export const BLOCKED_REFUSAL =
-  `Blocked is for a ticket that only waits. It is accepted when the ticket: (1) waits on another ticket, a decision or an engagement (update_ticket waitsOn, or create_ticket with parent set to this ticket); (2) has an open card on it, a plan card included (raise_decision with blocksTicketId, or a plan waiting for approval); or (3) waits for a known time at most ${BLOCKED_DATE_MAX_DAYS} days away: pass blocked_until with blocked_reason (for a longer wait, Backlog with blocked_until as its re-check date, up to ${BLOCKED_UNTIL_MAX_DAYS} days, BOS-2997). Merged work, and a check ticket whose build merged, is never Blocked: Boss Man keeps it in Watching (DR-080). A date only wakes you: if a colleague has to act, link their ticket (you can add waitsOn to your own ticket; ask the CEO to open one for them if none exists), and a note that names them is refused without it. Parked by date 3 times in a row wakes the CEO. If you need the owner, call raise_decision with blocksTicketId first: a note in the summary does not reach them. Once blocked you can still use schedule_check to re-check later.`;
+  `Blocked is for a ticket that only waits. It is accepted when the ticket: (1) waits on another ticket, a decision or an engagement (update_ticket waitsOn, or create_ticket with parent set to this ticket; its own after-merge check doesn't count, since that reports once this work is finished: finish it and move it to review); (2) has an open card on it, a plan card included (raise_decision with blocksTicketId, or a plan waiting for approval); or (3) waits for a known time at most ${BLOCKED_DATE_MAX_DAYS} days away: pass blocked_until with blocked_reason (for a longer wait, Backlog with blocked_until as its re-check date, up to ${BLOCKED_UNTIL_MAX_DAYS} days, BOS-2997). Merged work, and a check ticket whose build merged, is never Blocked: Boss Man keeps it in Watching (DR-080). A date only wakes you: if a colleague has to act, link their ticket (you can add waitsOn to your own ticket; ask the CEO to open one for them if none exists), and a note that names them is refused without it. Parked by date 3 times in a row wakes the CEO. If you need the owner, call raise_decision with blocksTicketId first: a note in the summary does not reach them. Once blocked you can still use schedule_check to re-check later.`;
 
 
 /**

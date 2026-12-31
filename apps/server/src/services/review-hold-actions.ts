@@ -7,10 +7,13 @@ import { agents, ticketMessages, tickets } from "../db/schema.js";
 import { activeRows, decide, evaluate, latestRows, reviveSkipped, wakeReviewers } from "./review-kinds.js";
 import { record } from "./activity.js";
 import { closeHold, openHold } from "./review-holds.js";
+import { lineEvent } from "./merge-line.js";
+import { overrideReleaseWindow, releaseWindowHold } from "./release-window.js";
 import { goLiveWaitOf, serverIsGoLive } from "./go-live-wait.js";
 import { ReviewError, type HoldActor } from "./review-common.js";
 import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
+import type { BranchLaterCheck } from "./merge-status.js";
 
 /** Who may end a hold: the reviewer who set it, the CEO, or the owner (no agent). */
 export async function holdActorCheck(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, by: HoldActor) {
@@ -25,12 +28,25 @@ export async function holdActorCheck(this: ReviewSelf, ctx: ReviewCtx, ticketId:
  * Release (BOS-808): the hold ends, the reviewer's pass stands, and the normal approve path runs next, so owner sign-off
  * and the merge gate apply exactly as for any approval.
  */
-export async function releaseHold(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, by: HoldActor, o: { companyId?: string; background?: boolean; causedByRunId?: string | null } = {}) {
+export async function releaseHold(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, by: HoldActor, o: { companyId?: string; background?: boolean; causedByRunId?: string | null; reason?: string } = {}) {
   const { db, ticketWithRepo } = ctx;
   const { t } = await ticketWithRepo(ticketId, o.companyId);
   const hold = await this.holdActorCheck(ticketId, by);
+  // BOS-4157: letting a ticket past an open release window requires an explicit reason, records the per-ticket override
+  // for this window, and writes who did it and why into the merge record.
+  const window = !hold.reviewerAgentId && !hold.reviewRequestId ? await releaseWindowHold(db, ticketId) : null;
+  const why = o.reason?.replace(/\s+/g, " ").trim() ?? "";
+  const fromPage = !by.agentId;
+  if (window && !why && !fromPage) throw new ReviewError(400, "Give a reason for letting this ticket past the release window.");
+  const note = why || "released by the owner from the ticket page";
+  if (window) await overrideReleaseWindow(db, ticketId, { by: by.name, agentId: by.agentId ?? null, reason: note, openedAt: window.openedAt });
   if (!(await closeHold(db, hold, "released", by.name))) throw new ReviewError(409, "That hold was already ended.");
-  await record(db, { companyId: t.companyId, agentId: by.agentId ?? null, ticketId, kind: "review_hold_released", summary: `${by.name} released the hold; the merge goes on.` });
+  if (window) {
+    await lineEvent(db, t, { event: "hold_overridden", hold: "release_window", by: by.name, note: note.slice(0, 200) });
+    await record(db, { companyId: t.companyId, agentId: by.agentId ?? null, ticketId, kind: "review_hold_released", summary: `${by.name} let this ticket past the release window: ${note}` });
+  } else {
+    await record(db, { companyId: t.companyId, agentId: by.agentId ?? null, ticketId, kind: "review_hold_released", summary: `${by.name} released the hold; the merge goes on.` });
+  }
   if (t.systemState !== "review") return { outcome: "released" as const, delivered: "released; the ticket is no longer in review, so there is nothing to merge" };
   const rows = await latestRows(db, ticketId);
   if (!rows.length || evaluate(rows) !== "passed") return { outcome: "released" as const, delivered: "released; the other reviews are still to come, and it merges when they pass" };
@@ -61,12 +77,21 @@ export async function releaseGoLiveWaiters(this: ReviewSelf, ctx: ReviewCtx, com
   const waiting = await db.select().from(tickets).where(and(eq(tickets.companyId, companyId), isNotNull(tickets.goLiveWait)));
   let woken = 0;
   for (const t of waiting) {
-    const now = await goLiveWaitOf(db, t);
+    let now = await goLiveWaitOf(db, t);
+    // BOS-3681: a recorded merge that is live may still have later unmerged commits on the branch (a reopened ticket,
+    // BOS-3415): keep the wait ("later") until the branch head is inside the default branch. A runner that can't be
+    // asked (offline, timeout, error, failed fetch) is "can't tell": keep the wait and try again next pass.
+    if (!now) {
+      const check = await this.branchLaterCheck(t.id, companyId).catch((): BranchLaterCheck => ({ kind: "cant-tell" }));
+      if (check.kind === "cant-tell") continue;
+      if (check.kind === "answer" && check.later.later) now = await goLiveWaitOf(db, { ...t, laterCommits: check.later });
+    }
     if (now) {
       if (now !== t.goLiveWait) await db.update(tickets).set({ goLiveWait: now }).where(eq(tickets.id, t.id));
       continue;
     }
-    if (await releaseGoLive(t, null)) woken++;
+    // A company that puts its own work live carries the CEO's evidence when the later commits are merged too.
+    if (await releaseGoLive(t, t.liveMarkedAt ? (t.liveEvidence ?? "marked live") : null)) woken++;
   }
   return woken;
 }
@@ -91,8 +116,20 @@ export async function markLive(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   await db.insert(ticketMessages).values({ companyId, ticketId: t.id, author: "system", text: `${input.by} marked this ticket's merge live. Evidence: ${evidence}` });
   // BOS-2686: a ticket going live is one of the events the feature's release rule answers to.
   await ctx.deps.onLive?.(t.id).catch(() => undefined);
+  // BOS-3681: a marked merge whose branch has later unmerged commits is only partly live: keep the wait ("later"), so
+  // the assignee is not woken to report after-merge checks while the later commits aren't live yet. A runner that can't
+  // be asked keeps the wait too and the next pass tries again.
+  if (t.goLiveWait) {
+    const check = await this.branchLaterCheck(t.id, companyId).catch((): BranchLaterCheck => ({ kind: "cant-tell" }));
+    if (check.kind === "cant-tell") return { woken: false, wasWaiting: true, waitingFor: t.goLiveWait, unchecked: true };
+    if (check.kind === "answer" && check.later.later) {
+      const waitNow = (await goLiveWaitOf(db, { ...t, liveMarkedAt: at, laterCommits: check.later })) ?? "later";
+      if (waitNow !== t.goLiveWait) await db.update(tickets).set({ goLiveWait: waitNow }).where(eq(tickets.id, t.id));
+      return { woken: false, wasWaiting: true, waitingFor: waitNow };
+    }
+  }
   const woken = t.goLiveWait ? await releaseGoLive({ ...t, liveMarkedAt: at }, evidence) : false;
-  return { woken, wasWaiting: !!t.goLiveWait };
+  return { woken, wasWaiting: !!t.goLiveWait, waitingFor: null };
 }
 
 /**

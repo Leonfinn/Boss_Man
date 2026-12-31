@@ -331,7 +331,7 @@ export const decide = (db: Db, id: string, patch: Partial<Pick<ReviewRow, "statu
 
 /** Reviews that never ran because an earlier one failed. */
 export const skipPending = (db: Db, rows: ReviewRow[]) => db.update(reviewRequests).set({ status: "skipped" }).where(inArray(reviewRequests.id, rows.filter((r) => r.status === "pending").map((r) => r.id)));
-export const reviveSkipped = (db: Db, rows: ReviewRow[]) => db.update(reviewRequests).set({ status: "pending" }).where(inArray(reviewRequests.id, rows.filter((r) => r.status === "skipped").map((r) => r.id)));
+export const reviveSkipped = (db: Db, rows: ReviewRow[]) => db.update(reviewRequests).set({ status: "pending", createdAt: new Date() }).where(inArray(reviewRequests.id, rows.filter((r) => r.status === "skipped").map((r) => r.id)));
 
 /** Every round of a ticket's reviews with reviewer names, newest round first, for the ticket page. */
 export async function listReviews(db: Db, ticketId: string) {

@@ -3,6 +3,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Runner, SelfDeploy } from "../src/pages/Settings";
+import { stubFetchByUrl } from "./stub-fetch";
 
 afterEach(() => {
   cleanup();
@@ -115,6 +116,42 @@ describe("Settings → Runner during a planned swap (BOS-382 slice D)", () => {
     // The release notice (BOS-2713) is there, and the "What happens in an update?" guide link follows the plain line.
     expect(screen.getByTestId("release-notice")).toBeTruthy();
     expect(screen.getByRole("link", { name: /What happens in an update\?/ }).getAttribute("href")).toMatch(/\/guides\/how-updates-work$/);
+  });
+
+  // BOS-4180 and BOS-4811: "nothing to do now" must not stand under a notice that asks the owner to run a command, install a
+  // newer release, or deal with an update that is running or has failed.
+  it.each([
+    ["a container without a log limit", { composeLogCaps: { uncapped: ["db"], ceilingMb: 30, checkedAt: "2020-01-01T00:00:00Z" } }, null],
+    ["a watch setting that was ignored", { watch: { version: 1, enabled: true, checkedAt: null, state: "healthy", consecutiveFails: 0, alertChannel: "none", heartbeatConfigured: false, downSince: null, pausedUntil: null, lastIncident: null, configWarnings: ["HEARTBEAT_URL was ignored."] } }, null],
+    ["a newer release on offer", {}, { version: "202611291200", url: "https://example.com/releases/tag/v202611291200", summary: "Faster checks.", publishedAt: null, prerelease: false }],
+    ["an update in progress", { stage: "pulling", version: "202611291200" }, null],
+    ["an update that has failed", { stage: "failed", version: "202611291200", error: { code: "backup_failed", message: "The database backup failed, so nothing was changed." }, report: { level: "problem", text: "The database backup failed, so nothing was changed.", acknowledged: false } }, null],
+  ])("on an image install with %s the plain line points at the notice", async (_what, extra, available) => {
+    stubFetchByUrl({
+      "/api/runner-report": { live: [live], update: null },
+      "/api/maintenance": { on: false, last: null },
+      "/api/maintenance/history": [],
+      "/api/self-deploy": { enabled: false },
+      "/api/self-deploy/wait": {},
+      "/api/self-deploy/history": [],
+      "/api/release-watch": { active: true, current: "202611280514", channel: "stable", enabled: true, ntfy: false, checkedAt: null, couldntCheck: false, available, install: { linked: true, updater: { stage: "idle", version: null, error: null, report: null, ...extra } } },
+    });
+    render(<SelfDeploy go={() => {}} />);
+    expect((await screen.findByTestId("updates-image-line")).textContent).toBe("You run 202611280514. New releases appear here; see the notice above for what to do now.");
+  });
+
+  it("a finished update message with nothing else to do keeps the plain 'nothing to do now' line", async () => {
+    stubFetchByUrl({
+      "/api/runner-report": { live: [live], update: null },
+      "/api/maintenance": { on: false, last: null },
+      "/api/maintenance/history": [],
+      "/api/self-deploy": { enabled: false },
+      "/api/self-deploy/wait": {},
+      "/api/self-deploy/history": [],
+      "/api/release-watch": { active: true, current: "202611291200", channel: "stable", enabled: true, ntfy: false, checkedAt: null, couldntCheck: false, available: null, install: { linked: true, updater: { stage: "done", version: "202611291200", error: null, report: { level: "info", text: "Updated to 202611291200.", acknowledged: false } } } },
+    });
+    render(<SelfDeploy go={() => {}} />);
+    expect((await screen.findByTestId("updates-image-line")).textContent).toBe("You run 202611291200. New releases appear here; nothing to do now.");
   });
 
   it("the fleet list tags a swapping runner Updating and a frozen one Paused", async () => {

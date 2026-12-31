@@ -1,7 +1,7 @@
 // What keeps a runner busy (BOS-1471): agent work runs plus running check jobs. One function for both readers: the
 // runner drain (maintenance.ts: a swap waits for a company that is busy) and the quiet-host wait of a server update
 // (deploy-wait.ts, BOS-420). A swap that only looked at agent runs killed merge checks that were still going.
-import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, type SQL, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { checkJobs, runs } from "../db/schema.js";
 import { DEFAULT_NO_OUTPUT_MINUTES } from "./check-queue.js";
@@ -119,6 +119,19 @@ export async function workerChecks(db: Db): Promise<Array<{ id: string; companyI
  * same kind and scope usually takes (the mean of the last five that passed; null with none). Only checks on a runner.
  */
 export async function runnerChecks(db: Db, at: Date): Promise<RunnerCheck[]> {
+  return listChecks(db, at, and(eq(checkJobs.state, "running"), isNull(checkJobs.workerId), liveOnRunner(at))!);
+}
+
+/**
+ * BOS-4473: the running checks a waiting server update counts (serverWaitChecks), named, for the wrap-up banner tied to
+ * that update. On 20 Dec 10:50 the banner read runnerChecks and said "Waiting for 1 check (BOS-3472)" while the quiet
+ * wait and its card counted 3 merge checks: the other two ran on a check worker, which runnerChecks leaves out.
+ */
+export async function serverWaitCheckList(db: Db, at: Date): Promise<RunnerCheck[]> {
+  return listChecks(db, at, serverWaitWhere()!);
+}
+
+async function listChecks(db: Db, at: Date, where: SQL): Promise<RunnerCheck[]> {
   const live = await db
     .select({
       id: checkJobs.id,
@@ -129,7 +142,7 @@ export async function runnerChecks(db: Db, at: Date): Promise<RunnerCheck[]> {
       ticket: jobTicketRef(),
     })
     .from(checkJobs)
-    .where(and(eq(checkJobs.state, "running"), isNull(checkJobs.workerId), liveOnRunner(at)))
+    .where(where)
     .orderBy(checkJobs.startedAt);
   // lost on restart, harmless because it is a per-call cache local to this function, rebuilt on every call
   const usual = new Map<string, number | null>();

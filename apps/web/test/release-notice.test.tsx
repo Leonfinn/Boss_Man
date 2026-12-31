@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { ReleaseNotice } from "../src/pages/settings/ReleaseNotice";
 import { stubFetchByUrl } from "./stub-fetch";
@@ -82,6 +82,42 @@ describe("ReleaseNotice", () => {
     await waitFor(() => expect(posts).toEqual(["ack"]));
   });
 
+  // BOS-4610: an unread report is shown while the updater's stage is idle too (the self-update and reconnect notices).
+  it("shows an unread notice when the updater's stage is idle, and Got it clears it", async () => {
+    const posts: string[] = [];
+    const text = "The updater updated to 0.1.0-beta.3. Its network name didn't attach straight away; it reconnects by itself within 5 minutes. No action is needed.";
+    stubFetchByUrl({
+      "/api/release-watch": { ...base, available: null, install: { linked: true, updater: { stage: "idle", version: "0.1.0-beta.3", error: null, report: { level: "problem", text, acknowledged: false } } } },
+      "/api/release-watch/ack": () => {
+        posts.push("ack");
+        return {};
+      },
+    });
+    render(<ReleaseNotice />);
+    expect((await screen.findByRole("alert")).textContent).toContain(text);
+    fireEvent.click(screen.getByRole("button", { name: "Got it" }));
+    await waitFor(() => expect(posts).toEqual(["ack"]));
+  });
+
+  it("shows the updater-updated line when it is left unread while idle", async () => {
+    stubFetchByUrl({
+      "/api/release-watch": { ...base, available: null, install: { linked: true, updater: { stage: "idle", version: "0.1.0-beta.3", error: null, report: { level: "info", text: "The updater itself was updated to 0.1.0-beta.3.", acknowledged: false } } } },
+    });
+    render(<ReleaseNotice />);
+    expect(await screen.findByText(/The updater itself was updated to 0\.1\.0-beta\.3/)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("does not show an acknowledged report left while idle", async () => {
+    stubFetchByUrl({
+      "/api/release-watch": { ...base, available: null, install: { linked: true, updater: { stage: "idle", version: "0.1.0-beta.3", error: null, report: { level: "info", text: "The updater itself was updated to 0.1.0-beta.3.", acknowledged: true } } } },
+    });
+    render(<ReleaseNotice />);
+    expect(await screen.findByText(/You run 0\.1\.0-beta\.2/)).toBeTruthy();
+    expect(screen.queryByText(/The updater itself was updated/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Got it" })).toBeNull();
+  });
+
   it("turns the daily check off, and the phone push on", async () => {
     const puts: unknown[] = [];
     stubFetchByUrl({
@@ -99,7 +135,7 @@ describe("ReleaseNotice", () => {
     await waitFor(() => expect(puts).toEqual([{ ntfy: true }, { enabled: false }]));
   });
 
-  it("shows updater server watch, outside heartbeat status, and the Docker/dead-host known limit (BOS-4040)", async () => {
+  it("shows updater server watch, truthful Route saved vs Connected wording, config warnings, and compose log-cap notice (BOS-4040, BOS-4180, BOS-4126)", async () => {
     const watch = {
       version: 1 as const,
       enabled: true,
@@ -107,32 +143,70 @@ describe("ReleaseNotice", () => {
       state: "healthy" as const,
       consecutiveFails: 0,
       alertChannel: "ntfy_local" as const,
+      alertDeliveryProved: false,
       heartbeatConfigured: false,
       downSince: null,
       pausedUntil: null,
       lastIncident: null,
+      configWarnings: ["HEARTBEAT_URL (UPDATER_HEARTBEAT_URL) must start with http:// or https://; outside heartbeat pings were disabled."],
     };
-    stubFetchByUrl({
-      "/api/release-watch": { ...base, available: null, install: { linked: true, updater: { stage: "idle", version: null, error: null, report: null, watch } } },
-    });
-    const { unmount } = render(<ReleaseNotice />);
-    const box = await screen.findByTestId("updater-watch");
-    expect(box.textContent).toContain("Server watch: Active (server answering)");
-    expect(box.textContent).toContain("Phone alerts: Connected (bundled ntfy)");
-    expect(screen.getByTestId("updater-watch-heartbeat").textContent).toContain("Outside heartbeat: Not set");
-    expect(box.textContent).toContain("stuck Docker daemon or a dead host is not covered without an outside heartbeat");
-    expect(box.textContent).toContain("download the newer docker-compose.images.yml from the release page first");
-    unmount();
-
+    const composeLogCaps = {
+      uncapped: ["db", "backup", "proxy"],
+      ceilingMb: 30,
+      checkedAt: "2026-12-22T19:00:00Z",
+    };
     stubFetchByUrl({
       "/api/release-watch": {
         ...base,
         available: null,
-        install: { linked: true, updater: { stage: "idle", version: null, error: null, report: null, watch: { ...watch, heartbeatConfigured: true } } },
+        install: { linked: true, updater: { stage: "idle", version: null, error: null, report: null, watch, composeLogCaps } },
+      },
+    });
+    const { unmount } = render(<ReleaseNotice />);
+    const box = await screen.findByTestId("updater-watch");
+    expect(box.textContent).toContain("Server watch: Active (server answering)");
+    expect(box.textContent).toContain("Phone alerts: Route saved (bundled ntfy)");
+    expect(box.textContent).not.toContain("Phone alerts: Connected");
+    expect(screen.getByTestId("updater-watch-heartbeat").textContent).toContain("Outside heartbeat: Not set");
+    expect(box.textContent).toContain("stuck Docker daemon or a dead host is not covered without an outside heartbeat");
+    expect(box.textContent).toContain("download the newer docker-compose.images.yml from the release page first");
+    const warnings = screen.getByTestId("updater-watch-warnings");
+    expect(warnings.textContent).toContain("HEARTBEAT_URL");
+    const logCap = screen.getByTestId("compose-log-cap-notice");
+    expect(logCap.textContent).toContain("db, backup, proxy");
+    expect(logCap.textContent).toContain("30 MB");
+    expect(logCap.textContent).toContain("database volume and backups are untouched");
+    expect(logCap.textContent).toContain("docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy");
+    // The command takes Boss Man offline for a moment: said before the owner runs it.
+    expect(logCap.textContent).toContain("It restarts the database, so Boss Man is offline while that happens");
+    expect(within(logCap).getByRole("link", { name: "release page" }).getAttribute("href")).toMatch(/^https:\/\/github\.com\/.+\/releases$/);
+    expect(box.textContent).toContain("This changes to Connected once a real outage alert has been delivered");
+    unmount();
+
+    // Once alert delivery is proved and compose log caps are applied, switches to "Connected" and hides warnings/log-cap notice
+    stubFetchByUrl({
+      "/api/release-watch": {
+        ...base,
+        available: null,
+        install: {
+          linked: true,
+          updater: {
+            stage: "idle",
+            version: null,
+            error: null,
+            report: null,
+            watch: { ...watch, alertDeliveryProved: true, heartbeatConfigured: true, configWarnings: undefined },
+            composeLogCaps: { uncapped: [], ceilingMb: 30, checkedAt: "2026-12-22T19:05:00Z" },
+          },
+        },
       },
     });
     render(<ReleaseNotice />);
     expect((await screen.findByTestId("updater-watch-heartbeat")).textContent).toContain("Outside heartbeat: Set");
+    expect(screen.getByTestId("updater-watch").textContent).toContain("Phone alerts: Connected (bundled ntfy)");
+    expect(screen.getByTestId("updater-watch").textContent).not.toContain("This changes to Connected");
     expect(screen.getByTestId("updater-watch").textContent).toContain("stuck Docker daemon or a dead host is not covered without an outside heartbeat");
+    expect(screen.queryByTestId("updater-watch-warnings")).toBeNull();
+    expect(screen.queryByTestId("compose-log-cap-notice")).toBeNull();
   });
 });

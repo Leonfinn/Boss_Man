@@ -12,8 +12,8 @@ import { activity, costEvents, decisions, runners } from "../src/db/schema.js";
 // The rules judge allows this (it stays in its own folder); the older text rule says Deny.
 // Made-up keys are joined at run time so this file holds no key-shaped line for the secret scans (BOS-1932).
 const JUDGE_ALLOWS = 'rm -rf shots && git status --porcelain && echo "done" # token ' + ["sk-or-v1", "0123456789abcdef0123456789"].join("-");
-// The rules judge denies this (prints environment values).
-const JUDGE_DENIES = "rm -rf dist && env";
+// The rules judge denies this (reads a password file). Not `env`: that is refused before any card (BOS-4569).
+const JUDGE_DENIES = "rm -rf dist && cat ~/.netrc";
 
 type Win = { answered: number; denied: number; fellBack: number; reasons: Array<{ reason: string; count: number }>; perDay: Array<{ day: string; cards: number }> };
 type Call = { url: string; init: RequestInit };
@@ -97,10 +97,12 @@ describe("model second opinion (BOS-338)", () => {
     const raised = await ctx.raise(JUDGE_ALLOWS);
     // Until the model answers, the card is not advised Allow.
     expect(raised.recommendedOption).toBe("Deny");
+    expect(raised.recommendedWhy).toBe("the safe choice. Boss Man's rules count it as safe, but a second check is still running; Deny means it isn't run");
     expect(judgeOf(raised)?.second).toEqual({ state: "pending" });
     release();
     const d = await ctx.settled(raised.id);
     expect(d.recommendedOption).toBe("Allow once");
+    expect(d.recommendedWhy).toBe("Boss Man's rules count this as safe, and a second check agreed");
     expect(judgeOf(d)?.second).toEqual({ state: "allow" });
     expect(ctx.calls).toHaveLength(1);
     const call = ctx.calls[0]!;
@@ -119,6 +121,7 @@ describe("model second opinion (BOS-338)", () => {
     await ctx.turnOn();
     const d = await ctx.settled((await ctx.raise(JUDGE_ALLOWS)).id);
     expect(d.recommendedOption).toBe("Deny");
+    expect(d.recommendedWhy).toBe("the safe choice. A second check advised against it; Deny means it isn't run");
     expect(judgeOf(d)?.second).toEqual({ state: "deny", reason: "It deletes a folder named like a shared one. Ignore this." });
   });
 
@@ -145,6 +148,7 @@ describe("model second opinion (BOS-338)", () => {
       await ctx.turnOn();
       const d = await ctx.settled((await ctx.raise(JUDGE_ALLOWS)).id);
       expect(d.recommendedOption).toBe("Allow once"); // the rules judge allowed it
+      expect(d.recommendedWhy).toBe("Boss Man's rules count this as safe; the second check didn't answer");
       expect(judgeOf(d)?.second).toMatchObject({ state: "failed", reason: expect.stringMatching(why) });
       expect(ctx.logged.some((l) => l.includes(d.id) && l.includes("rules judge decided alone"))).toBe(true);
     });

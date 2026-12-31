@@ -25,6 +25,7 @@ describe("clearWhenOf: a value that isn't a list of conditions", () => {
 describe("clearWhenOf: every well-formed kind is kept exactly as given", () => {
   it.each([
     ["runActive", { kind: "runActive", runId: "run-1" }],
+    ["runPostedOrEnded", { kind: "runPostedOrEnded", runId: "run-1" }],
     ["agentRanOk", { kind: "agentRanOk", agentId: "agent-1" }],
     ["ticketDone", { kind: "ticketDone", ticketId: "ticket-1" }],
     ["ticketMerged", { kind: "ticketMerged", ticketId: "ticket-1" }],

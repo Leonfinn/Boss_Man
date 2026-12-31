@@ -1,7 +1,7 @@
 // BOS-2717: a server made before the Install button existed (no updater link) is made again with the link by the updater itself.
 import { afterEach, describe, expect, test } from "vitest";
 import { relinkServer } from "../src/firststart.js";
-import { NEW_COMMIT } from "./fake-daemon.js";
+import { NEW_COMMIT, signalOf } from "./fake-daemon.js";
 import { closeAll, D_SERVER, setup } from "./swap-helpers.js";
 
 afterEach(closeAll);
@@ -22,7 +22,9 @@ describe("relinkServer", () => {
     expect(green.env.some((e) => e.startsWith("BOSSMAN_UPDATER_URL=http://"))).toBe(true);
     expect(green.env.some((e) => e.startsWith("BOSSMAN_UPDATER_KEY_FILE="))).toBe(true);
     expect(green.labels["com.bossman.release"]).toBe("0.0.9");
-    expect(writes(s.daemon.calls).some((x) => x.endsWith("/exec") || x.includes("-migrate"))).toBe(false);
+    // Telling a copy who is in charge is an exec too (BOS-4814): only a non-signal exec (pg_dump) counts as a backup.
+    const nonSignal = s.daemon.calls.filter((c) => !signalOf(c) && !c.path.startsWith("/exec/"));
+    expect(writes(nonSignal).some((x) => x.endsWith("/exec") || x.includes("-migrate"))).toBe(false);
   });
 
   test("a server not yet answering as leader is retried on the next call, not given up for the run", async () => {

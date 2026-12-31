@@ -59,8 +59,9 @@ export function reportFailure(err: unknown) {
 }
 
 /**
- * Ran for every answered request: one that took far longer than it should have means the server
+ * Ran for every answered read: one that took far longer than it should have means the server
  * stalled (it answered, but late), so the banner goes up until a check answers quickly again.
+ * Writes can legitimately be slow (a company delete removes folders), so the client skips them.
  */
 export function reportSlow(ms: number) {
   if (ms >= SLOW_MS) markDown();

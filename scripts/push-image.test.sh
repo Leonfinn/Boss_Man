@@ -26,6 +26,9 @@ if (( count <= STUB_FAILS )); then
     503) echo "ERROR: failed to push ghcr.io/example/boss-man-server: unexpected status from PUT request to https://ghcr.io/v2/example/boss-man-server/manifests/sha256:0: 503 Service Unavailable" >&2 ;;
     429) echo "ERROR: failed to push ghcr.io/example/boss-man-server: unexpected status from PUT request to https://ghcr.io/v2/example/boss-man-server/blobs/uploads/: 429 Too Many Requests" >&2 ;;
     deadline) echo "ERROR: failed to push ghcr.io/example/boss-man-server: failed to do request: Put \"https://ghcr.io/v2/x\": context deadline exceeded" >&2 ;;
+    blob_unknown)
+      echo "ERROR: failed to build: failed to solve: failed to push ghcr.io/example/boss-man-runner: errors:" >&2
+      for i in $(seq 1 40); do echo "unknown: blob unknown to registry - sha256:$i" >&2; done ;;
     denied) echo "ERROR: failed to push ghcr.io/example/boss-man-server: denied: permission_denied: write_package" >&2 ;;
     build) echo "ERROR: failed to solve: process \"/bin/sh -c pnpm build\" did not complete successfully: exit code: 1" >&2 ;;
     build_eof)
@@ -68,6 +71,11 @@ for err in 429 deadline; do
   STUB_ERROR="$err" run || fail "a $err was not retried: $(cat "$t/out")"
   [ "$(wc -l <"$t/args")" -eq 2 ] || fail "expected 2 attempts on $err, got $(wc -l <"$t/args")"
 done
+
+# BOS-5240: ghcr.io reported many blobs unknown during the push; it is retried even with more than the tail-30 lines.
+mkstub 1
+STUB_ERROR=blob_unknown run || fail "a blob unknown to registry push was not retried: $(cat "$t/out")"
+[ "$(wc -l <"$t/args")" -eq 2 ] || fail "expected 2 attempts on blob unknown, got $(wc -l <"$t/args")"
 
 # A clean push runs once and its output still reaches the job log.
 mkstub 0

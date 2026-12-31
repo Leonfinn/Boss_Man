@@ -87,7 +87,7 @@ describe("token end dates (BOS-2825)", () => {
     expect(cards[0]!.question).toContain("Claude setup-token");
     expect(cards[0]!.question).toContain("Settings → Secrets, find App Co Claude token and paste the new value in its Rotate box");
     expect(cards[0]!.question).toContain("claude setup-token");
-    expect(clearWhenOf(cards[0]!.context)).toEqual([{ kind: "secretReplaced", secretId, version: 1 }]);
+    expect(clearWhenOf(cards[0]!.context)).toEqual([{ kind: "secretReplaced", secretId, version: 1, expiresAt: ends }]);
     // A second pass the same day, and the next day, raises nothing more while it is open.
     expect(await pass(c)).toEqual([]);
     now.at = new Date(Date.parse(`${ends}T00:00:00Z`) - 5 * DAY);
@@ -100,6 +100,36 @@ describe("token end dates (BOS-2825)", () => {
     expect(closed!.status).toBe("withdrawn");
     expect(closed!.question).toBe(cards[0]!.question);
     expect((closed!.context as { withdrawn?: { note?: string } }).withdrawn?.note).toMatch(/a new value was saved for App Co Claude token/);
+  });
+
+  it("an answered token or backup card stays quiet for a day, then asks again while the problem lasts (BOS-4788)", async () => {
+    const start = new Date("2026-11-27T09:00:00Z");
+    const now = { at: start };
+    const c = (ctx = await setup(now));
+    const later = (hours: number) => new Date(now.at.getTime() + hours * 3_600_000);
+    await c.save({ name: "App Co git token", kind: "generic", value: GIT_TOKEN, endsOn: day(start, 6) });
+    await c.dailyBackup.check();
+    now.at = later(37);
+    const both = async () => {
+      await c.tokenExpiry.check();
+      await c.dailyBackup.check();
+      const all = await c.db.select().from(decisions);
+      const of = (kind: string) => all.filter((d) => (d.context as { ladder?: { kind?: string } }).ladder?.kind === kind);
+      return { token: of("token_expiry"), backup: of("daily_backup_stale") };
+    };
+    const first = await both();
+    for (const card of [...first.token, ...first.backup]) {
+      const answered = await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: (card.options as string[])[0] });
+      expect(answered.statusCode).toBe(200);
+    }
+    for (const hours of [0, 1, 22]) {
+      now.at = later(hours);
+      const quiet = await both();
+      expect([quiet.token.length, quiet.backup.length]).toEqual([1, 1]);
+    }
+    now.at = later(2);
+    const again = await both();
+    expect([again.token.map((d) => d.status).sort(), again.backup.map((d) => d.status).sort()]).toEqual([["answered", "open"], ["answered", "open"]]);
   });
 
   it("does not warn again when the owner replaces the token with no new date, and an Add leaves the old secret's card alone", async () => {
@@ -124,6 +154,56 @@ describe("token end dates (BOS-2825)", () => {
     const added = (await c.save({ name: "App Co git token 2", kind: "generic", value: GIT_TOKEN, endsOn: day(now.at, 4) })).json() as { secret: { id: string } };
     expect(await pass(c)).toEqual([added.secret.id]);
     expect(await openCards(c)).toHaveLength(1);
+  });
+
+  it("closes the card when the end date is cleared or changed on its own, and raises a new card for a new date (BOS-4012)", async () => {
+    const at = new Date("2026-11-27T09:00:00Z");
+    const now = { at };
+    const c = (ctx = await setup(now));
+    const ends = day(at, 4);
+    const first = (await c.save({ name: "App Co token one", kind: "generic", value: GIT_TOKEN, endsOn: ends })).json() as { secret: { id: string } };
+    expect(await pass(c)).toEqual([first.secret.id]);
+    // Clearing the date on the stored secret (a PATCH with null) closes the card and leaves none behind.
+    await c.req("PATCH", `/api/secrets/${first.secret.id}`, { endsOn: null });
+    await c.alerts.sweep();
+    expect(await openCards(c)).toHaveLength(0);
+    const [closed] = await allCards(c);
+    expect(closed!.status).toBe("withdrawn");
+    expect((closed!.context as { withdrawn?: { note?: string } }).withdrawn?.note).toMatch(/end date was removed from App Co token one/);
+    expect(await pass(c)).toEqual([]);
+
+    // Moving the date to a later day closes the old card, and the next pass raises one naming the new date.
+    const second = (await c.save({ name: "App Co token two", kind: "generic", value: GIT_TOKEN, endsOn: ends })).json() as { secret: { id: string } };
+    expect(await pass(c)).toEqual([second.secret.id]);
+    const later = day(at, 6);
+    await c.req("PATCH", `/api/secrets/${second.secret.id}`, { endsOn: later });
+    await c.alerts.sweep();
+    const old = (await allCards(c)).find((d) => (d.context as { tokenExpiry?: { secretId: string } }).tokenExpiry?.secretId === second.secret.id);
+    expect(old!.status).toBe("withdrawn");
+    expect((old!.context as { withdrawn?: { note?: string } }).withdrawn?.note).toMatch(/end date for App Co token two was changed/);
+    expect(await pass(c)).toEqual([second.secret.id]);
+    const [fresh] = await openCards(c);
+    expect((fresh!.context as { tokenExpiry?: { expiresAt?: string } }).tokenExpiry?.expiresAt).toBe(later);
+  });
+
+  it("closes an expiry card raised before this change, whose clearWhen has no expiresAt (BOS-4012)", async () => {
+    const at = new Date("2026-11-27T09:00:00Z");
+    const now = { at };
+    const c = (ctx = await setup(now));
+    const ends = day(at, 4);
+    const first = (await c.save({ name: "Old card token", kind: "generic", value: GIT_TOKEN, endsOn: ends })).json() as { secret: { id: string } };
+    expect(await pass(c)).toEqual([first.secret.id]);
+    const [card] = await openCards(c);
+    // The old shape: clearWhen has no expiresAt, but context.tokenExpiry.expiresAt records the date.
+    const oldContext = { ...(card!.context as Record<string, unknown>), clearWhen: [{ kind: "secretReplaced", secretId: first.secret.id, version: 1 }] };
+    await c.db.update(decisions).set({ context: oldContext }).where(eq(decisions.id, card!.id));
+    expect(clearWhenOf(oldContext)).toEqual([{ kind: "secretReplaced", secretId: first.secret.id, version: 1, expiresAt: ends }]);
+    await c.req("PATCH", `/api/secrets/${first.secret.id}`, { endsOn: null });
+    await c.alerts.sweep();
+    expect(await openCards(c)).toHaveLength(0);
+    const [closed] = await allCards(c);
+    expect(closed!.status).toBe("withdrawn");
+    expect((closed!.context as { withdrawn?: { note?: string } }).withdrawn?.note).toMatch(/end date was removed from Old card token/);
   });
 
   it("raises no reminder for a token saved before this change, which has no date", async () => {
@@ -162,6 +242,7 @@ describe("the expiry card's words", () => {
     expect(text).toContain("token **App Co git token** ends 1 Dec 2026 (in 4 days)");
     expect(text).toContain("on GitHub, make a fine-grained token");
     expect(text).toContain("Settings → Secrets, find App Co git token and paste the new value in its Rotate box");
+    expect(text).toContain('tick "The new value expires" and give it an end date');
     expect(text).toContain("closes by itself");
   });
 

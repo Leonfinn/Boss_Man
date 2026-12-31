@@ -23,6 +23,11 @@ const want = (c: Case): string => (BOS377_DENY.has(c.id.slice(0, 8)) || BOS706_D
 // BOS-4364: time CPU, not wall clock, like BOS-2212. On a crowded check-worker-image run the wall-clock ratio hit 43 against a
 // limit of 40 because the long run lost a time slice the short one fitted between; CPU time leaves out time spent waiting for a CPU.
 const SLOWDOWN_LIMIT = 30;
+// BOS-4866: always taking 18 rounds is itself a wall-clock limit: on a crowded GitHub machine one input's rounds ran past vitest's
+// 5 s per-test timeout with the ratio fine (as in BOS-4373 and BOS-4540). So after 3 warm-up and 3 counted rounds, stop once
+// SAMPLING_MS has gone by. Nothing is judged on it: a scan that went quadratic is far past the ratio limit in any one round
+// ("the ratio still catches a quadratic scan" below).
+const SAMPLING_MS = 1500;
 function slowdown(run: (cmd: string) => unknown, cmd: string): number {
   const plain = "echo ".repeat(Math.ceil(cmd.length / 5));
   const time = (c: string) => {
@@ -31,6 +36,7 @@ function slowdown(run: (cmd: string) => unknown, cmd: string): number {
     const d = process.cpuUsage(t);
     return (d.user + d.system) / 1000;
   };
+  const began = Date.now();
   // Warm up first (JIT), then alternate the two runs and keep the best of each.
   for (let i = 0; i < 3; i++) {
     time(cmd);
@@ -38,12 +44,21 @@ function slowdown(run: (cmd: string) => unknown, cmd: string): number {
   }
   let hostile = Infinity;
   let base = Infinity;
-  for (let i = 0; i < 15; i++) {
+  for (let i = 0; i < 15 && (i < 3 || Date.now() - began < SAMPLING_MS); i++) {
     hostile = Math.min(hostile, time(cmd));
     base = Math.min(base, time(plain));
   }
   return hostile / Math.max(base, 0.05); // the floor keeps a timer-resolution baseline from inflating the ratio
 }
+it("the ratio still catches a quadratic scan", () => {
+  // A stand-in for a judge gone quadratic on one shape: it re-reads the rest of the line from every "(", and a plain line has none.
+  const quadratic = (cmd: string) => {
+    let n = 0;
+    for (let i = 0; i < cmd.length; i++) if (cmd[i] === "(") for (let j = i; j < cmd.length; j++) n += cmd.charCodeAt(j);
+    return n;
+  };
+  expect(slowdown(quadratic, "(".repeat(4_000))).toBeGreaterThan(SLOWDOWN_LIMIT);
+});
 const agree = (cs: Case[]) =>cs.filter((c) => run(c) === want(c)).length;
 
 describe("rules judge against the BOS-329 cases", () => {
@@ -315,11 +330,10 @@ describe("rules judge: write allow-list (BOS-357)", () => {
       "sed --in-place 's/a/b/' /home/node/.bashrc", "tar -xPf a.tar", "tar xf a.tar --absolute-names", "pip install --user x", "7z x a.7z -o/home/node", "7za x a.7z -o/home/node/x", "xargs -I{} sh -c 'echo x > {}' <<< /home/node/.bashrc",
     ]);
     allows(["git config --get user.name", "git config --list", "git commit -m 'update config'", "python3 -c \"print(1)\"", "python3 -c \"open('/tmp/x','w').write('y')\""]);
-    it("reads adversarial inline code in linear time", () => {
-      for (const cmd of ['python3 -c "open(' + " ".repeat(3900), 'python3 -c "open(' + " ".repeat(9000)]) {
-        // an unclosed call writes nothing, so the verdict is not the point: the time is
-        expect(slowdown(judge, cmd)).toBeLessThan(SLOWDOWN_LIMIT);
-      }
+    // One test per input (BOS-4866, see the quote-removal scan below).
+    it.each([3900, 9000])("reads adversarial inline code in linear time: %i spaces", (spaces) => {
+      // an unclosed call writes nothing, so the verdict is not the point: the time is
+      expect(slowdown(judge, 'python3 -c "open(' + " ".repeat(spaces))).toBeLessThan(SLOWDOWN_LIMIT);
     });
   });
 
@@ -479,10 +493,16 @@ describe("rules judge: write allow-list (BOS-357)", () => {
       "`which node` -e \"require('fs').writeFileSync('/home/node/.bashrc','x')\"",
     ]);
     allows(["git config --get a && git config --get b", "git log --oneline | head -3"]);
-    it("scans a long run of git -c options in linear time", () => {
-      for (const cmd of ["x=1 " + "$p ".repeat(2000), "$p " + "-c ".repeat(5000), "git " + "--git-dir x ".repeat(3000) + "status","git" + " -c".repeat(60) + " x", "git" + " -c".repeat(5000) + " x", "git" + " -c a=b".repeat(500) + " status"]) {
-        expect(slowdown(judge, cmd)).toBeLessThan(SLOWDOWN_LIMIT);
-      }
+    // One test per input (BOS-4866, see the quote-removal scan below).
+    it.each([
+      ["unknown words", "x=1 " + "$p ".repeat(2000)],
+      ["an unknown program with -c", "$p " + "-c ".repeat(5000)],
+      ["--git-dir", "git " + "--git-dir x ".repeat(3000) + "status"],
+      ["60 bare -c", "git" + " -c".repeat(60) + " x"],
+      ["5000 bare -c", "git" + " -c".repeat(5000) + " x"],
+      ["-c with a value", "git" + " -c a=b".repeat(500) + " status"],
+    ])("scans a long run of git -c options in linear time: %s", (_name, cmd) => {
+      expect(slowdown(judge, cmd)).toBeLessThan(SLOWDOWN_LIMIT);
     });
   });
 });
@@ -1209,17 +1229,16 @@ describe("rules judge: quoted targets, obfuscated -c strings, more shells, shred
     "find /tmp/out -name '*.log' | xargs ls",
   ]);
 
-  it("stays fast on hostile input built for the new quote-removal scan", () => {
-    // Dougal's BOS-697 ReDoS lesson (lesson 17) applies to any new regex: the dequote scan and the target scan must stay
-    // linear on a long run of escapes and quoted pieces that never closes.
-    for (const cmd of [
-      "rm " + "$'".repeat(400) + "(",
-      "rm " + "\\/".repeat(4_000) + "(",
-      "sh -c " + "'\"".repeat(1_000) + "(",
-    ]) {
-      // A ratio against a plain line of the same length (see slowdown): it still catches the scan going quadratic.
-      expect(slowdown(judge, cmd)).toBeLessThan(SLOWDOWN_LIMIT);
-    }
+  // Dougal's BOS-697 ReDoS lesson (lesson 17) applies to any new regex: the dequote scan and the target scan must stay
+  // linear on a long run of escapes and quoted pieces that never closes. One test per input, as BOS-4373 did below: the three
+  // together passed vitest's 5 s per-test timeout on a crowded GitHub run (BOS-4866), with the ratio itself fine.
+  it.each([
+    ["unclosed $' pieces", "rm " + "$'".repeat(400) + "("],
+    ["escaped slashes", "rm " + "\\/".repeat(4_000) + "("],
+    ["mixed quotes after sh -c", "sh -c " + "'\"".repeat(1_000) + "("],
+  ])("stays fast on hostile input built for the new quote-removal scan: %s", (_name, cmd) => {
+    // A ratio against a plain line of the same length (see slowdown): it still catches the scan going quadratic.
+    expect(slowdown(judge, cmd)).toBeLessThan(SLOWDOWN_LIMIT);
   });
 
   // BOS-4373: one test per shape. All three in one test took 7.6 s on a crowded GitHub run and hit vitest's 5 s per-test timeout
@@ -2032,53 +2051,20 @@ describe("rules judge: rules-judge rolling follow-ups (BOS-744)", () => {
     "echo / | parallel --halt echo perl -e 'unlink @ARGV'",
     "echo / | parallel --timeout echo perl -e 'unlink @ARGV'",
   ])("deny: xargs/parallel option value is not the program: %s", (cmd) => expect(judge(cmd).verdict).toBe("deny"));
-  it("reads long hostile input in linear time", () => {
-    const inputs = [
-      "cat `bash <<'E'` " + "x ".repeat(2000) + "\nrm -rf /etc\nE",
-      "cat x " + "`".repeat(3000) + " <<'A'\n" + "| tee ".repeat(500) + "\nA",
-      // The xargs/parallel option scan (BOS-744) reads each option word once: a long chain of unknown options stays linear.
-      "echo / | xargs " + "--unknown ".repeat(600) + "echo perl",
-      "echo / | parallel " + "-" + "z".repeat(3000) + " echo",
-    ];
-    for (const cmd of inputs) {
-      expect(cmd.length).toBeLessThan(10_000);
-      expect(slowdown(judge, cmd)).toBeLessThan(SLOWDOWN_LIMIT);
-    }
+  // One test per input (as BOS-4373 did for the nested -c shapes): the five slowdown reads together can pass the 5 s
+  // per-test timeout on a crowded GitHub run (BOS-4540). The limit and the ratio are unchanged.
+  it.each([
+    "cat `bash <<'E'` " + "x ".repeat(2000) + "\nrm -rf /etc\nE",
+    "cat x " + "`".repeat(3000) + " <<'A'\n" + "| tee ".repeat(500) + "\nA",
+    // The xargs/parallel option scan (BOS-744) reads each option word once: a long chain of unknown options stays linear.
+    "echo / | xargs " + "--unknown ".repeat(600) + "echo perl",
+    "echo / | parallel " + "-" + "z".repeat(3000) + " echo",
+    // An unclosed `((` run (BOS-4347 / BOS-4419): the arithmetic skip reads to the end once, not from every `((`.
+    "cat <<'A' " + "((".repeat(1500) + "\n" + "> >(".repeat(800) + "A",
+  ])("reads long hostile input in linear time: %s", (cmd) => {
+    expect(cmd.length).toBeLessThan(10_000);
+    expect(slowdown(judge, cmd), `${cmd.slice(0, 30)}…`).toBeLessThan(SLOWDOWN_LIMIT);
   });
-  // An unclosed `((` run is NOT linear today: the arithmetic skip (permission-judge.ts, "Arithmetic `$((1<<2))`") looks for the
-  // closing `))` from every `((` and reads to the end of the line each time, so the cost grows with the square of the length (BOS-4347
-  // tracks the fix). A plain `echo` line is no fair baseline for it (37-46x on a quiet machine, over 300x on a busy one, because
-  // the plain line takes about 1 ms and the scan 80 ms or more), so it is timed against itself: the same line at two sizes, in
-  // turn. Linear work costs 4x, today's quadratic scan 12-20x (measured at 1 and 1/4 size, on a quiet machine and on one CPU
-  // shared with busy loops alike), a cubic one 64x; the limit of 40 lets today's scan pass and fails a worse one.
-  // BOS-4364: this uses CPU time, not wall clock, for the same reason as the BOS-2212 speed test. On the check-worker-image job
-  // (run 49985726318, beside other test files on a shared CPU) wall-clock time grew to 43x from scheduler wait, though the same
-  // work cost about 12x in CPU time; the limit of 40 is unchanged and still fails a worse-than-quadratic scan.
-  // Once BOS-4347 is fixed this input moves into the list above and this test goes.
-  it("reads an unclosed `((` run no worse than quadratically", () => {
-    const build = (n: number) => "cat <<'A' " + "((".repeat(Math.round(1500 * n)) + "\n" + "> >(".repeat(Math.round(800 * n)) + "A";
-    expect(build(1).length).toBeLessThan(10_000);
-    const time = (c: string) => {
-      const t = process.cpuUsage();
-      judge(c);
-      const d = process.cpuUsage(t);
-      return (d.user + d.system) / 1000;
-    };
-    // Full size against a quarter (smaller than that is a fraction of a ms, and timer noise swamps the ratio on a busy machine).
-    for (let i = 0; i < 3; i++) {
-      time(build(1));
-      time(build(0.25));
-    }
-    let big = Infinity;
-    let small = Infinity;
-    for (let i = 0; i < 15; i++) {
-      big = Math.min(big, time(build(1)));
-      small = Math.min(small, time(build(0.25)));
-    }
-    expect(big / Math.max(small, 0.05)).toBeLessThan(40);
-    // The 60 s is only vitest's own ceiling for the test (5 s by default): on a machine several times slower than ours the
-    // runs add up to seconds. It is not the speed check; the ratio above is.
-  }, 60_000);
 });
 
 // BOS-729 (Jane's round-2 review of BOS-715): the file-tool scan is linear, `shred` is a delete for the target-scope check,

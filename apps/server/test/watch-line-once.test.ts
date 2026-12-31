@@ -70,7 +70,7 @@ async function setup() {
   // One database serves every test in this file, and a sweep reads all of it. A sweep at the real clock reaches the
   // tickets earlier tests left at 1 Dec (their 7-day end is 8 Dec 12:00, so from 7 Dec 12:00 they are "ending" and
   // wake their own Dev). Keep only the wakes this company's agents get, so another test's rows can't change this one's result.
-  const sweep = (at: Date) => watchEndSweeps(db, { now: () => at, notify: async (agentId, i) => void (agentId === dev.id || agentId === co.ceo.id ? woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }) : null), close: (id) => work.updateTicket(id, { state: "done", outcome: "completed", overLimit: true }) });
+  const sweep = (at: Date) => watchEndSweeps(db, { now: () => at, notify: async (agentId, i) => void (agentId === dev.id || agentId === co.ceo.id ? woken.push({ agentId, reason: i.reason, ticketId: i.ticketId }) : null), close: (id, outcome, detail) => work.updateTicket(id, { state: "done", outcome: outcome ?? "completed", overLimit: true, ...(detail ? { moveDetail: detail } : {}) }) });
   const card = async (id: string) => {
     const cards = (await work.board(project.id)).columns.flatMap((c) => c.tickets);
     return cards.find((t) => t.id === id)!;
@@ -308,7 +308,8 @@ describe("BOS-2934: one watch, one entry", () => {
     const b = await c.build({ criteria: [BEFORE, PLAIN], at, liveDaysAgo: 0 });
     const k = await c.check(b.id, 2, PLAIN.text, { createdAt: at });
     const card = await c.card(k.id);
-    const expected = new Date(at.getTime() + 14 * DAY).toISOString();
+    // BOS-4626: an event watch ends 7 days after go-live on the Board too, not the old 14-day default.
+    const expected = new Date(at.getTime() + 7 * DAY).toISOString();
     expect(card.watchEndsAt).toBe(expected);
     expect((await c.card(b.id)).watchEndsAt).toBe(expected);
     // Not a check ticket and not merged: no watch date.
@@ -322,8 +323,9 @@ describe("BOS-2934: a check ticket always has an assignee", () => {
     const c = await setup();
     const at = new Date();
     const watch = { text: "Over 3 days live, no new stuck alerts appear", after: "merge" as const };
-    // Named nobody: the build's own assignee.
+    // Named nobody: the build's own assignee (BOS-4460: check opens once the build merges).
     const built = await c.work.createTicket(c.project.id, { title: "Build with a watch", state: "backlog", createdByAgentId: null, acceptanceCriteria: [BEFORE, watch], assigneeAgentId: c.dev.id });
+    await c.db.update(tickets).set({ mergeCommit: "a".repeat(40), mergedAt: at }).where(eq(tickets.id, built.id));
     const [made] = await openLongWatchChecks(c.db, c.work, built.id, { byAgentId: null, assigneeAgentId: null });
     expect((await c.row(made!.id)).assigneeAgentId).toBe(c.dev.id);
     // Built unassigned, assigned later: the sweep gives the check the build's assignee; a live build wakes them.

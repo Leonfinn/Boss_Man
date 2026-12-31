@@ -1,7 +1,7 @@
 // The sidebar (R72, R75): the company switcher at the top, then the screens in groups. Every
 // company screen shows the chosen company. On a phone the groups fold away behind Menu.
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { figureText } from "@boss-man/shared";
+import { figureText, PURPOSES, type Purpose } from "@boss-man/shared";
 import type { Company, Decision } from "../api";
 import { useMediaQuery } from "../hooks";
 import { usePinned } from "../pinned-pages";
@@ -89,22 +89,24 @@ function readOpen(phone: boolean): string[] {
   return phone ? [] : GROUP_IDS;
 }
 
-function CompanySwitcher({ companies, current, waiting, onPick, onCreate }: { companies: Company[]; current: Company | undefined; waiting: (id: string) => number; onPick: (id: string) => void; onCreate: (name: string) => Promise<void> }) {
+function CompanySwitcher({ companies, current, waiting, onPick, onCreate }: { companies: Company[]; current: Company | undefined; waiting: (id: string) => number; onPick: (id: string) => void; onCreate: (name: string, purpose?: Purpose) => Promise<void> }) {
   const [open, setOpen] = useState(false);
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState("");
+  const [purpose, setPurpose] = useState<Purpose | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const status = (c: Company) => {
     const n = waiting(c.id);
     return c.paused ? (["#5e6878", "Paused"] as const) : n ? (["#f0b75c", figureText("decisions.needYou", n)] as const) : (["#7fd3a5", `${c.agents.length} agent${c.agents.length === 1 ? "" : "s"}`] as const);
   };
+  const reset = () => (setName(""), setPurpose(null), setError(null));
   const create = (e: FormEvent) => {
     e.preventDefault();
     if (!name.trim() || creating) return;
     setCreating(true);
-    onCreate(name.trim()).then(
-      () => (setName(""), setAdding(false), setOpen(false), setError(null)),
+    onCreate(name.trim(), purpose ?? undefined).then(
+      () => (reset(), setAdding(false), setOpen(false)),
       (err: Error) => setError(err.message),
     ).finally(() => setCreating(false));
   };
@@ -141,13 +143,40 @@ function CompanySwitcher({ companies, current, waiting, onPick, onCreate }: { co
           </ul>
           {adding ? (
             <form onSubmit={create} className="switcher-new">
-              <label htmlFor="new-company" className="sr-only">
-                New company name
-              </label>
-              <input id="new-company" autoFocus maxLength={80} placeholder="Company name" value={name} onChange={(e) => setName(e.target.value)} />
-              <button type="submit" disabled={!name.trim() || creating}>
-                {creating ? "Creating…" : "Create"}
-              </button>
+              <div className="field">
+                <label htmlFor="new-company">New company name</label>
+                <input id="new-company" autoFocus maxLength={80} placeholder="e.g. Fernleaf" value={name} onChange={(e) => setName(e.target.value)} />
+              </div>
+              <fieldset className="switcher-new-purpose" style={{ border: 0, padding: 0, margin: 0 }}>
+                <legend>
+                  What is it for? <span className="muted">(optional — you can pick it later on the company's first screen)</span>
+                </legend>
+                <div className="switcher-purpose-cards">
+                  {PURPOSES.map((p) => (
+                    <label key={p.id} className={purpose === p.id ? "switcher-purpose picked" : "switcher-purpose"}>
+                      <input type="radio" name="new-company-purpose" checked={purpose === p.id} onChange={() => setPurpose(p.id)} />
+                      <span>
+                        <strong>{p.label}</strong>
+                        <small className="muted">{p.summary}</small>
+                      </span>
+                    </label>
+                  ))}
+                </div>
+                {purpose && (
+                  <button type="button" className="linkish" onClick={() => setPurpose(null)}>
+                    No purpose for now
+                  </button>
+                )}
+              </fieldset>
+              <small className="muted">After you create it, you approve its starter team on the company's first screen.</small>
+              <div className="switcher-new-actions">
+                <button type="submit" disabled={!name.trim() || creating}>
+                  {creating ? "Creating…" : "Create company"}
+                </button>
+                <button type="button" className="linkish" disabled={creating} onClick={() => (reset(), setAdding(false))}>
+                  Cancel
+                </button>
+              </div>
               {error && <small role="alert">{error}</small>}
             </form>
           ) : (
@@ -193,7 +222,7 @@ export function Sidebar(props: {
   narrow: boolean;
   onToggleCollapsed: () => void;
   onPickCompany: (id: string) => void;
-  onCreateCompany: (name: string) => Promise<void>;
+  onCreateCompany: (name: string, purpose?: Purpose) => Promise<void>;
   onEnableNotifications?: () => void;
   onLogout: () => void;
 }) {

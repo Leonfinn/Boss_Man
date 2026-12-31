@@ -350,10 +350,16 @@ fi
 pkg_dirs=(); while IFS= read -r d; do pkg_dirs+=("$d"); done < <(pnpm -r --workspace-concurrency=1 exec pwd 2>/dev/null | grep '^/' || true)
 [ "${#pkg_dirs[@]}" -gt 0 ] || { echo "check-all: could not list the workspace packages" >&2; exit 1; }
 export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=2048}"
+typecheck_failed=0
 for d in "${pkg_dirs[@]}"; do
   grep -q '"typecheck"' "$d/package.json" || continue
-  step "typecheck:${d##*/}" pnpm --dir "$d" run typecheck
+  step "typecheck:${d##*/}" pnpm --dir "$d" run typecheck || typecheck_failed=1
 done
+# BOS-4792: every package is typechecked first, so all the compile errors show at once; nothing long runs after one.
+if [ "$typecheck_failed" -ne 0 ]; then
+  echo "SKIP  build, tests, ShellCheck, shell tests: a typecheck failed"
+  exit 1
+fi
 unset NODE_OPTIONS  # the heap cap is for tsc only
 # The build runs before the tests (BOS-1071): the web tests that load the built page (wrap-up-layout, settings-walk, ...)
 # skip when apps/web/dist is missing, so with the build after them a change that broke them passed this gate and only GitHub CI saw it.

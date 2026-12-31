@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company, Notice } from "../src/api";
+import { freshFeedNotices } from "../src/App";
 import { Notifications } from "../src/pages/Notifications";
 import { NotificationSettings } from "../src/pages/settings/Notifications";
 import { stubFetchByUrl } from "./stub-fetch";
@@ -29,6 +30,31 @@ describe("notifications", () => {
     render(<Notifications feed={{ items: [notice("Nothing needed from you.")], unread: 1 }} onChanged={() => {}} />);
     expect(screen.getByText("Nothing needed from you.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Show all/ })).toBeNull();
+  });
+
+  // BOS-3724: a reminder about an open card is on the card's own row, not a second item.
+  it("says how many times a card's row was reminded, and nothing for a row never reminded", () => {
+    vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
+    const { rerender } = render(<Notifications feed={{ items: [{ ...notice("Needs you."), remindedCount: 2 }], unread: 1 }} onChanged={() => {}} />);
+    expect(screen.getByText("Reminded 2 times.")).toBeTruthy();
+    rerender(<Notifications feed={{ items: [{ ...notice("Needs you."), remindedCount: 1 }], unread: 1 }} onChanged={() => {}} />);
+    expect(screen.getByText("Reminded once.")).toBeTruthy();
+    rerender(<Notifications feed={{ items: [{ ...notice("Needs you."), remindedCount: 0 }], unread: 1 }} onChanged={() => {}} />);
+    expect(screen.queryByText(/Reminded/)).toBeNull();
+  });
+
+  // BOS-3724: a card's row alerts the browser again when its reminder count or reminder time changes, not only for a new id.
+  it("treats a row as fresh when its reminder count rises", () => {
+    const t = new Date(Date.now() + 60_000).toISOString();
+    const later = new Date(Date.now() + 120_000).toISOString();
+    const item = (id: string, remindedCount = 0, remindedAt: string | null = null) => ({ ...notice("x"), id, remindedCount, remindedAt });
+    const seen = new Map<string, string>();
+    expect(freshFeedNotices(seen, [item("a")]).map((n) => n.id)).toEqual(["a"]);
+    expect(freshFeedNotices(seen, [item("a")]).map((n) => n.id)).toEqual([]);
+    expect(freshFeedNotices(seen, [item("a", 1, t), item("b")]).map((n) => n.id)).toEqual(["a", "b"]);
+    expect(freshFeedNotices(seen, [item("a", 1, t)]).map((n) => n.id)).toEqual([]);
+    expect(freshFeedNotices(seen, [item("a", 2, t)]).map((n) => n.id)).toEqual(["a"]);
+    expect(freshFeedNotices(seen, [item("a", 2, later)]).map((n) => n.id)).toEqual(["a"]);
   });
 
   // BOS-2853: a chat reply mirrored into the feed can hold a fenced command; the feed shows the command, never the ``` lines.

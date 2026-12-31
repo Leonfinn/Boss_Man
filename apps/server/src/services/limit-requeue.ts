@@ -73,7 +73,7 @@ export function limitRequeue(db: Db, deps: { now: () => Date }) {
       const reason = `${LIMIT_HELD_PREFIX} waiting for ${account} until ${until.toISOString().slice(0, 16).replace("T", " ")} UTC`;
       const [made] = await db
         .insert(wakes)
-        .values({ companyId: w.companyId, agentId: w.agentId, ticketId: w.ticketId, reason: w.reason, note: w.note, priority: w.priority, causationDepth: w.causationDepth, causedByRunId: w.causedByRunId, causedByAgentId: w.causedByAgentId, status: "deferred", statusReason: reason, notBefore: until })
+        .values({ companyId: w.companyId, agentId: w.agentId, ticketId: w.ticketId, reason: w.reason, waitKind: w.waitKind, waitOutside: w.waitOutside, note: w.note, priority: w.priority, causationDepth: w.causationDepth, causedByRunId: w.causedByRunId, causedByAgentId: w.causedByAgentId, status: "deferred", statusReason: reason, notBefore: until })
         .returning({ id: wakes.id });
       await record(db, { companyId: w.companyId, agentId: w.agentId, ticketId: w.ticketId, kind: LIMIT_REQUEUE_KIND, summary: `Run refused for ${account}'s ${named.window}; its wake waits until ${until.toISOString()}.`, detail: { window: key, until: until.toISOString(), fundingSourceId: sourceId, wakeId: made!.id }, at: deps.now() });
       return { outcome: "requeued", wakeId: made!.id, until };

@@ -56,21 +56,9 @@ const UNCLOSED_SUB = /\$\(/g;
 // every one), and a differently-worded `<host-ip>` line fails. When a ticket removes a placeholder, delete its line; the
 // ratchet test in commands-gate.test.ts fails while a line no longer matches the real site, so a stale entry cannot linger
 // and re-allow a fixed block.
-export const RECORDED_PLACEHOLDERS = [
-  { page: "/guides/install-boss-man", placeholder: "<host-ip>", line: "BOSSMAN_BIND=<host-ip>" }, // BOS-4209: the .env heredoc's BOSSMAN_BIND
-  { page: "/guides/install-on-linux", placeholder: "<your user name>", line: "ssh <your user name>@<host-ip>" }, // BOS-4209: the ssh line
-  { page: "/guides/install-on-linux", placeholder: "<host-ip>", line: "ssh <your user name>@<host-ip>" }, // BOS-4209: the ssh line
-  { page: "/guides/install-on-proxmox", placeholder: "<your user name>", line: "ssh <your user name>@<host-ip>" }, // BOS-4209: the ssh line
-  { page: "/guides/install-on-proxmox", placeholder: "<host-ip>", line: "ssh <your user name>@<host-ip>" }, // BOS-4209: the ssh line
-  { page: "docs/00-first-time-install.md", placeholder: "<host-ip>", line: "BOSSMAN_BIND=<host-ip>" }, // BOS-4209: the .env heredoc
-  { page: "docs/00-first-time-install.md", placeholder: "<host-ip>", line: "curl -sS http://<host-ip>:<your BOSSMAN_HOST_PORT, 3100 unless you changed it>/api/health" }, // BOS-4209: the health check
-  { page: "docs/00-first-time-install.md", placeholder: "<your BOSSMAN_HOST_PORT, 3100 unless you changed it>", line: "curl -sS http://<host-ip>:<your BOSSMAN_HOST_PORT, 3100 unless you changed it>/api/health" }, // BOS-4209: the health check
-  { page: "docs/00-first-time-install.md", placeholder: "<repo-https-url>", line: "git clone <repo-https-url> $B/src" }, // BOS-4209
-  { page: "docs/00-first-time-install.md", placeholder: "<repo-ssh-url>", line: 'git clone -c core.sshCommand="ssh -i $B/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=$B/known_hosts" <repo-ssh-url> $B/src' }, // BOS-4209
-  { page: "docs/35-install-from-images.md", placeholder: "<host-ip>", line: "ssh <your user name>@<host-ip>" }, // BOS-4209: the ssh line
-  { page: "docs/35-install-from-images.md", placeholder: "<your user name>", line: "ssh <your user name>@<host-ip>" }, // BOS-4209: the ssh line
-  { page: "docs/35-install-from-images.md", placeholder: "<namespace>", line: "BOSSMAN_REGISTRY=docker.io/<namespace>" }, // BOS-4209
-];
+// BOS-4209 fixed every line that was here, so the list is empty and the stopgap is gone: the gate now refuses every
+// placeholder in a copyable command. Keep the list only for a future pending line, recorded on its ticket.
+export const RECORDED_PLACEHOLDERS = [];
 
 // The lines of a block with their indentation trimmed, so a recorded `line` matches a block indented inside a list.
 const blockLines = (block) => (block ?? "").split("\n").map((l) => l.trim());
@@ -180,14 +168,14 @@ export function placeholderIn(command) {
   return placeholdersIn(command)[0] ?? "";
 }
 
-// The GitHub API address a "latest release tag" lookup reads, if any: the first /releases endpoint a command names, which
-// ends there (a query such as `?per_page=1` follows, or a quote, a space, a pipe). It is not the `/releases/download/...`
-// file: that addresses github.com, not api.github.com, and a longer path such as `/releases/123` is not the list either.
-const RELEASE_API = /https?:\/\/api\.github\.com\/repos\/[^/\s"'`|]+\/[^/\s"'`|]+\/releases(?![0-9A-Za-z/_-])/;
+// The address a "latest release tag" lookup reads, if any: GitHub's releases feed (`github.com/<o>/<r>/releases.atom`) or
+// the API's release list, which ends at `/releases` (a query such as `?per_page=1` follows, or a quote, a space, a pipe).
+// A `/releases/download/...` file or a longer path such as `/releases/123` is neither.
+const RELEASE_LOOKUP = /https?:\/\/(?:api\.github\.com\/repos\/[^/\s"'`|]+\/[^/\s"'`|]+\/releases(?![0-9A-Za-z/_-])|github\.com\/[^/\s"'`|]+\/[^/\s"'`|]+\/releases\.atom(?![0-9A-Za-z/_-]))/;
 
-/** The GitHub API address a "latest release tag" lookup in `command` reads, or "". */
+/** The address a "latest release tag" lookup in `command` reads, or "". */
 export function releaseLookupIn(command) {
-  return RELEASE_API.exec(command)?.[0] ?? "";
+  return RELEASE_LOOKUP.exec(command)?.[0] ?? "";
 }
 
 // The options whose value is the next word: `-o FILE`, `--output FILE`, `-H header`, `--max-time 20`. Anything else is the
@@ -332,8 +320,13 @@ export async function fetchedUrls(command, { latestTag = async () => "", tagVar 
   const lookup = ownLookup || tagVar?.lookup || "";
   const tag = lookup ? await latestTag(lookup) : "";
   const out = [];
-  for (const line of command.split("\n")) {
-    const target = downloadTarget(line).replace(/[.,;]+$/, "");
+  // Every curl on a line is read: the pasted install command looks the release up with one and downloads with a second.
+  const targets = command.split("\n").flatMap((line) => {
+    const curls = [...line.matchAll(/\bcurl\b/g)];
+    return curls.length ? curls.map((m) => curlTarget(line.slice(m.index))) : [downloadTarget(line)];
+  });
+  for (const raw of targets) {
+    const target = raw.replace(/[.,;]+$/, "");
     if (!target) continue;
     // The tag inside the address may be a `$(...)` lookup or the `$V` set from one on an earlier line of the same block or
     // an earlier block of the page. Anything left with a `$(...)`, a `$VAR` or `<...>` in it is a placeholder the reader
@@ -385,13 +378,17 @@ const NETWORK_TIMEOUT_MS = 20_000; // matching publish-site.sh's --max-time 20
 const timeout = () => AbortSignal.timeout(NETWORK_TIMEOUT_MS);
 
 /**
- * Default latest-release lookup: the first (newest) release the GitHub API answers, skipping drafts, as the guide's curl finds
- * it. The public list, authenticated with `GITHUB_TOKEN` when it is set (the GitHub Actions republish job shares a runner IP
- * whose unauthenticated 60-req/hr limit is easily hit, refusing a publish with HTTP 403); no token means the public path.
- * The token is sent in a header and never logged. Returns "" when it does not answer.
+ * Default latest-release lookup: the first (newest) release of the feed or the API list, as the guide's curl finds it. The
+ * API is authenticated with `GITHUB_TOKEN` when it is set (the GitHub Actions republish job shares a runner IP whose
+ * unauthenticated 60-req/hr limit is easily hit, refusing a publish with HTTP 403). The token is sent in a header, only to
+ * the API, and never logged. Returns "" when it does not answer.
  */
 export async function githubLatestTag(apiUrl, { fetchImpl = fetch } = {}) {
   try {
+    if (apiUrl.endsWith(".atom")) {
+      const feed = await fetchImpl(apiUrl, { signal: timeout() });
+      return feed.ok ? (/releases\/tag\/(v[0-9][0-9A-Za-z.-]*)/.exec(await feed.text())?.[1] ?? "") : "";
+    }
     const headers = { accept: "application/vnd.github+json" };
     const token = process.env.GITHUB_TOKEN;
     if (token) headers.authorization = `Bearer ${token}`;

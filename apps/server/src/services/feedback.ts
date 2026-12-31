@@ -9,6 +9,8 @@ import type { Db } from "../db/client.js";
 import { scheduleGoalCheck } from "./goal-check.js";
 import { commitIsLive, goLiveWaitOf } from "./go-live-wait.js";
 import { featureForecasts } from "./feature-forecast.js";
+import { progressForGroups } from "./feature-progress.js";
+import { ticketsOfMilestones } from "./milestone-tickets.js";
 import { agents, companies, deploys, deployTargets, feedbackCustomers, feedbackNotes, feedbackSettings, featureAreas, featureDrivers, features, insights, milestones, objectives, portalConfirmedAddresses, tickets } from "../db/schema.js";
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -31,10 +33,11 @@ const DEFAULTS: Omit<FeedbackSettings, never> = { demandWeight: 3, ceoTriage: fa
 const counted = isNull(feedbackNotes.confirmTokenHash);
 
 /**
- * BOS-2686: the plan and design tickets we already use ("Plan (…)", "Design (…)", and the owner's plan-first tickets).
- * They shape the work but deliver nothing, so they neither count as delivery nor hold a feature open.
+ * BOS-2686: a plan or design ticket ("Plan (…)", "Design (…)") shapes the work but delivers nothing, so it neither
+ * counts as delivery nor holds a feature open. BOS-3632: a plan-first ticket is not that: it is ordinary work that
+ * happened to have its plan approved first, so it delivers like any other ticket.
  */
-const planningTicket = (t: { title: string; planFirst: boolean }) => t.planFirst || /^(plan|design)\s*[(:]/i.test(t.title.trim());
+const planOnlyTicket = (t: { title: string }) => /^(plan|design)\s*[(:]/i.test(t.title.trim());
 
 /**
  * BOS-2686 / BOS-2835: whether a ticket is delivery work for its feature. Delivery is what the feature promised: a
@@ -42,11 +45,12 @@ const planningTicket = (t: { title: string; planFirst: boolean }) => t.planFirst
  * parent; BOS-2682) shows on the feature without holding it or reopening it, and plan and design tickets are never
  * delivery. A ticket created after the feature first went live is still delivery: a fix nobody asked for is work the
  * feature owns until it is live (BOS-2835), not a follow-up that releases it straight away. A follow-up recorded from
- * a plan ticket is still a parent ticket, so it too is a follow-up.
+ * a plan ticket is still a parent ticket, so it too is a follow-up. BOS-3632: `planFirst` is not plan-only, so a
+ * plan-first ticket is delivery too.
  */
 export function isDeliveryTicket(t: { title: string; planFirst: boolean; parentTicketId?: string | null }): boolean {
   if (t.parentTicketId) return false;
-  if (planningTicket(t)) return false;
+  if (planOnlyTicket(t)) return false;
   return true;
 }
 
@@ -95,6 +99,8 @@ export type NoteInput = {
   portalVoter?: string | null;
   /** BOS-1388: save it hidden until the visitor clicks the emailed link; no customer is made and nobody is woken yet. */
   pending?: { tokenHash: string; expiresAt: Date; email: string; name: string | null };
+  /** BOS-4261: false for a bare portal vote that arrives processed and needs no triage: no wake is queued for it. */
+  wake?: boolean;
 };
 
 /** The link-confirmation a portal write asks for: the visitor's address, and how long the link lives. */
@@ -108,6 +114,8 @@ export function feedbackService(
     onReleased?: (feature: typeof features.$inferSelect) => unknown;
     /** BOS-2686: the commit this server runs, used when nothing is recorded yet (a fresh install). */
     liveCommit?: () => string | null;
+    /** Where a background feature sync logs a failure that must not stop the rest of the pass (BOS-3632). */
+    log?: (message: string) => void;
   } = {},
 ) {
   const now = deps.now ?? (() => new Date());
@@ -275,7 +283,7 @@ export function feedbackService(
         portalVoter: input.portalVoter ?? null,
       })
       .returning();
-    if (!input.pending) await deps.onNote?.(n!);
+    if (!input.pending && input.wake !== false) await deps.onNote?.(n!);
     return n!;
   }
 
@@ -389,7 +397,7 @@ export function feedbackService(
       if (f!.status === "released") await scheduleGoalCheck(db, f!, now());
       return f!;
     },
-    async updateFeature(id: string, patch: FeaturePatch, companyId?: string) {
+    async updateFeature(id: string, patch: FeaturePatch, companyId?: string, opts?: { byHand?: boolean }) {
       const f = await feature(id, companyId);
       await checkLinks(f.companyId, patch, id);
       const publicSummary = patch.publicSummary !== undefined ? patch.publicSummary?.trim() || null : f.publicSummary;
@@ -400,6 +408,9 @@ export function feedbackService(
       const portalVisible = patch.keepOffPortal ? false : patch.portalVisible;
       // The reason travels with the mark: set it when the mark goes on, clear it when the mark comes off.
       const keepOffReason = patch.keepOffPortal === true ? (patch.keepOffReason?.trim().slice(0, 500) || f.keepOffReason) : patch.keepOffPortal === false ? null : undefined;
+      // BOS-3632: a status set by hand holds until a delivery ticket is added, changes state or goes live after it.
+      // An automatic move (e.g. "Create task" taking an idea to Planned) is not a hand change and does not hold.
+      const statusByHand = opts?.byHand !== false && patch.status !== undefined && patch.status !== f.status;
       const [u] = await db
         .update(features)
         .set({
@@ -410,6 +421,7 @@ export function feedbackService(
           ...(patch.publicTitle !== undefined ? { publicTitle: patch.publicTitle?.trim() || null } : {}),
           ...(driverScores ? { driverScores } : {}),
           ...(patch.status === "released" && f.status !== "released" ? { releasedAt: now() } : patch.status && patch.status !== "released" ? { releasedAt: null } : {}),
+          ...(statusByHand ? { statusSetAt: now() } : {}),
           updatedAt: now(),
         })
         .where(eq(features.id, id))
@@ -454,7 +466,7 @@ export function feedbackService(
       const ids = shown.map((f) => f.id);
       const work = ids.length
         ? await db
-            .select({ featureId: tickets.featureId, milestoneId: tickets.milestoneId })
+            .select({ featureId: tickets.featureId, milestoneId: tickets.milestoneId, id: tickets.id, state: tickets.systemState, branch: tickets.branch, projectId: tickets.projectId, fixesMergeCheck: tickets.fixesMergeCheck, pullRequestUrl: tickets.pullRequestUrl, checkHoldAt: tickets.checkHoldAt })
             .from(tickets)
             .where(and(inArray(tickets.featureId, ids), isNull(tickets.parentTicketId)))
         : [];
@@ -463,6 +475,11 @@ export function feedbackService(
       for (const w of work) if (w.milestoneId) milestoneIds.add(w.milestoneId);
       const ms = milestoneIds.size ? await db.select({ id: milestones.id, title: milestones.title, targetDate: milestones.targetDate, horizon: milestones.horizon, objectiveId: milestones.objectiveId }).from(milestones).where(inArray(milestones.id, [...milestoneIds])) : [];
       const msById = new Map(ms.map((m) => [m.id, m]));
+      const msTickets = milestoneIds.size ? await ticketsOfMilestones(db, [...milestoneIds]) : [];
+      const progress = await progressForGroups(db, [
+        ...shown.map((f) => ({ key: `f:${f.id}`, tickets: work.filter((w) => w.featureId === f.id) })),
+        ...ms.map((m) => ({ key: `m:${m.id}`, tickets: msTickets.filter((t) => t.milestoneId === m.id) })),
+      ]);
       const objectiveOf = (f: (typeof shown)[number]) => f.objectiveId ?? (f.milestoneId ? msById.get(f.milestoneId)?.objectiveId : null) ?? null;
       const objectiveIds = new Set(shown.map(objectiveOf).filter((id): id is string => !!id));
       const objs = objectiveIds.size ? await db.select({ id: objectives.id, title: objectives.title, priority: objectives.priority }).from(objectives).where(inArray(objectives.id, [...objectiveIds])) : [];
@@ -475,7 +492,7 @@ export function feedbackService(
           .map((mid) => msById.get(mid))
           .filter((m): m is (typeof ms)[number] => !!m)
           .sort((a, b) => (a.targetDate ?? "9999-12-31").localeCompare(b.targetDate ?? "9999-12-31") || a.title.localeCompare(b.title))
-          .map((m) => ({ id: m.id, title: m.title, targetDate: m.targetDate, pinned: m.horizon }));
+          .map((m) => ({ id: m.id, title: m.title, targetDate: m.targetDate, pinned: m.horizon, progress: progress.get(`m:${m.id}`) ?? null }));
         const objectiveId = objectiveOf(f) ?? milestones.map((m) => msById.get(m.id)?.objectiveId).find((id): id is string => !!id) ?? null;
         return {
           id: f.id,
@@ -490,6 +507,7 @@ export function feedbackService(
           publicSummary: f.publicSummary,
           showPublicly: f.showPublicly,
           tickets: { total: f.tickets.total, done: f.tickets.done },
+          progress: progress.get(`f:${f.id}`) ?? null,
           milestones,
         };
       });
@@ -755,10 +773,12 @@ export function feedbackService(
         return live.get(t.id)!;
       };
       // Rule 2: every delivery ticket is done (or has already delivered) and live (a feature with no delivery ticket is
-      // never released this way).
-      let allDelivered = delivery.length > 0;
-      for (const t of delivery) {
-        if (t.outcome === "cancelled" || !(t.systemState === "done" || (await this.hasMergedDelivery(t, f, delivery))) || !(await isLive(t))) {
+      // never released this way). BOS-4193: a cancelled delivery ticket is finished, so it never blocks the release; but
+      // a feature whose every delivery ticket was cancelled delivered nothing, so it is not released.
+      const activeDelivery = delivery.filter((t) => t.outcome !== "cancelled");
+      let allDelivered = activeDelivery.length > 0;
+      for (const t of activeDelivery) {
+        if (!(t.systemState === "done" || (await this.hasMergedDelivery(t, f, delivery))) || !(await isLive(t))) {
           allDelivered = false;
           break;
         }
@@ -778,19 +798,34 @@ export function feedbackService(
       let open = false;
       let started = false;
       for (const t of delivery) {
+        if (t.outcome === "cancelled") continue; // BOS-4193: a cancelled ticket is finished, never open work.
         if (t.systemState === "done" || (await this.hasMergedDelivery(t, f, delivery))) continue;
         open = true;
         if (t.systemState === "in_progress" || t.systemState === "review" || t.systemState === "blocked") started = true;
       }
-      const next: FeatureStatus | null = released
-        ? "released"
-        : f.status === "released"
-          ? open
-            ? "in_progress"
-            : null
-          : started && ["idea", "considering", "planned"].includes(f.status)
-            ? "in_progress"
-            : null;
+      // BOS-3632: a status set by hand holds until a delivery ticket is added, linked, changes state or goes live
+      // after it. The sweep runs every pass, so without this it would undo a manual reopen or a move to Planned
+      // within a minute; go-live and linking lift the hold so a finished, live feature is still released.
+      const heldByHand =
+        !!f.statusSetAt &&
+        !delivery.some(
+          (t) =>
+            t.createdAt > f.statusSetAt! ||
+            t.stateChangedAt > f.statusSetAt! ||
+            (t.liveAt != null && t.liveAt > f.statusSetAt!) ||
+            (t.liveMarkedAt != null && t.liveMarkedAt > f.statusSetAt!),
+        );
+      const next: FeatureStatus | null = heldByHand
+        ? null
+        : released
+          ? "released"
+          : f.status === "released"
+            ? open
+              ? "in_progress"
+              : null
+            : started && ["idea", "considering", "planned"].includes(f.status)
+              ? "in_progress"
+              : null;
       // Record the baseline only with the release it belongs to: a sync that leaves the feature in progress (its open
       // ticket has not gone live) must not stamp "the feature went live", or the next sync would release it (BOS-2893).
       if (baseline && next === "released") await db.update(features).set({ liveBaselineAt: baseline }).where(and(eq(features.id, f.id), isNull(features.liveBaselineAt)));
@@ -818,6 +853,26 @@ export function feedbackService(
       if (!ids.length) return;
       const rows = await db.select({ featureId: tickets.featureId }).from(tickets).where(inArray(tickets.id, ids));
       for (const featureId of new Set(rows.map((r) => r.featureId).filter((id): id is string => !!id))) await this.syncFeature(featureId);
+    },
+
+    /**
+     * BOS-4193 / BOS-3632: re-runs the release rule for every feature that isn't released yet, in one company when
+     * `companyId` is given or across every company when it is not. The sweep calls it each pass with no company, so a
+     * feature left behind (a ticket closed before its merge went live, or done before the release rule could see it)
+     * is corrected without a one-off script. It also runs when a server update or runner rebuild puts a merge live:
+     * a ticket with no after-merge checks closed as done at merge, before its code ran. Released and declined features
+     * are left alone, and one feature that throws is logged without stopping the rest of the pass.
+     */
+    async syncLiveFeatures(companyId?: string) {
+      const where = companyId ? and(eq(features.companyId, companyId), ne(features.status, "released"), ne(features.status, "declined")) : and(ne(features.status, "released"), ne(features.status, "declined"));
+      const rows = await db.select({ id: features.id }).from(features).where(where);
+      for (const f of rows) {
+        try {
+          await this.syncFeature(f.id);
+        } catch (err) {
+          deps.log?.(`sync feature ${f.id} failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
     },
 
     /** A ticket's description from a feature: what it is and what people asked for, strongest first. */
@@ -952,12 +1007,14 @@ export function feedbackService(
       let noteId = existing?.noteId;
       if (noteId) {
         const customerId = customer ? await customerFor(companyId, { text, customer }) : undefined;
-        await db
+        const [u] = await db
           .update(feedbackNotes)
           .set({ text, title: comment ? `Portal comment: ${f.title}` : `Portal vote: ${f.title}`, ...(comment ? { state, processedAt: null } : {}), ...(customerId ? { customerId } : {}) })
-          .where(eq(feedbackNotes.id, noteId));
+          .where(eq(feedbackNotes.id, noteId))
+          .returning();
+        if (comment && u) await deps.onNote?.(u);
       } else {
-        const n = await createNote(companyId, { text, title: comment ? `Portal comment: ${f.title}` : `Portal vote: ${f.title}`, source: "portal", untrusted: true, portalVoter: voter, customer });
+        const n = await createNote(companyId, { text, title: comment ? `Portal comment: ${f.title}` : `Portal vote: ${f.title}`, source: "portal", untrusted: true, portalVoter: voter, customer, wake: !!comment });
         noteId = n.id;
         if (!comment) await db.update(feedbackNotes).set({ state, processedAt: now() }).where(eq(feedbackNotes.id, noteId));
       }
