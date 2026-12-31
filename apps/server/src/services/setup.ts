@@ -1,13 +1,15 @@
 // The setup wizard (R56): where the owner is in it, and a checklist worked out from what's
 // actually set up, so it's right however each thing got done (wizard, Settings, or the CEO).
 import { and, asc, eq, inArray, isNotNull, isNull, notInArray, sql } from "drizzle-orm";
-import { AGENT_TEMPLATES, CONNECT_ENV_NAMES, CONNECT_OPTIONS, DEFAULT_REVIEW_POLICY, DEFAULT_TOGGLES, HARNESS_LOGINS, harnessProviderProblem, harnessProviders, parseRepoUrl, starterRolesFor, type ReviewPolicy, type StarterRole, type TokenCheckStatus, type TokenCheckView } from "@boss-man/shared";
+import { AGENT_TEMPLATES, DEFAULT_REVIEW_POLICY, DEFAULT_TOGGLES, harnessProviderProblem, parseRepoUrl, starterRolesFor, type ReviewPolicy, type StarterRole, type TokenCheckStatus, type TokenCheckView } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, fundingSources, owners, projects, runners, secretGrants, secrets, settings, tickets } from "../db/schema.js";
 import { type StartHold } from "@boss-man/shared";
 import { record } from "./activity.js";
 import { usableFundingSources } from "./company-funding.js";
 import { companyGateHolds } from "./start-holds.js";
+import { RUN_CREDENTIALS, type AccountContext, type GrantRow, workingAccount as workingAccountFor } from "./agent-account.js";
+import { claudePackGaveUp, claudePackMissing, type ClaudePackSnap } from "./claude-pack-state.js";
 
 /** The first merge, stored once when first seen so a later revert or delete doesn't change it. `minutes` runs from the owner account's creation (setup start) to the merge. */
 export type FirstMerge = { ref: string; ticketId: string; mergedAt: string; minutes: number };
@@ -26,29 +28,6 @@ export function formatSetupDuration(minutes: number): string {
   const h = Math.floor((m % (24 * 60)) / 60);
   return h ? `${d} d ${h} h` : `${d} d`;
 }
-/**
- * The variables any agent can run on: a Claude setup-token, an API key, or a Bedrock, Foundry or gateway
- * credential. The keys the connect step saves (CONNECT_ENV_NAMES, BOS-2815) are added too, so OpenRouter,
- * Ollama Cloud and Synthetic keys count as well.
- */
-const RUN_CREDENTIALS = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENCODE_CONFIG_CONTENT", ...CONNECT_ENV_NAMES];
-const ENV_PROVIDERS: Record<string, string> = {
-  CLAUDE_CODE_OAUTH_TOKEN: "anthropic",
-  ANTHROPIC_API_KEY: "anthropic",
-  OPENAI_API_KEY: "openai",
-  CODEX_API_KEY: "openai",
-  AWS_BEARER_TOKEN_BEDROCK: "bedrock",
-  ANTHROPIC_FOUNDRY_API_KEY: "foundry",
-  ANTHROPIC_AUTH_TOKEN: "gateway",
-  // An OpenAI-compatible service set up in OpenCode's own config (local Ollama, another gateway).
-  OPENCODE_CONFIG_CONTENT: "gateway",
-  ...Object.fromEntries(CONNECT_OPTIONS.filter((o) => o.secret).map((o) => [o.secret!.envName, o.provider])),
-};
-type GrantRow = { secretId: string; envName: string };
-type AccountContext = {
-  usable: Awaited<ReturnType<typeof usableFundingSources>>;
-  runner: { state: string | null; stop: string | null; chatgpt: typeof runners.$inferSelect["chatgptSignin"]; chatgptSourceId: string | null } | null;
-};
 type TokenSecretRef = { secretId: string; version: number };
 type StoredTokenCheck = TokenCheckView & { at: string; secretId: string | null; secretVersion: number | null };
 type StoredTokenChecks = { grandfathered?: { credential: TokenSecretRef | null; git: TokenSecretRef | null }; claude?: StoredTokenCheck; git?: Record<string, StoredTokenCheck> };
@@ -57,58 +36,9 @@ export const NEW_COMPANY_TOKEN_CHECKS: StoredTokenChecks = { grandfathered: { cr
 
 type StarterHireInput = { name: string; template?: string; title?: string | null; instructions?: string | null; role?: "manager" | "worker"; agentKind?: string; model?: string | null; thinking?: string | null; fundingSourceId?: string | null; duty?: string | null };
 
-export function setupService(db: Db, deps: { isConnected: (runnerId: string) => boolean; /** Hires one starter role through the agents service, so the template, built-in skills and watchdog pick all apply (BOS-3258). */ hire: (companyId: string, input: StarterHireInput, opts?: { starterJobs?: boolean }) => Promise<{ id: string; name: string }>; /** BOS-5074: the same runner-proof rule the scheduler uses for the safety gate. */ requireRunnerProof?: boolean; now?: () => Date }) {
-  /**
-   * BOS-4794: whether the company has any working account to run on: a usable account fitted to a program, or a
-   * granted credential the agent can use. A keyless Google account counts only while Google's agy on this company's
-   * runner is signed in and not stopped, the same readiness facts the scheduler uses before starting a run.
-   */
-  async function workingAccount(companyId: string, agent: { agentKind: string; fundingSourceId: string | null } | undefined, grants: GrantRow[], pre?: AccountContext): Promise<{ ok: boolean; label?: string; reason?: string }> {
-    const usable = pre?.usable ?? (await usableFundingSources(db, companyId));
-    const loginFits = (harness: string | undefined, envName: string, provider?: string) => {
-      const loginProvider = ENV_PROVIDERS[envName];
-      if (!loginProvider) return false;
-      if (!harness) return true;
-      return harnessProviders(harness).includes(provider ?? loginProvider) && (HARNESS_LOGINS[harness] ?? []).includes(envName);
-    };
-    const envs = grants.map((g) => g.envName);
-    if (agent?.fundingSourceId) {
-      const source = usable.find((s) => s.id === agent.fundingSourceId);
-      if (!source || harnessProviderProblem(agent.agentKind, source.provider, source.kind)) return { ok: false };
-      if (source.provider === "google") {
-        const r = pre ? pre.runner : ((await db.select({ state: runners.agySigninState, stop: runners.agyStopReason, chatgpt: runners.chatgptSignin, chatgptSourceId: runners.chatgptFundingSourceId }).from(runners).where(eq(runners.companyId, companyId)))[0] ?? null);
-        if (r?.state === "signed_in" && !r.stop) return { ok: true };
-        if (r?.stop) return { ok: false, label: "Google's Antigravity tool on this company's runner", reason: `Google's Antigravity tool isn't running on this company's runner: ${r.stop}` };
-        const state = r?.state === "signed_out" ? "signed out" : r?.state === "unknown" ? "not readable" : "not signed in";
-        return { ok: false, label: "a Google sign-in under Settings → Funding", reason: `Google sign-in needed: ${source.name} is ${state} on this company's runner (press Sign in to Google under Settings → Funding → Funding sources)` };
-      }
-      // BOS-4886: a ChatGPT plan (OpenAI subscription) runs only on the runner's ChatGPT sign-in for this account, never on a granted OpenAI API key.
-      if (source.provider === "openai" && source.kind === "subscription") {
-        const r = pre ? pre.runner : ((await db.select({ state: runners.agySigninState, stop: runners.agyStopReason, chatgpt: runners.chatgptSignin, chatgptSourceId: runners.chatgptFundingSourceId }).from(runners).where(eq(runners.companyId, companyId)))[0] ?? null);
-        if (r?.chatgptSourceId === source.id && r.chatgpt?.state === "signed_in") return { ok: true };
-        const state = r?.chatgptSourceId === source.id && r.chatgpt?.state === "sign_in_again" ? "needs a new sign-in" : "not signed in";
-        return { ok: false, label: "a ChatGPT sign-in under Settings → Funding", reason: `ChatGPT sign-in needed: ${source.name} ${state === "not signed in" ? "is not signed in" : state} on this company's runner (press Continue with ChatGPT under Settings → Funding)` };
-      }
-      // A ranked Claude subscription can be shared from another company (the run token choice swaps it in), so it
-      // counts for Claude Code even when its token is granted to the company that owns it.
-      if (source.kind === "subscription" && source.provider === "anthropic" && source.fallbackRank != null && agent.agentKind === "claude") return { ok: true };
-      // An account with its own stored secret counts only when that secret is granted to this company under a login
-      // this program reads; another granted login never stands in for the CEO's own account (BOS-4794 review).
-      if (source.secretId) return { ok: grants.some((g) => g.secretId === source.secretId && loginFits(agent.agentKind, g.envName, source.provider)) };
-      // A plan signed in to in its own tool (no pasted secret) counts while a granted login for its provider is readable.
-      // OpenCode's own config (OPENCODE_CONFIG_CONTENT) carries any provider's setup, such as local Ollama, and Claude
-      // Code reaches OpenRouter through ANTHROPIC_AUTH_TOKEN the same way it reaches a gateway (BOS-4794 review).
-      if (envs.some((e) => RUN_CREDENTIALS.includes(e) && (
-        (e === "OPENCODE_CONFIG_CONTENT" && agent.agentKind === "opencode" && loginFits(agent.agentKind, e, source.provider)) ||
-        (e === "ANTHROPIC_AUTH_TOKEN" && agent.agentKind === "claude" && (source.provider === "gateway" || source.provider === "openrouter") && loginFits(agent.agentKind, e, source.provider)) ||
-        (ENV_PROVIDERS[e] === source.provider && loginFits(agent.agentKind, e, source.provider))
-      ))) return { ok: true };
-      return { ok: false };
-    }
-    // No account linked yet: the checklist counts any granted login this agent's program reads.
-    if (envs.some((e) => RUN_CREDENTIALS.includes(e) && loginFits(agent?.agentKind, e))) return { ok: true };
-    return { ok: false };
-  }
+export function setupService(db: Db, deps: { isConnected: (runnerId: string) => boolean; /** Hires one starter role through the agents service, so the template, built-in skills and watchdog pick all apply (BOS-3258). */ hire: (companyId: string, input: StarterHireInput, opts?: { starterJobs?: boolean }) => Promise<{ id: string; name: string }>; /** BOS-5074: the same runner-proof rule the scheduler uses for the safety gate. */ requireRunnerProof?: boolean; now?: () => Date; /** BOS-5077: the launcher's failed Claude Code install reason and retry state, if any. */ packFault?: (companyId: string) => Promise<ClaudePackSnap>; /** BOS-5077 (review): plain compose installs have no launcher retry route, so the hold gives the owner the compose action. */ launcherOn?: () => boolean; /** BOS-5077 (review): whether this runner image picks up a newly installed pack without a restart. */ runnerSupportsPackWatch?: (runnerId: string) => boolean }) {
+  /** BOS-4794/BOS-5187: the one working-account rule shared with the scheduler (agent-account.ts). */
+  const workingAccount = (companyId: string, agent: { agentKind: string; fundingSourceId: string | null } | undefined, grants: GrantRow[], pre?: AccountContext) => workingAccountFor(db, companyId, agent, grants, pre);
   const readTokenChecks = async (companyId: string): Promise<StoredTokenChecks> => {
     const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, tokenChecksKey(companyId)));
     return (row?.value as StoredTokenChecks | undefined) ?? {};
@@ -195,7 +125,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       const [c] = await db.select({ id: companies.id, name: companies.name }).from(companies).where(eq(companies.id, companyId));
       if (!c) return null;
       const [[runner], [runnerSignins], grants, usable] = await Promise.all([
-        db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, companyId)),
+        db.select({ id: runners.id, harnessVersions: runners.harnessVersions }).from(runners).where(eq(runners.companyId, companyId)),
         db.select({ state: runners.agySigninState, stop: runners.agyStopReason, chatgpt: runners.chatgptSignin, chatgptSourceId: runners.chatgptFundingSourceId }).from(runners).where(eq(runners.companyId, companyId)),
         db.select({ secretId: secretGrants.secretId, envName: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, RUN_CREDENTIALS), isNull(secretGrants.deployTargetId))),
         usableFundingSources(db, companyId),
@@ -229,6 +159,35 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       // BOS-5074 review: a paused agent is a reason the wizard and Board's new-task form must not promise a start.
       for (const a of team.filter((x) => x.paused)) holds.push({ code: "agent_paused", agentId: a.id, agentName: displayName(a), companyName: c.name });
       holds.push(...gate.holds);
+      // BOS-5077: a connected runner that reports no Claude Code pack holds only Claude agents, with the specific reason
+      // and retry state from the launcher. Agents on Codex or OpenCode still start.
+      if (!runnerMissing && runner && claudePackMissing(runner.harnessVersions)) {
+        const snap = await deps.packFault?.(companyId).catch(() => null);
+        const fault = snap?.fault ?? null;
+        const installing = snap?.installing === true;
+        const installed = snap?.installed === true;
+        const gaveUp = claudePackGaveUp(fault);
+        const launcherOn = deps.launcherOn?.() ?? true;
+        const watchesPack = deps.runnerSupportsPackWatch?.(runner.id) ?? true;
+        const otherPrograms = active.some((a) => a.agentKind !== "claude");
+        const claudeAgents = active.filter((a) => a.agentKind === "claude");
+        for (const a of claudeAgents) {
+          holds.push({
+            code: "claude_code",
+            agentId: a.id,
+            agentName: displayName(a),
+            companyName: c.name,
+            kind: fault?.kind ?? null,
+            reason: fault?.reason ?? null,
+            attempt: fault?.attempt ?? null,
+            nextTryAt: fault?.nextTryAt ?? null,
+            installing,
+            otherPrograms,
+            variant: installing ? "installing" : gaveUp ? "gaveUp" : !launcherOn ? (watchesPack ? "manual" : "manualRestart") : installed && !fault && !watchesPack ? "restartRunner" : fault?.nextTryAt ? null : "waiting",
+          });
+        }
+        if (claudeAgents.length && active.every((a) => a.agentKind === "claude")) someCanStart = false;
+      }
       // BOS-5074: a company-wide hold (fence, guard, safety check, pause, update) stops every agent, so no agent can start.
       if (gate.holds.some((h) => !h.agentId)) someCanStart = false;
       return {

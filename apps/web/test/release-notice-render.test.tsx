@@ -110,7 +110,7 @@ const idleEndOfRelease: Active = {
 };
 
 const page = (v: Active) =>
-  `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<ReleaseNoticeBody v={v} busy={false} set={() => {}} install={() => {}} dismiss={() => {}} />)}</main></body></html>`;
+  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<ReleaseNoticeBody v={v} busy={false} set={() => {}} install={() => {}} dismiss={() => {}} />)}</main></body></html>`;
 
 const read = () => {
   const root = document.querySelector('[data-testid="release-notice"]') as HTMLElement;

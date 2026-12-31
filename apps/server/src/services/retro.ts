@@ -21,9 +21,11 @@ import {
   WORKFLOW_LEVERS,
   WORKFLOW_METRICS,
   WatchdogSettings,
+  cleanRecommendedWhy,
   leverApprover,
   readWatchdogSettings,
   normaliseMarked,
+  positionOf,
   ticketRef,
   untrusted,
   type ReviewPolicy,
@@ -36,7 +38,7 @@ import type { Db } from "../db/client.js";
 import { activity, agentSkills, agents, companies, costEvents, decisions, projects, retros, reviewRequests, runs, settings, skillProposals, skills as skillsTable, ticketReviews, tickets, watchdogFlags, wikiPages, wikiRevisions, workflowChanges } from "../db/schema.js";
 import { record } from "./activity.js";
 import { checkPolicy, legacyMarks } from "./review-policy.js";
-import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, companyLessons, companyLessonsRow, lessonsForCeo, lessonsFrom, lessonsPageRow, normalizeLesson, removeLessonFromList, removeLessonLine } from "./project-brief.js";
+import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, companyLessons, lessonTooLongMessage, lessonsForCeo, lessonsFrom, lessonsPageRow, normalizeLesson, removeCompanyLesson, removeLessonLine } from "./project-brief.js";
 import { serialiseWrite } from "./wiki.js";
 import { hashFiles, skillChangeEntry, skillSide } from "./skill-files.js";
 import { skillMarkdown, skillName, type skillsService } from "./skills.js";
@@ -44,6 +46,7 @@ import type { skillProposalsService } from "./skill-proposals.js";
 import type { agentsService } from "./agents.js";
 import type { watchdogService } from "./watchdog.js";
 import { backtest } from "./watchdog-backtest.js";
+import { readSavedPositions } from "./work-kind-settings.js";
 import { metricSample, metricValue, workflowService } from "./workflow.js";
 
 /** Why the retro agent is woken. */
@@ -171,7 +174,7 @@ export function retroService(
     skills: Pick<ReturnType<typeof skillsService>, "take">;
     skillProposals: Pick<ReturnType<typeof skillProposalsService>, "propose" | "cancel">;
     watchdog: Pick<ReturnType<typeof watchdogService>, "update">;
-    notify: (agentId: string, input: { reason: string; note: string; priority?: number }) => Promise<unknown>;
+    notify: (agentId: string, input: { reason: string; note: string; priority?: number; gate?: { step: null } }) => Promise<unknown>;
     now?: () => Date;
     log?: (msg: string) => void;
   },
@@ -331,14 +334,18 @@ export function retroService(
       const { last, since, done } = await period(companyId);
       if (done < 1) return { started: false, reason: "Nothing has been finished since the last retro." };
       if (!opts.force) {
+        // BOS-3538: how much of the workflow report the owner wants. The scorecard is worked out without an agent either way.
+        const position = positionOf("workflow_report", await readSavedPositions(db, companyId));
+        if (position === "scorecard") return { started: false, reason: "The workflow report is set to “Scorecard only”, so no review starts by itself." };
         if (!last && done < RETRO_FIRST_DONE) return { started: false, reason: `The first retro waits for ${RETRO_FIRST_DONE} finished tickets.` };
-        const byCount = done >= RETRO_EVERY_DONE && (!last || t.getTime() - last.startedAt.getTime() >= RETRO_MIN_GAP_MS);
+        const byCount = position !== "weekly" && done >= RETRO_EVERY_DONE && (!last || t.getTime() - last.startedAt.getTime() >= RETRO_MIN_GAP_MS);
         if (!byCount && t.getTime() - since.getTime() < RETRO_EVERY_DAYS * DAY) return { started: false, reason: "Not due yet." };
       }
       const r = await runner(companyId);
       if (!r) return { started: false, reason: "The company has no agent to run it." };
       const [row] = await db.insert(retros).values({ companyId, agentId: r.agent.id, startedAt: t, since, until: t, doneCount: done }).returning({ id: retros.id });
-      await deps.notify(r.agent.id, { reason: RETRO_REASON, priority: 1, note: `${done} ticket${done === 1 ? " was" : "s were"} finished since ${since.toISOString().slice(0, 10)}. Run the workflow retro now.` });
+      // Already decided above, so a report the owner starts by hand runs at any position.
+      await deps.notify(r.agent.id, { gate: { step: null }, reason: RETRO_REASON, priority: 1, note: `${done} ticket${done === 1 ? " was" : "s were"} finished since ${since.toISOString().slice(0, 10)}. Run the workflow retro now.` });
       return { started: true, retroId: row!.id };
     },
 
@@ -436,7 +443,7 @@ export function retroService(
       const asked = await db
         .select({ ticketId: sql<string>`${decisions.context}->>'ticketId'` })
         .from(decisions)
-        .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "answered"), gte(decisions.answeredAt, since), lte(decisions.answeredAt, until), sql`${decisions.answer} is distinct from ${decisions.recommendedOption}`, inArray(sql`${decisions.context}->>'ticketId'`, ids)));
+        .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "answered"), ne(decisions.recommendedOption, ""), gte(decisions.answeredAt, since), lte(decisions.answeredAt, until), sql`${decisions.answer} is distinct from ${decisions.recommendedOption}`, inArray(sql`${decisions.context}->>'ticketId'`, ids)));
       const cost = new Map(spent.map((s) => [s.ticketId, Number(s.micros)]));
       const scored = cands.flatMap((c) => {
         const mine = reviews.filter((r) => r.ticketId === c.id);
@@ -541,7 +548,7 @@ export function retroService(
         const question = `Add this lesson to ${plan.projectName}'s brief? "${plan.lesson}"\n\nIt came from a workflow retro, from tickets ${refs.join(", ")}. Expected: ${plain(input.expected)}\n\n${await lessonsForCeo(db, companyId, plan.projectId!)}\n\nJudge whether it overlaps a lesson already there and whether it is worth a line. Answer with a one-line reason as the note. Pass company: true when answering to keep it once for every project in this company ("Every project in this company"); otherwise it stays in this project's brief only.`;
         const [row] = await db
           .insert(decisions)
-          .values({ companyId, kind: "question", question, options: [LESSON_ADD, LESSON_EDIT, LESSON_DROP], recommendedOption: LESSON_ADD, tier: approver, raisedByAgentId: agentId, dedupeKey: `lesson:${evidence[0]}:${plan.lesson}`, context: { type: "lesson", ticketId: evidence[0]!, projectId: plan.projectId!, projectName: plan.projectName!, lesson: plan.lesson! } })
+          .values({ companyId, kind: "question", question, options: [LESSON_ADD, LESSON_EDIT, LESSON_DROP], recommendedOption: LESSON_ADD, recommendedWhy: cleanRecommendedWhy(`the workflow retro suggested it from ticket${refs.length === 1 ? "" : "s"} ${refs.slice(0, 3).join(", ")}; adding it writes it into ${plan.projectName}'s brief`), tier: approver, raisedByAgentId: agentId, dedupeKey: `lesson:${evidence[0]}:${plan.lesson}`, context: { type: "lesson", ticketId: evidence[0]!, projectId: plan.projectId!, projectName: plan.projectName!, lesson: plan.lesson! } })
           .onConflictDoNothing()
           .returning({ id: decisions.id });
         if (!row) {
@@ -561,7 +568,7 @@ export function retroService(
         ].join("\n\n");
         const [row] = await db
           .insert(decisions)
-          .values({ companyId, kind: "approval", question, options: [APPLY_CHANGE, SKIP_CHANGE], recommendedOption: APPLY_CHANGE, tier: approver, raisedByAgentId: agentId, dedupeKey: `workflow:${changeId}`, context: { type: "workflow_change", changeId } })
+          .values({ companyId, kind: "approval", question, options: [APPLY_CHANGE, SKIP_CHANGE], recommendedOption: APPLY_CHANGE, recommendedWhy: cleanRecommendedWhy("the workflow retro expects it to help, and Boss Man checks the result later so you can undo it"), tier: approver, raisedByAgentId: agentId, dedupeKey: `workflow:${changeId}`, context: { type: "workflow_change", changeId } })
           .returning({ id: decisions.id });
         decisionId = row!.id;
         if (approver === "ceo") await self.tellCeo(companyId, question);
@@ -608,9 +615,11 @@ export function retroService(
         };
       }
       if (lever === "lesson") {
-        const c = parse(z.object({ lesson: Str(LESSON_MAX * 2) }).strict());
+        const c = parse(z.object({ lesson: Str(10_000) }).strict());
+        const tooLong = lessonTooLongMessage(c.lesson);
+        if (tooLong) bad(tooLong);
         const lesson = normalizeLesson(c.lesson);
-        if (!lesson || lesson.length > LESSON_MAX) bad(`A lesson is one line, up to ${LESSON_MAX} characters.`);
+        if (!lesson) bad(`A lesson is one line, up to ${LESSON_MAX} characters.`);
         const [p] = await db.select().from(projects).where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt), sql`lower(${projects.name}) = lower(${target})`));
         if (!p) return bad(`No project called ${target}.`);
         const page = await lessonsPageRow(db, companyId, p.id);
@@ -918,12 +927,19 @@ export function retroService(
         `A workflow change made ${days} days ago is due its check: ${c.summary}`,
         `Measured by: ${METRIC_LABEL[c.metric]}${scopeText(scope)}. Before it: ${showMetric(c.metric, c.baseline)}. Now: ${showMetric(c.metric, value)}.`,
         `That rests on ${sample} ${unit} since it was applied${sample < CHECK_MIN_SAMPLES ? `. Fewer than ${CHECK_MIN_SAMPLES} happened in ${days} days, so treat it with care` : ""}.`,
-        `${verdict} ${worse ? "Revert" : "Keep"} is recommended.`,
+        verdict,
         `Keep leaves the change as it is. Revert ${revertText(c, playbookInstalled)}.`,
       ].join("\n\n");
+      const resultWhy = worse
+        ? `it got worse: ${showMetric(c.metric, c.baseline)} before, ${showMetric(c.metric, value)} now. Reverting undoes the change`
+        : value === null || c.baseline === null
+          ? "one of the figures can't be measured, so nothing shows it did harm"
+          : value === c.baseline
+            ? `it held steady at ${showMetric(c.metric, value)}, so it did no harm`
+            : `it moved the right way: ${showMetric(c.metric, c.baseline)} before, ${showMetric(c.metric, value)} now`;
       const [row] = await db
         .insert(decisions)
-        .values({ companyId: c.companyId, kind: "approval", question, options: [KEEP_CHANGE, REVERT_CHANGE], recommendedOption: worse ? REVERT_CHANGE : KEEP_CHANGE, tier: c.approver, dedupeKey: `workflow-check:${c.id}`, context: { type: "workflow_check", changeId: c.id } })
+        .values({ companyId: c.companyId, kind: "approval", question, options: [KEEP_CHANGE, REVERT_CHANGE], recommendedOption: worse ? REVERT_CHANGE : KEEP_CHANGE, recommendedWhy: cleanRecommendedWhy(resultWhy), tier: c.approver, dedupeKey: `workflow-check:${c.id}`, context: { type: "workflow_check", changeId: c.id } })
         .onConflictDoNothing()
         .returning({ id: decisions.id });
       const [made] = row ? [row] : await db.select({ id: decisions.id }).from(decisions).where(eq(decisions.dedupeKey, `workflow-check:${c.id}`));
@@ -1022,11 +1038,7 @@ export function retroService(
         const company = !!d && (d.context as { type?: string; company?: boolean }).type === "lesson" && (d.context as { company?: boolean }).company;
         if (company) {
           // A company-wide lesson is a list on the company's row, not page text; drop it there, under the same queue.
-          await serialiseWrite(async () => {
-            const row = await companyLessonsRow(db, c.companyId);
-            if (!row) return;
-            await db.update(wikiPages).set({ companyLessons: removeLessonFromList(row.companyLessons, after.lesson), updatedAt: now() }).where(eq(wikiPages.id, row.id));
-          });
+          await removeCompanyLesson(db, c.companyId, after.lesson, "workflow_check");
           return;
         }
         // Queued with every wiki write, so the version saved below matches what the page held (BOS-496).

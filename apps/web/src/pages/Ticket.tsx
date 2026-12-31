@@ -872,7 +872,8 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
   // BOS-3715: only a ticket still in review can say its approval is waiting to merge; a Blocked or in-progress
   // ticket may carry approved rows from an earlier round and will need a new review.
   const approvedOnReview = allApproved && t.systemState === "review";
-  const showWaitChain = !!links.data?.chain?.links?.some((l) => l.open) && (t.systemState === "blocked" || !!t.hold || approvedMerging);
+  // BOS-5241: wait for reviews before mounting the card, so a held ticket never shows its chain without the approval line.
+  const showWaitChain = reviews !== null && !!links.data?.chain?.links?.some((l) => l.open) && (t.systemState === "blocked" || !!t.hold || approvedMerging);
   // BOS-3163: what a Blocked ticket waits on, named by reference as the Board's group line does.
   const prefix = t.ref?.replace(/-[0-9]+$/, "") ?? null;
   // BOS-3157: a card still open on the ticket is the owner's to answer, so the top line names it instead of saying nothing is needed.
@@ -1098,7 +1099,7 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
             <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 14 }}>
               <input type="checkbox" checked={!!t.urgent} disabled={busy} onChange={(e) => patch({ urgent: e.target.checked })} />
               <span>
-                Priority 1<span className="muted">: goes first everywhere (runs past the subscription limit, first in the check queue and the merge line, keeps its place after a send-back) and you get one page when it has merged and is ready to put live</span>
+                Priority 1<span className="muted">: goes first everywhere (runs past the subscription limit, first in the check queue and the merge queue, keeps its place after a send-back) and you get one page when it has merged and is ready to put live</span>
               </span>
             </label>
           </details>

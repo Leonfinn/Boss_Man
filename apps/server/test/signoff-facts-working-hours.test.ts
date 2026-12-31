@@ -56,7 +56,7 @@ describe("signoffFacts", () => {
     expect(facts.reviews).toEqual([
       { name: "Rita", kind: "code", verdict: "passed" },
       { name: "A reviewer", kind: "security", verdict: "changes" },
-      { name: "A reviewer", kind: "infra", verdict: "waiting" },
+      { name: "A reviewer", kind: "infra", verdict: "waiting", heldByOwner: true },
       { name: "A reviewer", kind: "adversarial", verdict: "overruled" },
     ]);
     expect(facts.builder).toBe("Basil");

@@ -48,7 +48,7 @@ afterAll(async () => {
 const scratch = process.env.BOSSMAN_SCRATCH;
 const img = (n: number) => `![shot ${n}](/api/ticket-images/00000000-0000-4000-8000-00000000000${n})`;
 const html = (strip: string) =>
-  `<!doctype html><html><head><style>${css}</style></head><body><div class="messenger"><div class="messenger-chat"><div id="latest" style="height:80px">Latest message</div><form class="chat-form" style="width:100%">${strip}<textarea class="chat-text" placeholder="Message"></textarea><button class="btn" type="button">Attach file</button><button class="btn primary" type="button">Send</button></form></div></div></body></html>`;
+  `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><div class="messenger"><div class="messenger-chat"><div id="latest" style="height:80px">Latest message</div><form class="chat-form" style="width:100%">${strip}<textarea class="chat-text" placeholder="Message"></textarea><button class="btn" type="button">Attach file</button><button class="btn primary" type="button">Send</button></form></div></div></body></html>`;
 
 describe.skipIf(!browser)("attachment strip above the text box (BOS-3426)", () => {
   for (const [name, width, height] of [["brave", 1667, 724], ["phone", 360, 640]] as const) {

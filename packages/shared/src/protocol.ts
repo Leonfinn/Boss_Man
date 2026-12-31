@@ -144,7 +144,7 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     costMicrosDelta: z.number().int().nonnegative(),
     model: z.string().nullable(),
   }),
-  z.object({ type: z.literal("run.quota"), fundingSourceId: Uuid, claudeMeta: z.unknown().optional(), codexRateLimits: z.unknown().optional() }),
+  z.object({ type: z.literal("run.quota"), runId: Uuid.optional(), fundingSourceId: Uuid, claudeMeta: z.unknown().optional(), codexRateLimits: z.unknown().optional() }),
   z.object({
     type: z.literal("run.ended"),
     runId: Uuid,
@@ -215,7 +215,8 @@ export const RunnerEvent = z.discriminatedUnion("type", [
     tickets: z.array(z.object({ ticketId: Uuid, projectId: Uuid, bytes: z.number().nonnegative() })),
     repos: z.array(z.object({ projectId: z.string(), bytes: z.number().nonnegative() })),
     /** Each ticket's kept scratch (BOSSMAN_SCRATCH, BOS-592); absent from an older runner. */
-    scratch: z.array(z.object({ ticketId: Uuid, bytes: z.number().nonnegative() })).optional(),
+    // noCheckout (BOS-5007): the folder carries the no-checkout mark. Only a runner that sends it can release one with no repo.
+    scratch: z.array(z.object({ ticketId: Uuid, bytes: z.number().nonnegative(), noCheckout: z.boolean().optional() })).optional(),
     /** Free and total bytes on the workspace volume (BOS-2182); absent from an older runner. */
     freeBytes: z.number().nonnegative().optional(),
     totalBytes: z.number().nonnegative().optional(),
@@ -384,6 +385,14 @@ export const RunnerCommand = z.discriminatedUnion("type", [
     freshPrompt: z.string().optional(),
     /** No built-in tools (files, shell, web): only the Boss Man MCP tools. For the owner chat. */
     boardToolsOnly: z.boolean().optional(),
+    /** BOS-4870: an owner chat run whose closing text is its reply, so a silent normal end gets one more prompt. Not set for the PA, which answers through pa_reply. */
+    ownerChat: z.boolean().optional(),
+    /**
+     * BOS-4253 (trim 2 from BOS-3708): whether this run loads the repository's developer hand-in / project
+     * instruction files (CLAUDE.md, AGENTS.md, CONTEXT.md). False for non-code roles and review wakes; omitted
+     * or true loads them as before, so older servers and runners stay compatible.
+     */
+    projectInstructions: z.boolean().optional(),
     /** Start in plan mode (R40): the agent plans and asks for approval before changing anything. */
     mode: z.enum(["plan"]).optional(),
     /** BOS-4818: the ticket's plan is approved, so a reopened session still in plan mode leaves it. An older runner ignores this. */
@@ -433,7 +442,7 @@ export const RunnerCommand = z.discriminatedUnion("type", [
    */
   // BOS-4656: a later page of a long review diff sends the base and head page 1 used. The runner then diffs exactly
   // that pair, without fetching or recomputing the merge-base, and refuses if the branch moved or the base is gone.
-  z.object({ type: z.literal("workspace.diff"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, range: z.enum(["base", "last_turn"]).optional(), baseRef: z.string().min(1).max(200).optional(), pinnedBase: CommitId.optional(), pinnedHead: CommitId.optional() }),
+  z.object({ type: z.literal("workspace.diff"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, repoUrl: z.string().min(1).optional(), range: z.enum(["base", "last_turn"]).optional(), baseRef: z.string().min(1).max(200).optional(), pinnedBase: CommitId.optional(), pinnedHead: CommitId.optional() }),
   /** BOS-3150: the ticket's branch head only (the `head` workspace.diff reports), with no fetch, lock or diff; answered with { head }. Sent only to runners with the "branch-head" feature. */
   z.object({ type: z.literal("workspace.head"), requestId: z.string(), projectId: Uuid, ticketId: Uuid }),
   /**
@@ -442,7 +451,7 @@ export const RunnerCommand = z.discriminatedUnion("type", [
    * ticket copy, so a released ticket stays released and keeps its saved patch. Sent only to runners with the
    * "branch-state" feature; answered with WorkspaceBranchState.
    */
-  z.object({ type: z.literal("workspace.branchState"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, baseRef: z.string().min(1).max(200) }),
+  z.object({ type: z.literal("workspace.branchState"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, repoUrl: z.string().min(1).optional(), baseRef: z.string().min(1).max(200) }),
   /** Reads one file of a ticket's work: its worktree if it has one here, else its branch (R77). */
   z.object({ type: z.literal("workspace.file"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, path: z.string().min(1).max(500) }),
   /** An image (a screenshot) from the ticket's working folder, to attach to the ticket; the reply carries it as base64. */
@@ -456,15 +465,15 @@ export const RunnerCommand = z.discriminatedUnion("type", [
    */
   z.object({ type: z.literal("workspace.verify"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, command: z.string().min(1), commit: CommitId.optional(), timeoutMs: z.number().int().positive().optional(), scanList: z.string().max(60_000).optional() }),
   /** Whether the ticket's new migration numbers are free (BOS-219), against the default branch and these other branches. */
-  z.object({ type: z.literal("workspace.migrations"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, target: z.string().min(1), others: z.array(z.string().min(1)).max(50) }),
+  z.object({ type: z.literal("workspace.migrations"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, repoUrl: z.string().min(1).optional(), target: z.string().min(1), others: z.array(z.string().min(1)).max(50) }),
   /** Whether the ticket's branch still merges into the target, without merging it (BOS-426). */
-  z.object({ type: z.literal("workspace.clash"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, target: z.string().min(1) }),
+  z.object({ type: z.literal("workspace.clash"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, repoUrl: z.string().min(1).optional(), target: z.string().min(1) }),
   /**
    * Which other approved branches in the merge line really conflict with this ticket's branch (BOS-1411): a
    * read-only merge-tree of `base` (the one ahead, or the target) with each branch. `branches` are the tickets
    * above this one in the line, oldest first; nothing is built, pushed or linked.
    */
-  z.object({ type: z.literal("workspace.mergeLine"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, target: z.string().min(1), branches: z.array(z.object({ ticketId: Uuid, branch: z.string().min(1) })).max(500) }),
+  z.object({ type: z.literal("workspace.mergeLine"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, repoUrl: z.string().min(1).optional(), target: z.string().min(1), branches: z.array(z.object({ ticketId: Uuid, branch: z.string().min(1) })).max(500) }),
   /**
    * The trial merge (BOS-4470): for each held ticket, does its branch really clash with main, and with each approved
    * ticket ahead of it once that one is merged onto main? Read-only (merge-tree, commit-tree of unreferenced objects):
@@ -476,6 +485,7 @@ export const RunnerCommand = z.discriminatedUnion("type", [
     type: z.literal("workspace.trialMerge"),
     requestId: z.string(),
     projectId: Uuid,
+    repoUrl: z.string().min(1).optional(),
     target: z.string().min(1),
     fetch: z.boolean(),
     items: z.array(z.object({ ticketId: Uuid, ahead: z.array(z.object({ ticketId: Uuid, branch: z.string().min(1) })).max(100) })).min(1).max(5),
@@ -484,16 +494,16 @@ export const RunnerCommand = z.discriminatedUnion("type", [
    * The target's newest first-parent commits after a fetch (BOS-1645): what landed on main, so the server can record a merge
    * whose answer it never got. `filesFor`: commits (from an earlier answer) whose changed files to list too. Read-only.
    */
-  z.object({ type: z.literal("workspace.mainLog"), requestId: z.string(), projectId: Uuid, target: z.string().min(1), max: z.number().int().min(1).max(200), filesFor: z.array(z.string().regex(/^[0-9a-f]{40}$/)).max(20).optional() }),
+  z.object({ type: z.literal("workspace.mainLog"), requestId: z.string(), projectId: Uuid, repoUrl: z.string().min(1).optional(), target: z.string().min(1), max: z.number().int().min(1).max(200), filesFor: z.array(z.string().regex(/^[0-9a-f]{40}$/)).max(20).optional() }),
   /**
    * The whole-tree secrets pass over the target after a fetch (BOS-1932): the runner's own installed scanner
    * (BOSSMAN_SCAN_SCRIPT) with --tree, read from git objects. Read-only; the answer never holds a matched value.
    */
-  z.object({ type: z.literal("workspace.secretScan"), requestId: z.string(), projectId: Uuid, target: z.string().min(1).max(200) }),
+  z.object({ type: z.literal("workspace.secretScan"), requestId: z.string(), projectId: Uuid, repoUrl: z.string().min(1).optional(), target: z.string().min(1).max(200) }),
   /** Whether the owner's sign-off on commit `signed` still covers the branch head: only clean automatic merges of the target came in since (BOS-734, DR-038). */
-  z.object({ type: z.literal("workspace.covers"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, target: z.string().min(1), signed: z.string().regex(/^[0-9a-f]{7,64}$/), head: z.string().regex(/^[0-9a-f]{7,64}$/).optional() }),
+  z.object({ type: z.literal("workspace.covers"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, repoUrl: z.string().min(1).optional(), target: z.string().min(1), signed: z.string().regex(/^[0-9a-f]{7,64}$/), head: z.string().regex(/^[0-9a-f]{7,64}$/).optional() }),
   /** Merges the ticket's branch into a named target (R46). */
-  z.object({ type: z.literal("workspace.merge"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, target: z.string().min(1), message: z.string().min(1), phase: z.enum(["prepare", "finish", "publish", "unpublish"]).optional(), commit: z.string().min(7).optional(), tree: z.string().min(7).optional(), expectTree: z.string().min(7).optional(),
+  z.object({ type: z.literal("workspace.merge"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, repoUrl: z.string().min(1).optional(), target: z.string().min(1), message: z.string().min(1), phase: z.enum(["prepare", "finish", "publish", "unpublish"]).optional(), commit: z.string().min(7).optional(), tree: z.string().min(7).optional(), expectTree: z.string().min(7).optional(),
     /** BOS-1413: the branch head the reviews and sign-off covered; a branch at any other commit is not merged (branch_moved). */
     pin: z.string().min(7).optional(),
     /** Merge train (BOS-1366, runner feature "merge-base"): prepare on this commit (main's tip or a train member ahead) instead of main's tip. */
@@ -517,7 +527,7 @@ export const RunnerCommand = z.discriminatedUnion("type", [
   /** Propose merge checks from the repo's files on its default branch, and say which tools the runner has (R57). */
   z.object({ type: z.literal("workspace.detect"), requestId: z.string(), projectId: Uuid, repoUrl: z.string().min(1), baseRef: z.string().min(1) }),
   /** Push the ticket's branch for a pull request into target, after the same checks as a merge (R59). */
-  z.object({ type: z.literal("workspace.push"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, target: z.string().min(1),
+  z.object({ type: z.literal("workspace.push"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, repoUrl: z.string().min(1).optional(), target: z.string().min(1),
     /** BOS-1413 follow-up: the branch head the reviews and sign-off covered; a branch at any other commit is not pushed (branch_moved). */
     pin: z.string().min(7).optional() }),
   /**
@@ -527,7 +537,7 @@ export const RunnerCommand = z.discriminatedUnion("type", [
    * "adopted" (the new branch commit and what moved), "none" (nothing to renumber), or "refused" (a clash beyond update
    * numbers, or anything unsafe: nothing is committed and the branch is left as it was).
    */
-  z.object({ type: z.literal("workspace.adoptMerge"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, target: z.string().min(1) }),
+  z.object({ type: z.literal("workspace.adoptMerge"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, repoUrl: z.string().min(1).optional(), target: z.string().min(1) }),
   /**
    * Which other open tickets' unmerged commits this ticket's branch carries (BOS-130), so a merge
    * can't put code on the target that nobody approved yet.
@@ -537,6 +547,7 @@ export const RunnerCommand = z.discriminatedUnion("type", [
     requestId: z.string(),
     projectId: Uuid,
     ticketId: Uuid,
+    repoUrl: z.string().min(1).optional(),
     target: z.string().min(1),
     branches: z.array(z.object({ ticketId: Uuid, branch: z.string().min(1) })).max(500),
   }),
@@ -603,6 +614,28 @@ export const RunnerCommand = z.discriminatedUnion("type", [
   z.object({ type: z.literal("permission.decide"), runId: Uuid, requestId: z.string(), verdict: z.enum(["allow", "deny"]) }),
 ]);
 export type RunnerCommand = z.infer<typeof RunnerCommand>;
+
+/**
+ * BOS-4840: runner request commands that fetch from or push to a project's upstream repo and carry an optional `repoUrl`
+ * filled in by the server on the way out, so a changed project address takes effect on the next job even before any run
+ * starts. Older runners ignore the optional field via Zod stripping; older servers omit it and the runner keeps what it has.
+ */
+export const REPO_URL_COMMAND_TYPES = [
+  "workspace.diff",
+  "workspace.branchState",
+  "workspace.migrations",
+  "workspace.clash",
+  "workspace.mergeLine",
+  "workspace.trialMerge",
+  "workspace.mainLog",
+  "workspace.secretScan",
+  "workspace.covers",
+  "workspace.merge",
+  "workspace.push",
+  "workspace.adoptMerge",
+  "workspace.carried",
+] as const;
+export type RepoUrlCommandType = (typeof REPO_URL_COMMAND_TYPES)[number];
 
 /** Harness name to exact version, e.g. { "claude-code": "2.1.0" }. */
 export const HarnessVersions = z.record(z.string().max(40), z.string().max(60));
@@ -723,7 +756,9 @@ export type RunSetupStep = Extract<RunnerMessage, { type: "run.setup" }>["step"]
 export const RUN_SETUP_REPEAT_MS = 30_000;
 
 /** Runner features (hello.features). "review-copy": run.start's workspace.review gives a reviewer its own copy. "addons": answers addons.check (docs/12). "carried-check": answers workspace.carried (BOS-130). "fence": honours run.start's fence and sends runner.sandbox (BOS-321). "check-jobs": runs server-queued checks (DR-003). "clash-check": answers workspace.clash (BOS-426). "signoff-covers": answers the sign-off covers check. "deploy-tag": answers workspace.resolve and workspace.tag (DR-033). "ci-publish": workspace.merge's "publish" and "unpublish" phases and its expectTree (BOS-1070); an older runner would read an unknown phase as a plain merge, so the server only sends them to a runner that says this. "merge-base": honours workspace.merge's base and expectBase (BOS-1366; an older runner's zod would silently drop them). "merge-conflicts": answers workspace.mergeLine (BOS-1411). "merge-pin": honours workspace.merge's and workspace.push's pin and names the branch commit (branchSha) in its prepared answer (BOS-1413); the server sends no pin to a runner without it. A check worker (BOS-1435) announces WORKER_FEATURES instead. "check-bundle" (BOS-1436): on a runner, answers check.bundle (packs a job's code for a worker); on a worker, fetches it. A worker gets jobs only when both have it. "ci-publish-scan" (BOS-1664): runs the secrets scan, with the owner's private-details list from workspace.merge's scanList, before a "publish" push; the early GitHub run (pre-flight) is offered only to a runner that says this. "main-log": answers workspace.mainLog (BOS-1645). "merge-carry" (BOS-1762): honours workspace.merge's carry on finish; the server sends it only to a runner that says this. "merge-refresh" (BOS-1820): honours prepare's carryFrom and answers prepared.carry; without it the gate never refreshes a queued merge while GitHub CI gates. "secret-scan" (BOS-1932): answers workspace.secretScan. "branch-head" (BOS-3150): answers workspace.head; without it the server reads a head from the full workspace.diff. "branch-state" (BOS-3681): answers workspace.branchState (the branch head against the fetched default branch, without reopening or diffing a copy); without it the server reads "can't tell" (null). "migration-adopt" (BOS-3327): answers workspace.adoptMerge, renumbering a held branch's clashing update before review; without it the release leaves the branch for the author to fix, as before. "trial-merge" (BOS-4470): answers workspace.trialMerge; without it the same-files hold falls back to workspace.mergeLine's pair test. "opencode-store-usage" (BOS-4508): counts an OpenCode run's tokens from OpenCode's own session store, so the server records since when this runner's OpenCode 1.x runs read low only by the title call. "chatgpt-signin" (BOS-4885): signs in with ChatGPT and keeps the login on the runner. "verify-commit" (BOS-4700): runs workspace.verify in a fresh clone of its commit, fenced where it can; an older runner would run it unfenced in the ticket's own copy, so the server sends it none and says the runner needs updating. */
-export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "branch-state", "migration-adopt", "antigravity", "trial-merge", "opencode-store-usage", "opencode-store-per-run", "chatgpt-signin", "chatgpt-plan-auth", "verify-commit"] as const;
+export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "branch-state", "migration-adopt", "antigravity", "trial-merge", "opencode-store-usage", "opencode-store-per-run", "chatgpt-signin", "chatgpt-plan-auth", "verify-commit", "claude-pack-watch"] as const;
+/** BOS-5077 (review): the runner re-reads the Claude pack while running, so an install made after it started is used without a restart. */
+export const CLAUDE_PACK_WATCH_FEATURE = "claude-pack-watch";
 /** BOS-4885: the server sends ChatGPT sign-ins and checks only to a runner whose hello lists this. */
 export const CHATGPT_SIGNIN_FEATURE = "chatgpt-signin";
 /** BOS-4886: the server sends run.start's planAuth ("chatgpt") only to a runner whose hello lists this. */

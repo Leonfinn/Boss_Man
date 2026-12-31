@@ -350,7 +350,7 @@ export function readPackage(zip: Uint8Array): Package {
   const rawSettings = json("settings.json");
   const pkgSettings = PackageSettings.parse(rawSettings);
   if (rawSettings && typeof rawSettings === "object" && !Array.isArray(rawSettings)) {
-    const labels: Record<string, string> = { agentApprovals: "who approves agent changes", gitTemplates: "the commit and PR message templates", retroAgent: "who runs the retro", secondOpinion: "the second opinion" };
+    const labels: Record<string, string> = { agentApprovals: "who approves agent changes", gitTemplates: "the commit and PR message templates", retroAgent: "who runs the retro", secondOpinion: "the second opinion", workKinds: "how much of each kind of work outside tickets runs" };
     for (const [k, label] of Object.entries(labels))
       if ((rawSettings as Record<string, unknown>)[k] != null && (pkgSettings as Record<string, unknown>)[k] === undefined) notes.push(`The package's setting for ${label} couldn't be read and was left out; the default is used.`);
   }

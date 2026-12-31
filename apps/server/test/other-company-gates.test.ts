@@ -218,7 +218,7 @@ describe("owner cards about another product (BOS-3262)", () => {
     const c = (ctx = await setup());
     const ceo = (await c.db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, c.other.id))).find(Boolean)!;
     const client = await c.other.mcp(ceo.id);
-    const raise = (step: string) => client.callTool({ name: "raise_decision", arguments: { question: "Add the new guide as a user in HolidayHours?", options: ["Done", "Not now"], recommended: "Done", triedFirst: "Agents have no HolidayHours admin login, so only the owner can add a user there.", ownerMustDo: true, steps: [step, "In HolidayHours, open Settings → Users and check the list shows guide@example.com."], why: "The new guide can sign in to HolidayHours.", minutes: 2 } });
+    const raise = (step: string) => client.callTool({ name: "raise_decision", arguments: { question: "Add the new guide as a user in HolidayHours?", options: ["Done", "Not now"], recommended: "Done", recommendedWhy: "the new guide needs an account to sign in to HolidayHours", triedFirst: "Agents have no HolidayHours admin login, so only the owner can add a user there.", ownerMustDo: true, steps: [step, "In HolidayHours, open Settings → Users and check the list shows guide@example.com."], why: "The new guide can sign in to HolidayHours.", minutes: 2 } });
     const ok = await raise("In HolidayHours, open Settings → Users and press Add user, then set Email to `guide@example.com`.");
     expect(isError(ok), textOf(ok)).toBe(false);
     const refused = await raise("Open Settings → Users and press Add user, then set Email to `guide@example.com`.");

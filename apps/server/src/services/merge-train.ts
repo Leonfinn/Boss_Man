@@ -571,7 +571,7 @@ export class MergeTrain {
 
   private member(ticketId: string) {
     const m = this.members[this.index(ticketId)];
-    if (!m) throw new Error(`Ticket ${ticketId} is not in the merge train.`);
+    if (!m) throw new Error(`Ticket ${ticketId} is not in the merge queue.`);
     return m;
   }
 
@@ -594,7 +594,7 @@ export class MergeTrain {
    */
   baseFor(ticketId: string): { wait: true } | { wait: false; base: string | null } {
     const i = this.index(ticketId);
-    if (i < 0) throw new Error(`Ticket ${ticketId} is not in the merge train.`);
+    if (i < 0) throw new Error(`Ticket ${ticketId} is not in the merge queue.`);
     if (i === 0) return { wait: false, base: null };
     const ahead = this.baseMember(i);
     if (!ahead) return { wait: false, base: null };

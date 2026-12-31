@@ -27,7 +27,7 @@ export const OWNER_CONTROLS = {
     // BOS-3365: the update banner's fold button on a phone.
     "More", "Less",
     "Switch company", "Create company", "Creating", "New company", "No purpose for now", "Close menu", "Menu …", "Log out", "Keyboard shortcuts",
-    "Save", "Saving", "Saved", "Attach file", "Attaching", "Try again", "OK", "Cancel",
+    "Save", "Saving", "Saved", "Attach file", "Attaching", "Try again", "Trying", "OK", "Cancel",
     // The error line a page shows when its first load fails (Features, Chat).
     "Retry",
     // The owner's message box (Ticket, Board, Chat, Decisions and Run show it).
@@ -90,6 +90,8 @@ export const OWNER_CONTROLS = {
     "Show older",
     // (BOS-3513) An answer the owner gave by mistake is taken back within 30 minutes from the Answered list.
     "Take back this answer", "Taking it back",
+    // (BOS-3517) Removing one company-wide lesson from the Company-wide lessons list.
+    "Remove",
     // Under each command in a step (the label is set in code, so the test can't read it).
     "Copy",
   ],
@@ -189,6 +191,8 @@ export const OWNER_CONTROLS = {
     "Turn it on",
     // A page's "Copy link", "Copied" for a moment after a copy (BOS-2259).
     "Copy link", "Copied",
+    // (BOS-3517) Removing one company-wide lesson from the reserved company-lessons screen.
+    "Remove",
   ],
   Features: [
     "Remove", "Add", "Add feature", "Criteria and areas", "Create task", "Save", "Cancel", "Edit title and description",
@@ -222,7 +226,7 @@ export const OWNER_CONTROLS = {
   Settings: [
     // "Server and runner" is the name of the last group, not a page (BOS-1492); its pages are Updates … Devices and privacy.
     "Purpose and toggles", "Delete a company",
-    "Funding", "Secrets", "Account", "Notifications", "Tools and deploys", "Reviews", "Team and CEO", "Watchdog", "Permissions",
+    "Funding", "Secrets", "Account", "Notifications", "Tools and deploys", "Reviews", "Team and CEO", "Watchdog", "Work outside tickets", "Permissions",
     "Updates", "Limits and checks", "Runner", "Email", "This server", "Devices and privacy", "Import and export",
     "Server and runner",
     "Run the setup wizard", "Clear",
@@ -232,8 +236,8 @@ export const OWNER_CONTROLS = {
     "Working",
   ],
   "Server and runner": [
-    "Reconnect runner", "Start runner", "Restart", "Stop", "Download CSV", "Copy token", "Issue a new runner token", "Register a runner",
-    "Install", "Got it", "Review and deploy", "Check for updates now", "Build and update runners", "Deploy to staging", "Cancel queued runner update", "Save", "Save add-ons", "Cancel the update", "Update runners (finish runs first)",
+    "Reconnect runner", "Start runner", "Restart", "Stop", "Download CSV", "Copy token", "Issue a new runner token", "Register a runner", "Try again",
+    "Install", "Got it", "Review and deploy", "Check for updates now", "Build and update runners", "Deploy to staging", "Cancel queued runner update", "Save", "Save add-ons", "Cancel the update", "Update runners", "Update runners (finish runs first)",
     // The update wait (BOS-420): the same button reads by phase.
     "Stop making room", "Lift the hold now",
     // Settings → Server and runner → This server → Network guard → Extra addresses for a company (BOS-3267).
@@ -251,7 +255,7 @@ export const OWNER_CONTROLS = {
     // This host (BOS-924): the reported facts fold away behind a one-line header; the arrow opens them.
     "Reported facts",
     // Your devices (BOS-641): measure this browser and keep or drop its screen profile.
-    "Measuring", "Record this device", "Rename", "Forget",
+    "Measuring", "Trying", "Record this device", "Rename", "Forget",
     // Outgoing email (BOS-1387).
     "Turn off", "Send test email",
     // Checks → Check workers (BOS-1435): add one (its token is shown once), change, turn on or off, remove.
@@ -284,6 +288,8 @@ export const OWNER_CONTROLS = {
   Permissions: ["Delete", "Edit", "Save", "Cancel", "Ask the CEO to draft it", "Add rule", "Make a rule", "Check", "Test", "Choose Off: run agents without the fence", "Download CSV"],
   // The Scrum Master's watchdog: its limits, its record-only rehearsal and its safety cap.
   Watchdog: ["Switch off", "Switch back on", "Switch on", "Run the test", "Download CSV"],
+  // How far each kind of work outside tickets is turned down (BOS-5041).
+  "Work outside tickets": ["Switch to …", "Turn off", "Keep as it is"],
   "Import and export": ["Check name", "Import as a new company", "Open …"],
   // BOS-3869: pick another company, type its name, delete it; Try again finishes a delete that stopped halfway; Keep this company backs out.
   "Delete a company": ["Delete", "Deleting", "Try again", "Keep this company"],
@@ -514,6 +520,8 @@ export const OWNER_FIELDS = {
     "Editing …", "New funding source", "Kind", "Provider", "Ollama account key", "OpenRouter account key", "Synthetic account key", "Monthly grant (USD)", "Cycle starts on",
     // A project's monthly cap (its Budget tab, BOS-1564).
     "Cap per month (USD)", "At the limit",
+    // The picker on "Work outside tickets, last 14 days" (BOS-3536).
+    "Funding source",
     // The code Google shows after its sign-in page (BOS-3379).
     "Code from Google",
     // Signing in with ChatGPT (BOS-4885): the pasted address, and the tick box asked for before it.
@@ -535,7 +543,7 @@ export const OWNER_MENU = [
 /** The tabs along the top of a screen (Settings.tsx TABS, Board.tsx PROJECT_TABS). */
 export const OWNER_TABS = {
   Settings: [
-    "Funding", "Secrets", "Account", "Notifications", "Tools and deploys", "Reviews", "Team and CEO", "Watchdog", "Permissions",
+    "Funding", "Secrets", "Account", "Notifications", "Tools and deploys", "Reviews", "Team and CEO", "Watchdog", "Work outside tickets", "Permissions",
     "Updates", "Limits and checks", "Runner", "Email", "This server", "Devices and privacy", "Import and export",
     "Purpose and toggles", "Delete a company",
   ],
@@ -549,7 +557,7 @@ export const OWNER_TABS = {
  * the web app and fails when an entry here is no longer on its page or a literal Section title is missing here.
  */
 export const OWNER_SECTIONS = {
-  Funding: ["Funding sources", "Caps per project", "What the provider controls", "Shares between companies"],
+  Funding: ["Funding sources", "Caps per project", "What the provider controls", "Shares between companies", "Checks and chasers on tickets, last 14 days"],
   Secrets: ["All stored secrets"],
   "Tools and deploys": ["Tool servers (MCP)", "Penpot", "Deploy targets", "If the git host protects the tag"],
   Reviews: ["Reviews"],
@@ -558,6 +566,7 @@ export const OWNER_SECTIONS = {
     "What the CEO can do without asking", "Did it move the goal?", "Cleaning up temp files",
   ],
   Watchdog: ["Watchdog"],
+  "Work outside tickets": ["Always kept, whatever you set here", "Talking", "Cards and alerts", "Upkeep and reports", "Boss Man's own model calls"],
   Permissions: ["Permission rules", "Advice on permission cards", "Second opinion", "Second opinion from a model (optional)", "Agent fence", "Setting up a host", "Try a command"],
   Updates: ["Updates", "Other actions", "Now running", "Recent updates", "Updates and held starts", "Stop all work", "Server health", "What the host said"],
   "Limits and checks": ["Agents at once", "Work in hand and in progress", "Checks", "Check workers"],

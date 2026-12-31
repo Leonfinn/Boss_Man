@@ -90,9 +90,11 @@ async function changeTrace(name: string, input: Record<string, unknown>, ref: (i
         ? `wrote the wiki page "${s(input.title || input.slug)}"`
         : action === "restore"
           ? `restored the wiki page "${s(input.slug)}"`
-          : action === "attach"
-            ? "attached something to a ticket"
-            : null;
+          : action === "edit_lesson"
+            ? "corrected a saved lesson"
+            : action === "attach"
+              ? "attached something to a ticket"
+              : null;
     case "update_instructions":
       return `changed ${s(input.agent)}'s instructions`;
     case "rename_agent":

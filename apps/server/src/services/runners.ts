@@ -2,7 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, isNull, like, lt, max, sql } from "drizzle-orm";
 import { z } from "zod";
-import { AddonReport, isInfiniteModel, OPENCODE_STORE_USAGE_FEATURE, recordsPlanCost, standardCostMicros, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
+import { AddonReport, isInfiniteModel, OPENCODE_STORE_USAGE_FEATURE, recordsPlanCost, REPO_URL_COMMAND_TYPES, standardCostMicros, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
 import { hashToken } from "../auth.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
@@ -13,7 +13,7 @@ import { recordRunChangeAfterEnd } from "./run-changes.js";
 import { recordRestart, type HelloRestart, type LastRestart } from "./runner-restarts.js";
 import { opencodeMajor, recordOpencodeMajor, recordOpencodeStore } from "./opencode-version.js";
 import { redact } from "./error-buffer.js";
-import { agents, costEvents, decisions, engagements, fundingSources, notifications, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
+import { agents, costEvents, decisions, engagements, fundingSources, notifications, projects, runnerEventAttempts, runnerEvents, runners, runs, runTokens, settings, tickets } from "../db/schema.js";
 import { reconcileSandboxSafety, type SafetyNotify } from "./fence-default.js";
 import type { fundingService } from "./funding.js";
 import { endUsedUpOnCleanRun, giveBackProbe, recordUsedUp } from "./account-used-up.js";
@@ -156,20 +156,20 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     if (ended.fundingSourceId) {
       const sourceId = ended.fundingSourceId;
       if (!failed && !cutOff) await endUsedUpOnCleanRun(hdb, { fundingSourceId: sourceId, startedAt: ended.startedAt }, at);
-      else if (!failed || !(await recordUsedUp(hdb, { fundingSourceId: sourceId, text: outcome!, at }, (window) => lastRealReset(hdb, sourceId, limitWindowKey(window.replace(/^the /, "")), at)))) await giveBackProbe(hdb, { fundingSourceId: sourceId }, ended.startedAt, at);
+      else if (!failed || !(await recordUsedUp(hdb, { fundingSourceId: sourceId, text: outcome!, at, runStartedAt: ended.startedAt }, (window) => lastRealReset(hdb, sourceId, limitWindowKey(window.replace(/^the /, "")), at)))) await giveBackProbe(hdb, { fundingSourceId: sourceId }, ended.startedAt, at);
     } else if (ended.agentId) {
       // BOS-3730: a run with no account used its company's default login; a Claude one records or ends that login's hold.
       const [agent] = await tx.select({ agentKind: agents.agentKind }).from(agents).where(eq(agents.id, ended.agentId));
       if (agent && agent.agentKind === "claude") {
         if (!failed && !cutOff) await endUsedUpOnCleanRun(hdb, { fundingSourceId: null, companyId: ended.companyId, startedAt: ended.startedAt }, at);
-        else if (!failed || !(await recordUsedUp(hdb, { companyId: ended.companyId, text: outcome!, at }))) await giveBackProbe(hdb, { companyId: ended.companyId }, ended.startedAt, at);
+        else if (!failed || !(await recordUsedUp(hdb, { companyId: ended.companyId, text: outcome!, at, runStartedAt: ended.startedAt }))) await giveBackProbe(hdb, { companyId: ended.companyId }, ended.startedAt, at);
       }
     }
     // A run refused with "weekly limit" proves its account is full whatever the last reading said: mark it
     // full for an hour so new runs go to the next account instead of failing there again (BOS-463). A
     // real reading from the account replaces this as soon as one arrives.
     if (ended?.fundingSourceId && outcome && /weekly limit/i.test(outcome)) {
-      await funding.recordQuota(ended.fundingSourceId, [{ provider: "anthropic", window: "seven_day", utilization: 1, resetsAt: new Date(at.getTime() + 60 * 60_000), status: "rejected", overageInUse: false }], at, tx);
+      await funding.recordQuota(ended.fundingSourceId, [{ provider: "anthropic", window: "seven_day", utilization: 1, resetsAt: new Date(at.getTime() + 60 * 60_000), status: "rejected", overageInUse: false }], at, tx, ended.startedAt);
     }
     // The run is over, so its token goes with it (BOS-513).
     // On `tx`, never the outer `db`: PGlite has one connection, so an outer-handle statement inside the
@@ -412,7 +412,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
    */
   async function apply(tx: Tx, runner: Runner, event: RunnerEvent, at: Date): Promise<Array<() => Promise<unknown>>> {
     // Any word from a run counts as a sign of life for stall detection (R32).
-    if ("runId" in event && event.type !== "run.started") {
+    if ("runId" in event && event.runId && event.type !== "run.started") {
       await tx.update(runs).set({ lastEventAt: sql`greatest(${runs.lastEventAt}, ${at.toISOString()}::timestamptz)` }).where(eq(runs.id, event.runId));
     }
     switch (event.type) {
@@ -513,9 +513,13 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       case "run.workspace":
         await tx.update(tickets).set({ branch: event.branch, baseCommit: event.baseCommit }).where(eq(tickets.id, event.ticketId));
         return [];
-      case "run.quota":
-        await funding.recordQuotaFromAdapter(event.fundingSourceId, event, tx);
+      case "run.quota": {
+        // BOS-4729: tie the reading to the run that produced it; a run started before the source's account changed
+        // belongs to the old account and its late reading is ignored.
+        const [run] = event.runId ? await tx.select({ startedAt: runs.startedAt }).from(runs).where(eq(runs.id, event.runId)) : [];
+        await funding.recordQuotaFromAdapter(event.fundingSourceId, event, tx, run?.startedAt);
         return [];
+      }
       case "runner.antigravity": {
         // BOS-3379: the sign-in state and what is left; the lapse card (or its closing) follows after commit (app.ts).
         const r = await funding.recordAntigravity(runner.id, event, tx);
@@ -846,17 +850,73 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     /** Sends a request command and waits for the runner's reply. */
     request<T>(runnerId: string, build: (requestId: string) => RunnerCommand, timeoutMs = 15_000): Promise<T> {
       const requestId = randomBytes(12).toString("base64url");
+      const raw = build(requestId);
+      const needsRepoUrl =
+        (REPO_URL_COMMAND_TYPES as readonly string[]).includes(raw.type) &&
+        "projectId" in raw &&
+        typeof raw.projectId === "string" &&
+        !("repoUrl" in raw && raw.repoUrl);
+      if (!needsRepoUrl) {
+        return new Promise<T>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            pending.delete(requestId);
+            reject(new RunnerTimeout());
+          }, timeoutMs);
+          pending.set(requestId, { resolve: resolve as (d: unknown) => void, reject, timer, runnerId });
+          if (!connected.get(runnerId)?.(raw)) {
+            clearTimeout(timer);
+            pending.delete(requestId);
+            reject(new RunnerGone("The company's runner is offline."));
+          }
+        });
+      }
+      if (!connected.has(runnerId)) return Promise.reject(new RunnerGone("The company's runner is offline."));
       return new Promise<T>((resolve, reject) => {
+        // BOS-4840: attach the project's current saved repoUrl (scoped to this runner's company) on the way out so
+        // every remote-touching job picks up a repo-address change without every call site passing it by hand.
+        let settled = false;
         const timer = setTimeout(() => {
+          settled = true;
           pending.delete(requestId);
           reject(new RunnerTimeout());
         }, timeoutMs);
-        pending.set(requestId, { resolve: resolve as (d: unknown) => void, reject, timer, runnerId });
-        if (!connected.get(runnerId)?.(build(requestId))) {
-          clearTimeout(timer);
-          pending.delete(requestId);
-          reject(new RunnerGone("The company's runner is offline."));
-        }
+        pending.set(requestId, {
+          resolve: (d: unknown) => {
+            settled = true;
+            resolve(d as T);
+          },
+          reject: (err: Error) => {
+            settled = true;
+            reject(err);
+          },
+          timer,
+          runnerId,
+        });
+        void db
+          .select({ repoUrl: projects.repoUrl })
+          .from(projects)
+          .innerJoin(runners, eq(runners.companyId, projects.companyId))
+          .where(and(eq(projects.id, raw.projectId), eq(runners.id, runnerId)))
+          .then(
+            ([row]) => {
+              if (settled) return;
+              const repoUrl = row?.repoUrl?.trim() || undefined;
+              const cmd = repoUrl ? ({ ...raw, repoUrl } as RunnerCommand) : raw;
+              if (!connected.get(runnerId)?.(cmd)) {
+                settled = true;
+                clearTimeout(timer);
+                pending.delete(requestId);
+                reject(new RunnerGone("The company's runner is offline."));
+              }
+            },
+            (err) => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              pending.delete(requestId);
+              reject(err instanceof Error ? err : new Error(String(err)));
+            },
+          );
       });
     },
 

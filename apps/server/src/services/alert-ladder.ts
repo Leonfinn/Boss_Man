@@ -14,7 +14,7 @@
 // reason, it parks on the CEO's rung with its clock stopped and is offered again when the reason
 // is gone. Only a kind allowed to reach the owner goes past the CEO.
 import { and, asc, eq, gt, gte, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
-import { actsNext, readWatchdogSettings, sinceHours, splitOwnerSteps, untrusted } from "@boss-man/shared";
+import { actsNext, cleanRecommendedWhy, readWatchdogSettings, sinceHours, splitOwnerSteps, untrusted } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, runs, watchdogActions } from "../db/schema.js";
 import { record } from "./activity.js";
@@ -27,9 +27,10 @@ import type { LintOverrideInput } from "./lint-override.js";
 import type { HostFacts } from "./steps.js";
 import type { Addon, AddonFacts } from "./addons.js";
 import { mergeContext } from "./decision-context.js";
-import { type AlertCause, type AlertKind, type AlertRung, faultWakeReason, HOST_WARNING_REASON, isAlertKind, isFaultLadder, kindCeiling, kindRow, kindStart, NOT_A_FAULT } from "./alert-kinds.js";
+import { type AlertCause, type AlertKind, type AlertRung, faultWakeReason, HOST_WARNING_REASON, isAlertKind, isFaultLadder, kindCeiling, kindRow, kindStart, NOT_A_FAULT, UPDATE_FAULT_REASON } from "./alert-kinds.js";
 import type { CeoStartCause } from "./ceo-start-cause.js";
 import { ALERT_REASON, SCRUM_MASTER_DUTY, WATCHDOG_REWAKE_REASON, WatchdogError, watchdogPausedUntil, type watchdogService } from "./watchdog.js";
+import { isStraightToOwner } from "./work-kind-settings.js";
 
 /** The most a card waits with the CEO, counted from when it was raised, whether or not a CEO run has started (BOS-180). */
 export const CEO_OUTER_CAP_MINUTES = 20;
@@ -106,6 +107,8 @@ export type AlertInput = {
   /** Defaults to a plain "Got it" question; the review loop and the stall sweep bring their own context. */
   options?: string[];
   recommended?: string;
+  /** BOS-3855: one-line reason for the recommended answer, shown as "Why: …" under it. */
+  recommendedWhy?: string;
   context?: Record<string, unknown>;
   dedupeKey?: string;
   /** BOS-4788: how soon after its answer the same key may raise again (default a day, or the kind's own). "once": never. */
@@ -136,7 +139,7 @@ const keyPrefix = (key: string | undefined) => (key ?? "").split(":")[0] ?? "";
  */
 const CEO_FAILURE_KINDS: ReadonlySet<AlertKind> = new Set(["could_not_start", "no_serving_source", "repeated_failure"]);
 
-type Notify = (agentId: string, input: { ticketId?: string | null; reason: string; note?: string | null; priority?: number; replyLane?: boolean }) => Promise<{ id: string; status: string; statusReason?: string | null }>;
+type Notify = (agentId: string, input: { ticketId?: string | null; reason: string; note?: string | null; priority?: number; replyLane?: boolean }) => Promise<{ id: string | null; status: string; statusReason?: string | null }>;
 
 /**
  * The condition for a raise that didn't give one, where its cause key says exactly what would
@@ -367,6 +370,16 @@ export function alertLadder(
   }
 
   /**
+   * BOS-5039: which "Straight to me" switch governs the CEO rung of this alert card, or null when the card belongs to
+   * stuck-work watch (normal faults, which follow the Scrum Master switch instead).
+   */
+  function ceoRungWorkKind(ladder: Pick<Ladder, "kind">, context: unknown): "update_alerts" | "manager_cards" | null {
+    if (ladder.kind === "host_warning") return "update_alerts";
+    if (isFaultLadder(ladder)) return faultWakeReason(context) === UPDATE_FAULT_REASON ? "update_alerts" : null;
+    return "manager_cards";
+  }
+
+  /**
    * Puts the alert on the first rung from `start` that can take it, waking that agent, and logs
    * each hop (and each rung skipped) on the ticket. Returns the rung it landed on, or null when
    * the alert was answered meanwhile (each update only touches an open row, so nobody is woken for it).
@@ -377,6 +390,11 @@ export function alertLadder(
     let reason = why;
     const fault = isFaultLadder(ladder);
     const failure = !!ladder.kind && CEO_FAILURE_KINDS.has(ladder.kind);
+    // BOS-5039: when this alert's kind is set to "Straight to me", the CEO rung is skipped and any CEO-only ceiling is
+    // lifted to the owner so the card never parks with nobody.
+    const straightKind = ceoRungWorkKind(ladder, d.context);
+    const straightToOwner = straightKind ? await isStraightToOwner(db, d.companyId, straightKind) : false;
+    const effectiveLadder: Ladder = straightToOwner && ladder.topRung !== "owner" ? { ...ladder, topRung: "owner" } : ladder;
     // BOS-5088: asked once per placement, only for the failure cards.
     let cause: CeoStartCause | null | undefined;
     const causeFor = async () => {
@@ -387,26 +405,26 @@ export function alertLadder(
       // DR-085: only a fault card has a fixer, and a fault card goes from its fixer straight to the CEO.
       if (rung === "fixer" && !fault) continue;
       if (rung === "scrum_master" && fault) continue;
-      const hop = (to: Rung, w: string): Ladder => ({ ...ladder, rung: to, since: now().toISOString(), parked: null, ...(fault ? { delivery: null } : {}), hops: [...ladder.hops, { to, at: now().toISOString(), why: w }] });
+      const hop = (to: Rung, w: string): Ladder => ({ ...effectiveLadder, rung: to, since: now().toISOString(), parked: null, ...(fault ? { delivery: null } : {}), hops: [...effectiveLadder.hops, { to, at: now().toISOString(), why: w }] });
       // A card whose kind stops at the CEO never passes it (DR-017 A, BOS-469 point 7): when the CEO can't
       // take it, for any reason, it parks on the CEO rung with its clock stopped rather than going to the
       // owner. It is offered to the CEO again each sweep once the reason has gone.
-      if (rung === "owner" && ladder.topRung !== "owner" && ladder.topRung !== undefined) {
+      if (rung === "owner" && effectiveLadder.topRung !== "owner" && effectiveLadder.topRung !== undefined) {
         const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, d.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
-        const next: Ladder = { ...ladder, rung: "ceo", parked: reason, topRung: ladder.topRung, hops: [...ladder.hops, { to: "ceo", at: now().toISOString(), why: reason }] };
+        const next: Ladder = { ...effectiveLadder, rung: "ceo", parked: reason, topRung: effectiveLadder.topRung, hops: [...effectiveLadder.hops, { to: "ceo", at: now().toISOString(), why: reason }] };
         const held = await db
           .update(decisions)
           .set({ tier: "ceo", forAgentId: null, context: mergeContext({ ...extra, ladder: next }) })
           .where(and(eq(decisions.id, d.id), eq(decisions.status, "open")))
           .returning({ id: decisions.id });
         if (!held.length) return null;
-        await log(d.companyId, { kind: "alert_hop", ticketId: ladder.ticketId, targetAgentId: ceo?.id ?? null, decisionId: d.id, reason, summary: `Held with the CEO: ${reason}` });
-        await openOwnerCardForCeoBlock(d, ladder, await causeFor());
+        await log(d.companyId, { kind: "alert_hop", ticketId: effectiveLadder.ticketId, targetAgentId: ceo?.id ?? null, decisionId: d.id, reason, summary: `Held with the CEO: ${reason}` });
+        await openOwnerCardForCeoBlock(d, effectiveLadder, await causeFor());
         return "ceo";
       }
       if (rung === "owner") {
         const next = hop("owner", reason);
-        const tried = (extra.triedFirst as string | undefined) ?? (ladder.hops.length ? `Boss Man tried the team first: ${ladder.hops.map((h) => `${LABEL[h.to]} (${h.why})`).join(", then ")}. Neither could settle it.` : undefined);
+        const tried = (extra.triedFirst as string | undefined) ?? (effectiveLadder.hops.length ? `Boss Man tried the team first: ${effectiveLadder.hops.map((h) => `${LABEL[h.to]} (${h.why})`).join(", then ")}. Neither could settle it.` : undefined);
         // The card carries the CEO's advice down to the owner (BOS-233): what it's needed for and what a
         // Deny stops. When the handover ran out the card says so, so the owner knows why the advice may lag.
         const handoverRanOut = !!extra.handoverRanOut;
@@ -416,8 +434,13 @@ export function alertLadder(
           .where(and(eq(decisions.id, d.id), eq(decisions.status, "open")))
           .returning({ id: decisions.id });
         if (!moved.length) return null;
-        await log(d.companyId, { kind: "alert_hop", ticketId: ladder.ticketId, decisionId: d.id, reason, summary: `Alert sent to the owner: ${reason}` });
+        await log(d.companyId, { kind: "alert_hop", ticketId: effectiveLadder.ticketId, decisionId: d.id, reason, summary: `Alert sent to the owner: ${reason}` });
         return "owner";
+      }
+      // BOS-5039: skip the CEO rung when the owner chose "Straight to me"; topRung is already lifted to "owner" above.
+      if (rung === "ceo" && straightToOwner) {
+        reason = `${LABEL[rung]} was skipped: set to “Straight to me”`;
+        continue;
       }
       // BOS-5088: for a failure card, a CEO stopped by a cause only the owner can fix cannot take it either.
       if (rung === "ceo" && failure) {
@@ -473,7 +496,7 @@ export function alertLadder(
         continue;
       }
       // DR-085: the wake that delivered a fault card, so the ledger can check it started (stuck-ledger.ts receipts).
-      if (fault) await db.update(decisions).set({ context: mergeContext({ ladder: { ...next, delivery: { wakeId: w.id, rung, at: now().toISOString() } } }) }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
+      if (fault && w.id) await db.update(decisions).set({ context: mergeContext({ ladder: { ...next, delivery: { wakeId: w.id, rung, at: now().toISOString() } } }) }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
       await log(d.companyId, { kind: "alert_hop", ticketId: ladder.ticketId, targetAgentId: h.agent.id, decisionId: d.id, reason, summary: `Alert handed to ${h.agent.name}: ${reason}` });
       return rung;
     }
@@ -509,6 +532,11 @@ export function alertLadder(
    * It keeps the CEO's rung with a fresh clock and wakes the CEO once for all such cards, as place() does.
    */
   async function offerAgain(d: typeof decisions.$inferSelect, ladder: Ladder): Promise<boolean> {
+    // BOS-5039: if the owner switched this kind to "Straight to me" while the card was parked with the CEO, send it to the owner now.
+    const straightKind = ceoRungWorkKind(ladder, d.context);
+    if (straightKind && (await isStraightToOwner(db, d.companyId, straightKind))) {
+      return (await place(d, { ...ladder, topRung: "owner" }, "owner", "set to “Straight to me”")) !== null;
+    }
     const [c] = await db.select({ watchdog: companies.watchdog }).from(companies).where(eq(companies.id, d.companyId));
     const [ceo] = await db.select().from(agents).where(and(eq(agents.companyId, d.companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
     if (!ceo) return false;
@@ -543,7 +571,7 @@ export function alertLadder(
     const fault = isFaultLadder(ladder);
     const w = await deps.notify(ceo.id, fault ? { ticketId: null, reason: faultWakeReason(d.context), priority: 3, note: note("ceo", d, next, minutes) } : ceoWake(ladder, note("ceo", d, next, minutes)));
     // DR-085: the receipt for a fault card offered again; a held or dropped one is caught by the ledger's next pass.
-    if (fault) await db.update(decisions).set({ context: mergeContext({ ladder: { ...next, delivery: { wakeId: w.id, rung: "ceo", at: now().toISOString() } } }) }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
+    if (fault && w.id) await db.update(decisions).set({ context: mergeContext({ ladder: { ...next, delivery: { wakeId: w.id, rung: "ceo", at: now().toISOString() } } }) }).where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
     await log(d.companyId, { kind: "alert_hop", ticketId: ladder.ticketId, targetAgentId: ceo.id, decisionId: d.id, reason: "the CEO can take it again", summary: `Alert handed to ${ceo.name}: the CEO can take it again` });
     return w.status !== "dropped";
   }
@@ -599,7 +627,9 @@ export function alertLadder(
     const cause: AlertCause = { ...input.cause, companyId: input.companyId, agents: input.cause?.agents?.length ? input.cause.agents : input.about };
     const row = kindRow(kindId, input.from);
     const start = kindStart(input.from);
-    const ceiling = kindCeiling(kindId, input.from);
+    const rawCeiling = kindCeiling(kindId, input.from);
+    const straightKind = ceoRungWorkKind({ kind: kindId }, input.context);
+    const ceiling = straightKind && (await isStraightToOwner(db, input.companyId, straightKind)) ? "owner" : rawCeiling;
     // `foldKey` is the cause key (only kinds with a groupBy fold, DR-017 B); `groupKey` is that or the
     // caller's own dedupe key, so a repeat of one alert never raises a second card.
     const foldKey = row.groupBy?.(cause) ?? null;
@@ -646,6 +676,7 @@ export function alertLadder(
         question: input.question,
         options: input.options ?? [GOT_IT],
         recommendedOption: input.recommended ?? GOT_IT,
+        recommendedWhy: cleanRecommendedWhy(input.recommendedWhy),
         raisedByAgentId: input.raisedByAgentId ?? null,
         // Not on any rung's queue until place() puts it there; the owner is not notified before.
         tier: "ceo",
@@ -813,7 +844,7 @@ export function alertLadder(
           note: `Boss Man dropped your last wake ("${ladder.rewake.reason}") because the chain of wake-ups looked like a loop. The Scrum Master checked it and is waking you again.\n${untrusted(`agent ${sm.name}`, `${sm.name} says: ${reason}`)}\nCarry on, and avoid waking colleagues back and forth: put what they need on the ticket.`,
         });
         if (w.status === "dropped") throw new WatchdogError(409, w.statusReason ?? "The wake was dropped.");
-        await deps.watchdog.log({ companyId, kind: "rewake", ticketId: ladder.rewake.ticketId, actorAgentId: sm.id, targetAgentId: ladder.rewake.agentId, reason, after: { wakeIds: [w.id], decisionId: d.id }, undoable: true, summary: `${sm.name} woke the agent again after checking the wake chain: ${reason}` });
+        await deps.watchdog.log({ companyId, kind: "rewake", ticketId: ladder.rewake.ticketId, actorAgentId: sm.id, targetAgentId: ladder.rewake.agentId, reason, after: { wakeIds: w.id ? [w.id] : [], decisionId: d.id }, undoable: true, summary: `${sm.name} woke the agent again after checking the wake chain: ${reason}` });
       }
       const answer = input.answer ?? d.recommendedOption;
       // Asking the agent to say why it is quiet is a nudge; it only makes sense if the run carries on.

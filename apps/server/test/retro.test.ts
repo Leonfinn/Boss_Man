@@ -12,7 +12,7 @@ import { sharedDatabase } from "./helpers/shared-server.js";
 import { activity, agentChanges, agentSkills, agents, companies, decisions, retros, skillProposals, skills, ticketReviews, tickets, wakes, wikiPages, workflowChanges } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { expectEveryWriterGuarded } from "./secret-guard-walk.js";
-import { LESSON_ADD, LESSON_DROP, briefSlug, companyLessons } from "../src/services/project-brief.js";
+import { LESSON_ADD, LESSON_DROP, LESSON_MAX, briefSlug, companyLessons } from "../src/services/project-brief.js";
 import { SKILL_ADD, SKILL_REJECT } from "../src/services/decisions.js";
 import { retroService } from "../src/services/retro.js";
 
@@ -285,6 +285,8 @@ describe("the retro agent's tools", () => {
     const bad = rows[0]!;
     for (const body of ["Missing the null case", "Still missing the null case in the importer"])
       await c.db.insert(ticketReviews).values({ ticketId: bad.id, reviewer: "Ed", verdict: "changes_requested", comments: [{ path: "src/a.ts", line: 3, body }] });
+    // BOS-3855: a card with no recommendation is not counted as the owner going against one (Done 1 stays out).
+    await c.db.insert(decisions).values({ companyId: c.company.id, kind: "question", question: "No recommendation?", recommendedOption: "", raisedByAgentId: c.eng.id, status: "answered", answer: "Done", answeredAt: ago(D), context: { type: "question", ticketId: rows[1]!.id } });
     await c.retro.start(c.company.id);
     const pm = await c.mcp(c.pm!.id);
     const out = textOf(await tool(pm, "workflow_scorecard"));
@@ -415,6 +417,7 @@ describe("proposing a change", () => {
     for (const d of ds) {
       const change = rows.find((r) => r.decisionId === d.id)!;
       expect(d).toMatchObject({ tier: change.approver, options: ["Apply", "Skip"], recommendedOption: "Apply", status: "open", raisedByAgentId: c.pm!.id, dedupeKey: `workflow:${change.id}`, context: { type: "workflow_change", changeId: change.id } });
+      expect(d.recommendedWhy).toBe("the workflow retro expects it to help, and Boss Man checks the result later so you can undo it");
       expect(d.question).toContain("A workflow retro suggests a change");
       expect(d.question).toContain("Measured by: first-time review pass rate for engineer, now 40%");
     }
@@ -701,6 +704,9 @@ describe("proposing a change", () => {
     expect(ch).toMatchObject({ approver: "ceo", status: "proposed" });
     const [d] = await c.db.select().from(decisions).where(eq(decisions.id, id));
     expect(d).toMatchObject({ kind: "question", tier: "ceo", options: ["Add", "Edit", "Drop"], context: { type: "lesson", projectId: c.project.id, lesson: "Always cover the null case in importers." } });
+    expect(d!.recommendedOption).toBe("Add");
+    expect(d!.recommendedWhy).toContain("the workflow retro suggested it");
+    expect(d!.recommendedWhy).toContain("adding it writes it into");
     // No second decision type is made.
     expect(await c.db.select().from(decisions).where(eq(decisions.kind, "approval"))).toHaveLength(0);
     expect((await answer(c, id, LESSON_ADD)).statusCode).toBe(200);
@@ -714,6 +720,18 @@ describe("proposing a change", () => {
     const { id, ch } = await decisionOf(c, "lesson");
     expect((await answer(c, id, LESSON_DROP)).statusCode).toBe(200);
     expect((await c.db.select().from(workflowChanges).where(eq(workflowChanges.id, ch.id)))[0]!.status).toBe("skipped");
+  });
+
+  it("a proposed lesson over the limit is refused with the limit and the length sent (BOS-4651)", async () => {
+    const { c, p } = await ready();
+    const long = "L".repeat(LESSON_MAX + 7);
+    const r = await p({ lever: "lesson", target: "notes", change: { lesson: long }, metric: "meanRework", scope: { role: "engineer" } });
+    expect(isError(r)).toBe(true);
+    expect(textOf(r)).toContain(`The lesson is ${LESSON_MAX + 7} characters long`);
+    expect(textOf(r)).toContain(`the limit is ${LESSON_MAX}`);
+    expect(textOf(r)).toContain("Make it shorter.");
+    expect(await c.db.select().from(workflowChanges).where(eq(workflowChanges.lever, "lesson"))).toHaveLength(0);
+    expect(await c.db.select().from(decisions).where(eq(decisions.kind, "question"))).toHaveLength(0);
   });
 
   it("a lesson with a live card still holds the project's slot, but one whose card is gone does not", async () => {
@@ -835,6 +853,7 @@ describe("checking a change's result (part 4)", () => {
     expect(ch.result).toMatchObject({ value: 1, sample: 10, capped: false });
     const d = await decisionRow(c, ch.checkDecisionId!);
     expect(d).toMatchObject({ kind: "approval", tier: "owner", options: ["Keep", "Revert"], recommendedOption: "Keep", status: "open", dedupeKey: `workflow-check:${id}`, context: { type: "workflow_check", changeId: id } });
+    expect(d.recommendedWhy).toMatch(/^it (moved the right way:|held steady at)/);
     // Once only.
     expect(await c.retro.checkSweep()).toBe(0);
     expect(await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `workflow-check:${id}`))).toHaveLength(1);
@@ -874,6 +893,8 @@ describe("checking a change's result (part 4)", () => {
       const d = await decisionRow(c, (await changeRow(c, ch!.id)).checkDecisionId!);
       expect(d.question).toMatch(k.say);
       expect(d.recommendedOption).toBe(k.pick);
+      if (k.pick === "Revert") expect(d.recommendedWhy).toMatch(/^it got worse: .*\. Reverting undoes the change$/);
+      else expect(d.recommendedWhy).toMatch(/^it moved the right way: |^it held steady at |^one of the figures can't be measured, so nothing shows it did harm$/);
       await Promise.all(c.clients.map((x) => x.close()));
       ctx = undefined;
     }

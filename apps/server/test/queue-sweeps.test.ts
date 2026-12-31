@@ -16,7 +16,7 @@ const HOUR = 3_600_000;
 let ctx: Awaited<ReturnType<typeof setup>>;
 afterEach(() => ctx?.offline());
 
-type Row = { id: string; kind: string; question: string; recommendedOption: string; score: number; reasons: string[]; blocks: Array<{ ticketId: string; depth: number }>; dueDate: string | null };
+type Row = { id: string; kind: string; question: string; recommendedOption: string; recommendedWhy?: string | null; score: number; reasons: string[]; blocks: Array<{ ticketId: string; depth: number }>; dueDate: string | null };
 
 /** Wraps a db so every select made while `reads.on` is set is counted, with the rows it returned (BOS-409). */
 function countReads(inner: Db) {
@@ -536,6 +536,8 @@ describe("stale blockers (R21)", () => {
     const [row] = (await ctx.alerts()).filter((r) => r.kind === "stale_blocker");
     expect(row!.question).toBe('"Buy domain" (assigned to CEO) has blocked "Set up TLS" with no activity for 25 hours.');
     expect(row!.recommendedOption).toBe("Chase");
+    expect(row!.recommendedWhy).toContain("CEO hasn't moved the blocking ticket for");
+    expect(row!.recommendedWhy).toContain("a nudge may restart it and changes nothing else");
 
     await ctx.req("POST", `/api/decisions/${row!.id}/answer`, { answer: "Chase" });
     // Only the chase matters here: 25 idle hours also bring R29's "nothing startable" wake and its stall alert.
@@ -548,8 +550,9 @@ describe("stale blockers (R21)", () => {
     expect((await ctx.sweep()).staleBlockers.raised).toBe(1);
   });
 
-  // BOS-3849: the sweep rewrites a stale-blocker card's recommended answer in place; its old Why line must go too.
-  it("clears a stale-blocker card's Why line when the sweep changes its recommended answer (BOS-3849)", async () => {
+  // BOS-3849/BOS-3855: the sweep rewrites a stale-blocker card's recommended answer in place; the Why line is rebuilt
+  // from the new facts, never left over from the old answer.
+  it("rebuilds a stale-blocker card's Why line when the sweep changes its recommended answer", async () => {
     ctx = await setup();
     const { domain } = await blockedPair(ctx.ceo.id);
     ctx.advance(25 * HOUR);
@@ -562,7 +565,7 @@ describe("stale blockers (R21)", () => {
     expect((await ctx.sweep()).staleBlockers).toEqual({ open: 1, raised: 0 });
     const [after] = await ctx.db.select({ recommendedOption: decisions.recommendedOption, recommendedWhy: decisions.recommendedWhy }).from(decisions).where(eq(decisions.id, card!.id));
     expect(after!.recommendedOption).toBe("Reassign");
-    expect(after!.recommendedWhy).toBeNull();
+    expect(after!.recommendedWhy).toBe("nobody is assigned to the blocking ticket, so reassigning gives it someone to act");
   });
 
   it("raises no card for an after-merge check waiting on the unmerged ticket it checks, and does once that ticket has merged (BOS-3862)", async () => {
@@ -1165,7 +1168,7 @@ describe("stalled runs (R32)", () => {
     ctx.advance(2 * 60_000);
     expect((await ctx.sweep()).stalledRuns.raised).toBe(1);
     const [row] = await ctx.alerts();
-    expect(row).toMatchObject({ kind: "stalled_run", recommendedOption: "Keep waiting" });
+    expect(row).toMatchObject({ kind: "stalled_run", recommendedOption: "Keep waiting", recommendedWhy: "the safe choice. The run isn't stopped now, and if it is only busy, cancelling would cut its work short" });
     expect(row!.question).toBe('CEO has sent nothing for 6 minutes while working on "Checkout error states". It may be stuck, or busy with a long command.');
     expect(ctx.commands.some((c) => c.type === "run.cancel")).toBe(false);
 
@@ -1620,7 +1623,7 @@ describe("the server ends runs it can't reach", () => {
     // An "unblocked" wake: an agent-started wake the CEO is given at once (an engagement note would wait in the CEO's batch, BOS-3703).
     const held = await ctx.scheduler.wake({ agentId: ctx.ceo.id, reason: "unblocked", note: "A ticket you waited on was merged." });
     await ctx.scheduler.tick();
-    expect((await ctx.db.select().from(wakes).where(eq(wakes.id, held.id)))[0]!.statusReason).toBe(HELD_AGENT);
+    expect((await ctx.db.select().from(wakes).where(eq(wakes.id, held.id!)))[0]!.statusReason).toBe(HELD_AGENT);
     // Inside the replay window the runner's own "interrupted" reports get their chance first.
     expect((await ctx.sweep()).lostRuns).toBe(0);
     expect((await row(runId)).endedAt).toBeNull();

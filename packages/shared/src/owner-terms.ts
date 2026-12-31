@@ -115,6 +115,13 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\bnot itemised\b/i,
   },
   {
+    // BOS-3536: the second group on Funding's "Work outside tickets" section.
+    id: "chaser",
+    term: "Chaser",
+    meaning: "A run Boss Man starts because work on a ticket has stopped or is late.",
+    pattern: /\bchasers?\b/i,
+  },
+  {
     // BOS-3455: a part of the Server health disk card.
     id: "reserved-by-the-filesystem",
     term: "Reserved by the filesystem",
@@ -239,6 +246,14 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     term: "Slot",
     meaning: "One place to run an agent at once, using memory and CPU on the machine. When every slot is busy, work waits in a queue until one frees.",
     pattern: /\bslots?\b/i,
+  },
+  {
+    // BOS-4118: one of the merges Boss Man can run at once, in the merge queue and its stuck banner.
+    id: "merge-slot",
+    term: "Merge slot",
+    meaning: "One of the merges Boss Man can run at once. When every merge slot is taken, approved work waits in the merge queue until one frees.",
+    pattern: /\bmerge slots?\b/i,
+    glossary: { guide: "Reviews and the merge queue", path: "/guides/reviews-and-merge-queue#the-merge-queue" },
   },
   {
     // BOS-3649: the program an agent runs in (Claude Code, Codex, OpenCode), on the Skills page as "Agent program".

@@ -8,7 +8,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { DEFAULT_WATCHDOG } from "@boss-man/shared";
+import { DEFAULT_WATCHDOG, workKindSpend } from "@boss-man/shared";
 import { testMs, waitMs } from "./load-scaled-wait";
 import { urlStub } from "./stub-fetch";
 
@@ -36,6 +36,8 @@ const api = urlStub({
   "/api/notifications/unseen": { count: 0 },
   "/api/funding-sources": [fundingSource],
   "/api/funding-sources/f1/status": { source: fundingSource, credit: null, quota: [{ window: "five_hour", utilization: 0.42, resetsAt: null, status: null }], windowsSeen: ["five_hour"], forecasts: {}, daily: [], totalSpentMicros: 0, coverage: "all" },
+  // Funding's "Work outside tickets" section (BOS-3536), built by the shared roll-up so its shape is the server's.
+  "/api/companies/c1/work-kinds": workKindSpend({ from: now(), to: now(), rows: [], totals: { outsideTickets: [] }, sourceNames: {} }),
   "/api/budgets": [{ policy: { id: "b1", scopeKind: "instance", scopeId: "x", windowKind: "calendar_month", limitMicros: 5_000_000, onLimit: "pause" }, status: { usedMicros: 1_000_000, limitMicros: 5_000_000, fractionUsed: 0.2, state: "ok" } }],
   "/api/runs": [],
   "/api/decisions": [],

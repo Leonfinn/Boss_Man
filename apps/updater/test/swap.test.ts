@@ -3,9 +3,9 @@
 import { afterEach, describe, expect, test } from "vitest";
 import { ALLOWED_CALLS } from "../src/docker.js";
 import { currentVersion, recover, runMove } from "../src/move.js";
-import { colourNetworks, colourSpec, migrateSpec, type SwapReady } from "../src/spec.js";
+import { colourNetworks, colourSpec, LAYOUT, migrateSpec, type SwapReady } from "../src/spec.js";
 import { stateStore, type State } from "../src/state.js";
-import { FakeDaemon, HELPER_CFG, LABEL, NEW_COMMIT, OLD_COMMIT, swapConfig } from "./fake-daemon.js";
+import { FakeDaemon, HELPER_CFG, LABEL, NEW_COMMIT, OLD_COMMIT, signalOf, swapConfig } from "./fake-daemon.js";
 import { closeAll, D_SERVER, ins, rel, setup } from "./swap-helpers.js";
 
 afterEach(closeAll);
@@ -32,8 +32,10 @@ describe("test 5: the swap's order, and nothing outside the allow-list", () => {
       "POST /networks/test_updater/connect",
       "POST /networks/test_front/connect",
       "POST /containers/server-green/start",
-      "POST /containers/server-blue/kill?signal=SIGUSR1",
-      "POST /containers/server-green/kill?signal=SIGUSR2",
+      "POST /containers/server-blue/exec",
+      "POST /exec/ID/start",
+      "POST /containers/server-green/exec",
+      "POST /exec/ID/start",
       "POST /networks/test_front/disconnect",
       "POST /networks/test_front/connect",
       "POST /networks/test_front/disconnect",
@@ -224,6 +226,18 @@ describe("test 6: the colour spec", () => {
     expect(colourNetworks(bare, "blue", false).map((n) => n.network)).not.toContain("test_updater");
   });
 
+  // BOS-4103: the compose file hands the updater 3 GiB (UPDATER_SERVER_MEMORY). Each colour gets that as its limit and as its
+  // memory-plus-swap figure, so it can't swap on top; with no limit (0) Docker's default swap is left alone.
+  test("a server colour with a memory limit gets the same figure for swap; with none, no swap setting", () => {
+    const limited = { ...cfg, swap: { ...cfg.swap, serverMemory: 3 * 1024 ** 3 } } as SwapReady;
+    const spec = colourSpec(limited, { colour: "blue", image, version: "0.2.0", digest: D_SERVER, role: "standby" });
+    expect(spec.HostConfig.Memory).toBe(3 * 1024 ** 3);
+    expect(spec.HostConfig.MemorySwap).toBe(3 * 1024 ** 3);
+    const none = colourSpec({ ...cfg, swap: { ...cfg.swap, serverMemory: 0 } } as SwapReady, { colour: "blue", image, version: "0.2.0", digest: D_SERVER, role: "standby" });
+    expect(none.HostConfig.Memory).toBe(0);
+    expect(none.HostConfig).not.toHaveProperty("MemorySwap");
+  });
+
   test("the new colour is created with only its own alias; `server-live` is added at the flip", () => {
     const n = both().networks;
     expect(n.green.find((x) => x.network === "test_front")!.aliases).toEqual(["server-green-front"]);
@@ -278,7 +292,7 @@ describe("test 7: a failure at each step leaves the live colour untouched, and t
 
   test("the live colour will not step down: it leads again and the new colour is removed", async () => {
     const s = await setup();
-    s.daemon.failCall = (c) => (c.path === "/containers/server-blue/kill?signal=SIGUSR1" ? { status: 500, body: Buffer.from('{"message":"boom"}') } : undefined);
+    s.daemon.failCall = (c) => (signalOf(c) === "server-blue SIGUSR1" ? { status: 500, body: Buffer.from('{"message":"boom"}') } : undefined);
     await runMove(s.deps, ins());
     told(s, "handover_failed", /old version carries on/);
     liveUntouched(s);
@@ -287,7 +301,7 @@ describe("test 7: a failure at each step leaves the live colour untouched, and t
 
   test("the new colour never takes over: the old one is promoted again", async () => {
     const s = await setup();
-    s.daemon.failCall = (c) => (c.path === "/containers/server-green/kill?signal=SIGUSR2" ? { status: 500, body: Buffer.from('{"message":"boom"}') } : undefined);
+    s.daemon.failCall = (c) => (signalOf(c) === "server-green SIGUSR2" ? { status: 500, body: Buffer.from('{"message":"boom"}') } : undefined);
     await runMove(s.deps, ins());
     told(s, "handover_failed", /could not be told to start serving/);
     liveUntouched(s);
@@ -307,7 +321,7 @@ describe("test 7: a failure at each step leaves the live colour untouched, and t
       if (flipped && host === "server-live") return null;
       return probe(host);
     };
-    s.daemon.failCall = (c) => (c.path === "/containers/server-blue/kill?signal=SIGUSR2" ? { status: 500, body: Buffer.from('{"message":"boom"}') } : undefined);
+    s.daemon.failCall = (c) => (signalOf(c) === "server-blue SIGUSR2" ? { status: 500, body: Buffer.from('{"message":"boom"}') } : undefined);
     await runMove(s.deps, ins());
     const st = s.state.get();
     expect(st.stage).toBe("rolled-back");
@@ -323,7 +337,7 @@ describe("test 7: a failure at each step leaves the live colour untouched, and t
     await runMove(s.deps, ins());
     expect(s.state.get().stage).toBe("failed");
     liveUntouched(s);
-    expect(s.daemon.calls.some((c) => c.path.includes("/networks/") || c.path.includes("/exec") || c.path.includes("kill"))).toBe(false);
+    expect(s.daemon.calls.some((c) => c.path.includes("/networks/") || c.path.includes("/exec"))).toBe(false);
   });
 
   test("the running version is unhealthy before the move: it is not started", async () => {
@@ -335,7 +349,7 @@ describe("test 7: a failure at each step leaves the live colour untouched, and t
   });
 
   test("a release that needs a newer layout is refused in plain words and nothing is changed", async () => {
-    const s = await setup({ release: rel({ installLayout: 2 }), cfg: {} });
+    const s = await setup({ release: rel({ installLayout: LAYOUT + 1 }), cfg: {} });
     await runMove(s.deps, ins());
     told(s, "layout_newer", /install-file change/);
     liveUntouched(s);
@@ -463,6 +477,162 @@ describe("test 9: a restart in the middle of a move resumes or cleans up", () =>
     expect(s.daemon.find("server-blue")).toMatchObject({ running: false });
   });
 
+  /** A machine restart during the trial: the older copy came back first and took charge, the served one is waiting (BOS-4810). */
+  const rebootedInTrial = async () => {
+    const s = await setup();
+    const g = withGreen(s, "standby", ["server-green-front", "server-live"]);
+    const blue = s.daemon.find("server-blue")!;
+    blue.networks["test_front"] = ["server-blue-front"];
+    blue.role = "leader";
+    s.daemon.time = 1_000_000;
+    put(s, { stage: "soaking", soakUntil: new Date(1_000_000 + 120_000).toISOString() });
+    return { s, blue, g };
+  };
+  const inCharge = (s: Awaited<ReturnType<typeof setup>>) => ["server-blue", "server-green"].filter((n) => s.daemon.find(n)!.running && s.daemon.find(n)!.role === "leader");
+
+  test("soaking, after a machine restart with the old copy in charge: the served copy takes charge and the trial carries on", async () => {
+    const { s } = await rebootedInTrial();
+    await (await recover(s.deps));
+    expect(s.state.get().stage).toBe("done");
+    expect(s.daemon.signals.slice(0, 2)).toEqual(["server-blue SIGUSR1", "server-green SIGUSR2"]); // stand down first
+    expect(inCharge(s)).toEqual(["server-green"]);
+  });
+
+  test("soaking, after a machine restart where the served copy boots slowly: it is waited for and the trial carries on", async () => {
+    const { s } = await rebootedInTrial();
+    const answersFrom = s.daemon.time + (s.deps.cfg.swap!.handoverSeconds + 10) * 1000;
+    const { probe } = s.deps;
+    s.deps.probe = async (host) => (host === "server-green-front" && s.daemon.time < answersFrom ? null : probe(host));
+    await (await recover(s.deps));
+    expect(s.state.get().stage).toBe("done");
+    expect(inCharge(s)).toEqual(["server-green"]);
+  });
+
+  test("soaking, after a machine restart that leaves the new version unable to answer: gone back, one copy in charge, and the owner is told", async () => {
+    const { s, g } = await rebootedInTrial();
+    g.healthy = false;
+    await (await recover(s.deps));
+    expect(s.state.get()).toMatchObject({ stage: "rolled-back", report: { level: "problem" } });
+    expect(s.state.get().report?.text).toMatch(/previous version/);
+    expect(inCharge(s)).toEqual(["server-blue"]);
+    expect(s.daemon.holder("server-live")?.name).toBe("server-blue");
+  });
+
+  test("soaking, after a machine restart where the served copy already leads: carries on with zero signals", async () => {
+    const s = await setup();
+    withGreen(s, "leader", ["server-green-front", "server-live"]);
+    s.daemon.find("server-blue")!.networks["test_front"] = ["server-blue-front"];
+    s.daemon.find("server-blue")!.role = "standby";
+    s.daemon.time = 1_000_000;
+    put(s, { stage: "soaking", soakUntil: new Date(1_000_000 + 120_000).toISOString() });
+    await (await recover(s.deps));
+    expect(s.state.get().stage).toBe("done");
+    expect(s.daemon.signals).toEqual([]);
+    expect(inCharge(s)).toEqual(["server-green"]);
+  });
+
+  test("soaking, after a machine restart past the trial deadline with an unhealthy new copy: rolls back, never demotes the healthy old copy", async () => {
+    const { s, g } = await rebootedInTrial();
+    put(s, { stage: "soaking", soakUntil: new Date(s.daemon.time - 60_000).toISOString() });
+    g.healthy = false;
+    await (await recover(s.deps));
+    expect(s.state.get()).toMatchObject({ stage: "rolled-back", report: { level: "problem" } });
+    expect(s.state.get().report?.text).toMatch(/previous version/);
+    expect(inCharge(s)).toEqual(["server-blue"]);
+    expect(s.daemon.holder("server-live")?.name).toBe("server-blue");
+    expect(s.daemon.find("server-green")!.running).toBe(false);
+    expect(s.daemon.signals).not.toContain("server-blue SIGUSR1");
+  });
+
+  test("soaking, after a machine restart past the trial deadline with the new copy not answering: rolls back to blue", async () => {
+    const { s } = await rebootedInTrial();
+    put(s, { stage: "soaking", soakUntil: new Date(s.daemon.time - 60_000).toISOString() });
+    const { probe } = s.deps;
+    s.deps.probe = async (host) => (host === "server-green-front" ? null : probe(host));
+    await (await recover(s.deps));
+    expect(s.state.get()).toMatchObject({ stage: "rolled-back", report: { level: "problem" } });
+    expect(s.state.get().report?.text).toMatch(/previous version/);
+    expect(inCharge(s)).toEqual(["server-blue"]);
+    expect(s.daemon.holder("server-live")?.name).toBe("server-blue");
+    expect(s.daemon.find("server-green")!.running).toBe(false);
+    expect(s.daemon.signals).not.toContain("server-blue SIGUSR1");
+  });
+
+  test("soaking, after a machine restart past the trial deadline with the new copy stopped: starts it and finishes if healthy, rolls back if it stays down", async () => {
+    // Healthy once started
+    const ok = await rebootedInTrial();
+    put(ok.s, { stage: "soaking", soakUntil: new Date(ok.s.daemon.time - 60_000).toISOString() });
+    ok.g.running = false;
+    await (await recover(ok.s.deps));
+    expect(ok.s.state.get().stage).toBe("done");
+    expect(inCharge(ok.s)).toEqual(["server-green"]);
+    expect(ok.s.daemon.find("server-blue")!.running).toBe(false);
+
+    // Fails to answer even after start -> rolls back to blue
+    const bad = await rebootedInTrial();
+    put(bad.s, { stage: "soaking", soakUntil: new Date(bad.s.daemon.time - 60_000).toISOString() });
+    bad.g.running = false;
+    bad.g.healthy = false;
+    await (await recover(bad.s.deps));
+    expect(bad.s.state.get()).toMatchObject({ stage: "rolled-back", report: { level: "problem" } });
+    expect(inCharge(bad.s)).toEqual(["server-blue"]);
+    expect(bad.s.daemon.holder("server-live")?.name).toBe("server-blue");
+    expect(bad.s.daemon.find("server-green")!.running).toBe(false);
+  });
+
+  test("soaking, after a machine restart past the deadline where the new copy boots slowly then turns unhealthy: full judgement window still catches it and rolls back", async () => {
+    const { s, g } = await rebootedInTrial();
+    put(s, { stage: "soaking", soakUntil: new Date(s.daemon.time - 60_000).toISOString() });
+    const answersFrom = s.daemon.time + 90_000;
+    const { probe } = s.deps;
+    s.deps.probe = async (host) => {
+      if (host === "server-green-front" && s.daemon.time < answersFrom) return null;
+      if (host === "server-live" && s.daemon.time >= answersFrom) return { ok: false, role: g.role, commit: g.commit };
+      return probe(host);
+    };
+    await (await recover(s.deps));
+    expect(s.state.get()).toMatchObject({ stage: "rolled-back", report: { level: "problem" } });
+    expect(inCharge(s)).toEqual(["server-blue"]);
+    expect(s.daemon.holder("server-live")?.name).toBe("server-blue");
+    expect(s.daemon.find("server-green")!.running).toBe(false);
+  });
+
+  test("soaking, restarted during an automatic switch-back (between flip and finish, or before flip): finishes going back, never re-promotes the rejected copy", async () => {
+    // Restarted between flipAlias back to blue + stopping green and state.finish("rolled-back")
+    const afterFlip = await setup();
+    const g1 = withGreen(afterFlip, "standby", ["server-green-front"]);
+    g1.running = false;
+    const blue1 = afterFlip.daemon.find("server-blue")!;
+    blue1.networks["test_front"] = ["server-blue-front", "server-live"];
+    blue1.role = "leader";
+    afterFlip.daemon.time = 1_000_000;
+    put(afterFlip, { stage: "soaking", switchingBack: true, soakUntil: new Date(1_000_000 + 100_000).toISOString() });
+    await (await recover(afterFlip.deps));
+    expect(afterFlip.state.get()).toMatchObject({ stage: "rolled-back", switchingBack: false, report: { level: "problem" } });
+    expect(afterFlip.state.get().report?.text).toMatch(/previous version/);
+    expect(inCharge(afterFlip)).toEqual(["server-blue"]);
+    expect(afterFlip.daemon.holder("server-live")?.name).toBe("server-blue");
+    expect(g1.running).toBe(false);
+    expect(afterFlip.daemon.signals).not.toContain("server-blue SIGUSR1");
+    expect(afterFlip.daemon.signals).not.toContain("server-green SIGUSR2");
+
+    // Restarted right after switchBack persisted switchingBack: true, before flipAlias moved server-live back to blue
+    const beforeFlip = await setup();
+    const g2 = withGreen(beforeFlip, "standby", ["server-green-front", "server-live"]);
+    const blue2 = beforeFlip.daemon.find("server-blue")!;
+    blue2.networks["test_front"] = ["server-blue-front"];
+    blue2.role = "leader";
+    beforeFlip.daemon.time = 1_000_000;
+    put(beforeFlip, { stage: "soaking", switchingBack: true, soakUntil: new Date(1_000_000 + 600_000).toISOString() });
+    await (await recover(beforeFlip.deps));
+    expect(beforeFlip.state.get()).toMatchObject({ stage: "rolled-back", switchingBack: false, report: { level: "problem" } });
+    expect(inCharge(beforeFlip)).toEqual(["server-blue"]);
+    expect(beforeFlip.daemon.holder("server-live")?.name).toBe("server-blue");
+    expect(g2.running).toBe(false);
+    expect(beforeFlip.daemon.signals).not.toContain("server-blue SIGUSR1");
+    expect(beforeFlip.daemon.signals).not.toContain("server-green SIGUSR2");
+  });
+
   test("stopping-old: the old colour is stopped and the move is done", async () => {
     const s = await setup();
     withGreen(s, "leader", ["server-green-front", "server-live"]);
@@ -473,6 +643,21 @@ describe("test 9: a restart in the middle of a move resumes or cleans up", () =>
     expect(s.daemon.find("server-blue")).toMatchObject({ running: false });
     expect(s.state.get().report?.text).toContain("The 15-minute watch is over");
     expect(s.state.get().report?.text).not.toMatch(/ready to go back to/i);
+  });
+
+  test("stopping-old, when the new copy no longer answers: rolls back instead of stopping the old copy and leaving both down", async () => {
+    const s = await setup();
+    withGreen(s, "standby", ["server-green-front", "server-live"]);
+    s.daemon.find("server-blue")!.networks["test_front"] = ["server-blue-front"];
+    s.daemon.find("server-blue")!.role = "standby";
+    const { probe } = s.deps;
+    s.deps.probe = async (host) => (host === "server-green-front" ? null : probe(host));
+    put(s, { stage: "stopping-old" });
+    await recover(s.deps);
+    expect(s.state.get()).toMatchObject({ stage: "rolled-back", report: { level: "problem" } });
+    expect(inCharge(s)).toEqual(["server-blue"]);
+    expect(s.daemon.holder("server-live")?.name).toBe("server-blue");
+    expect(s.daemon.find("server-green")!.running).toBe(false);
   });
 
   test("the stopped standby is never started by a restart, and the live colour is never removed", async () => {
