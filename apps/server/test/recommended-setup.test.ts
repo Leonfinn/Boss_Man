@@ -284,6 +284,29 @@ describe("recommended setup for existing companies (BOS-3265)", () => {
     expect((await c.apply(co.id, "team")).statusCode).toBe(409);
   });
 
+  it("BOS-5137: ignores legacy stored toggle values and an applied row for a removed toggle, without touching them", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Legacy Toggles Co");
+    await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" });
+    const [beforeRow] = await c.db.select({ t: companies.purposeToggles }).from(companies).where(eq(companies.id, co.id));
+    const legacy = { ...beforeRow!.t!, decisionRecords: true, infraReviewOffered: true };
+    await c.db.update(companies).set({ purposeToggles: legacy as never }).where(eq(companies.id, co.id));
+    await c.db.insert(settings).values({
+      key: `recommended-setup:${co.id}`,
+      value: { applied: { "toggle:decisionRecords": { at: "2026-01-01T00:00:00.000Z", undo: { toggle: "decisionRecords", prev: false, title: "Decision records in the wiki: recommended On", what: "Applied from this list." } } } },
+    });
+    const res = await c.req("GET", `/api/companies/${co.id}/recommended-setup`);
+    expect(res.statusCode).toBe(200);
+    const items = (res.json() as { items: Item[] }).items;
+    expect(items.some((i) => /decisionRecords|infraReviewOffered/.test(i.key))).toBe(false);
+    expect((await c.db.select({ t: companies.purposeToggles }).from(companies).where(eq(companies.id, co.id)))[0]!.t).toMatchObject(legacy);
+    // Another toggle can still be changed and saved, and its recommended row still works.
+    await c.req("PATCH", `/api/companies/${co.id}`, { purposeToggles: { codeRules: false } });
+    const after = (await c.db.select({ t: companies.purposeToggles }).from(companies).where(eq(companies.id, co.id)))[0]!.t!;
+    expect(after).toMatchObject({ ...legacy, codeRules: false });
+    expect((await c.list(co.id)).find((i) => i.key === "toggle:codeRules")).toMatchObject({ status: "todo", canApply: true });
+  });
+
   it("refuses an item that is not on the list", async () => {
     const c = (ctx = await setup());
     const co = await c.company("Nothing Co");

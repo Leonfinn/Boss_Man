@@ -28,6 +28,9 @@ const SERVER_SRC = "apps/server/src/";
 const WEB_TSX = /^apps\/web\/src\/.+\.tsx$/;
 const SERVER_TS = /^apps\/server\/src\/.+\.ts$/;
 
+/** Changed files whose added lines these rules read (the move helper fetches each one's diff when the full diff was cut). */
+export const wantsAddedLines = (path: string): boolean => WEB_TSX.test(path) || SERVER_TS.test(path);
+
 type Diff = Pick<WorkspaceDiff, "files" | "diff" | "truncated">;
 export type GuardPlan = {
   /** Changed web .tsx files to read whole at the branch head (owner controls). */

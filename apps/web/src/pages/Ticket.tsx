@@ -872,7 +872,8 @@ export function Ticket({ id, companies }: { id: string; companies: Company[] }) 
   // BOS-3715: only a ticket still in review can say its approval is waiting to merge; a Blocked or in-progress
   // ticket may carry approved rows from an earlier round and will need a new review.
   const approvedOnReview = allApproved && t.systemState === "review";
-  const showWaitChain = !!links.data?.chain?.links?.some((l) => l.open) && (t.systemState === "blocked" || !!t.hold || approvedMerging);
+  // BOS-5241: wait for reviews before mounting the card, so a held ticket never shows its chain without the approval line.
+  const showWaitChain = reviews !== null && !!links.data?.chain?.links?.some((l) => l.open) && (t.systemState === "blocked" || !!t.hold || approvedMerging);
   // BOS-3163: what a Blocked ticket waits on, named by reference as the Board's group line does.
   const prefix = t.ref?.replace(/-[0-9]+$/, "") ?? null;
   // BOS-3157: a card still open on the ticket is the owner's to answer, so the top line names it instead of saying nothing is needed.

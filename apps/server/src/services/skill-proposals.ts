@@ -145,7 +145,7 @@ export type SkillDeps = {
   /** BOS-3819: the owner's card for the CEO's ask to remove skills (decisions.raiseSkillRemoval). */
   raiseRemovalDecision?: (input: { companyId: string; agentId: string; ticketId?: string; skills: { id: string; name: string; source: string; pack: string | null }[]; why: string }) => Promise<{ id: string; existing: boolean } | null>;
   /** Puts the owner's decision in the queue; returns its id. `tx` lets the caller make it one transaction with the status write. */
-  raiseDecision: (input: { companyId: string; proposalId: string; agentId: string | null; question: string; options: string[]; recommended: string }, tx?: Db) => Promise<{ id: string } | null>;
+  raiseDecision: (input: { companyId: string; proposalId: string; agentId: string | null; question: string; options: string[]; recommended: string; recommendedWhy?: string }, tx?: Db) => Promise<{ id: string } | null>;
   withdrawDecision: (id: string) => Promise<unknown>;
   /** Tells an agent (the CEO) what happened to its proposal. */
   tell?: (agentId: string, note: string) => Promise<unknown>;
@@ -575,7 +575,14 @@ export function skillProposalsService(db: Db, skillsSvc: SkillsSvc, deps: SkillD
       // says `in_review`, or the proposal `awaiting_owner` with no card at all.
       const row = await db.transaction(async (tx) => {
         // Nobody reviewed an unreviewed skill, so no Add is recommended: when unsure, Reject (the CEO can propose it again).
-        const d = await deps.raiseDecision({ companyId: p.companyId, proposalId: p.id, agentId: p.proposedByAgentId, question, options: advise ? [SKILL_REJECT, SKILL_OVERRIDE] : conditional ? [SKILL_CONDITIONS, SKILL_REJECT] : unreviewed ? [SKILL_REJECT, SKILL_ADD] : [SKILL_ADD, SKILL_REJECT], recommended: advise || unreviewed ? SKILL_REJECT : conditional ? SKILL_CONDITIONS : SKILL_ADD }, tx as unknown as Db);
+        const recommendedWhy = advise
+          ? `${reviewer} advises against it${p.verdictSummary ? `: ${p.verdictSummary}` : ""}`
+          : unreviewed
+            ? "the safe choice. Nobody has reviewed it yet, and not adding it leaves your skills as they are"
+            : conditional
+              ? `${reviewer} recommends it with conditions${p.conditions?.length ? `: ${p.conditions.join("; ")}` : ""}`
+              : `${reviewer} recommends it${p.findings?.length ? `, with ${p.findings.length} finding${p.findings.length === 1 ? "" : "s"} to read first` : ""}`;
+        const d = await deps.raiseDecision({ companyId: p.companyId, proposalId: p.id, agentId: p.proposedByAgentId, question, options: advise ? [SKILL_REJECT, SKILL_OVERRIDE] : conditional ? [SKILL_CONDITIONS, SKILL_REJECT] : unreviewed ? [SKILL_REJECT, SKILL_ADD] : [SKILL_ADD, SKILL_REJECT], recommended: advise || unreviewed ? SKILL_REJECT : conditional ? SKILL_CONDITIONS : SKILL_ADD, recommendedWhy }, tx as unknown as Db);
         const [updated] = await tx.update(skillProposals).set({ status: "awaiting_owner", decisionId: d?.id ?? p.decisionId, updatedAt: now() }).where(eq(skillProposals.id, p.id)).returning();
         return updated!;
       });
@@ -684,7 +691,7 @@ export function skillProposalsService(db: Db, skillsSvc: SkillsSvc, deps: SkillD
         else {
           // An update overwrites the library copy: keep its old bytes for the log below (BOS-181).
           const [old] = p.replacesSkillId ? await db.select().from(skills).where(and(eq(skills.id, p.replacesSkillId), eq(skills.companyId, companyId))) : [];
-          const saved = await skillsSvc.save(companyId, { files: p.files, source: p.source === "link" ? "link" : p.source === "retro" ? "retro" : "written", sourceUrl: p.sourceUrl, sourceRef: p.pinnedRef, name: p.name, replaceId: p.replacesSkillId, emptyOk: true });
+          const saved = await skillsSvc.save(companyId, { files: p.files, source: p.source === "link" ? "link" : p.source === "retro" ? "retro" : "written", sourceUrl: p.sourceUrl, sourceRef: p.pinnedRef, name: p.name, replaceId: p.replacesSkillId, emptyOk: true, skipAttention: true });
           skill = saved;
           if (old) {
             const entry = skillChangeEntry(old.id, skillSide(old), skillSide(saved), (from, to, was) => `${by} approved an update to the skill ${saved.name}${was} from ${from} to ${to}`, " Through the add-a-skill review; full text in detail.");
@@ -716,13 +723,15 @@ export function skillProposalsService(db: Db, skillsSvc: SkillsSvc, deps: SkillD
       for (const agentId of p.proposedAgentIds) {
         const [a] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, agentId));
         try {
-          await skillsSvc.give(companyId, skill.name, agentId, p.proposedByAgentId);
+          await skillsSvc.give(companyId, skill.name, agentId, p.proposedByAgentId, { skipAttention: true });
           given.push(a?.name ?? agentId);
         } catch (e) {
           if (!(e instanceof SkillError)) throw e;
           failed.push(`${a?.name ?? agentId} (${e.message})`);
         }
       }
+      // One refresh after the save and every give, so installing a skill never opens a false "Nobody has it" ticket.
+      await skillsSvc.refreshAttention(companyId);
       // Log the giving before the status: a proposal that reaches installed always has its skill.given entry.
       await record(db, { companyId, ticketId: p.reviewTicketId, kind: "skill.given", summary: `${skill.name} given to ${given.join(", ") || "nobody"}${failed.length ? `; not given to ${failed.join(", ")}` : ""}.`, at });
       p = await patch(p.id, { status: "installed", decidedBy: by, decidedAt: at, installedSkillId: skill.id, ...(advise ? { overridden: true, overriddenBy: by, overriddenAt: at } : {}), updatedAt: at });

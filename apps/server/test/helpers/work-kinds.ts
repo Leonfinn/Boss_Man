@@ -9,10 +9,10 @@ import type { WakeInput } from "../../src/services/scheduler.js";
 export const HOUR = 3_600_000;
 export const DAY = 24 * HOUR;
 
-export async function workKindServer() {
+export async function workKindServer(extraOpts: { deployerDir?: string; fetch?: typeof fetch } = {}) {
   const { db, close } = await openPglite();
   let clock = new Date();
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: () => clock });
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", now: () => clock, ...extraOpts });
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
   const req = (method: "GET" | "POST" | "PATCH" | "PUT", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
@@ -41,7 +41,7 @@ export async function workKindServer() {
     pass: (ms: number) => void (clock = new Date(clock.getTime() + ms)),
     choose: async (companyId: string, kind: string, position: string, extra: object = {}) => req("PUT", `/api/companies/${companyId}/work-kind-positions`, { kind, position, ...extra }),
     positions: async (companyId: string) => {
-      const { kinds } = (await req("GET", `/api/companies/${companyId}/work-kind-positions`)).json() as { kinds: Array<{ kind: string; position: string | null; note?: string }> };
+      const { kinds } = (await req("GET", `/api/companies/${companyId}/work-kind-positions`)).json() as { kinds: Array<{ kind: string; position: string | null; note?: string; warning?: string; ceoHandled14d?: number }> };
       return Object.fromEntries(kinds.map((k) => [k.kind, k]));
     },
     savedRow: async (companyId: string) => (await db.select().from(settings).where(eq(settings.key, `work_kinds:${companyId}`)))[0]?.value,

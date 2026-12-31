@@ -1,7 +1,7 @@
 // The brief an agent gets at every wake (R84): built by code from live tables, no model call.
 // Every section is capped, and says how many more there are.
 import { and, asc, desc, eq, gt, inArray, isNull, lt, ne, notInArray, or, sql } from "drizzle-orm";
-import { DEVICE_UNITS, featureHorizon, isRenderableProfile, recommendedWhyLine, runLabel, staleNoteWhy, stateWords, tallestReading, untrusted } from "@boss-man/shared";
+import { DEVICE_UNITS, featureHorizon, isRenderableProfile, recommendedAnswerText, recommendedWhyLine, runLabel, staleNoteWhy, stateWords, tallestReading, untrusted } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { getHold } from "./maintenance.js";
 import { ceoPlanText } from "./ceo-plan.js";
@@ -26,8 +26,8 @@ const one = (s: string, n = 160) => {
 /** BOS-5038: what changed about an open card's ticket since the card was raised, else nothing. The whole brief is wrapped as untrusted. */
 const staleTail = (d: { staleReason: string | null }) => (d.staleReason ? ` (may be out of date: ${one(d.staleReason, 200)})` : "");
 /** BOS-3849: "; Why: …" after a card's recommended answer when it saved a reason (at most 160 characters), else nothing. */
-const whyTail = (d: { options: unknown; recommendedOption: string; recommendedWhy: string | null }) => {
-  const line = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy });
+const whyTail = (d: { options: unknown; recommendedOption: string; recommendedWhy: string | null; context?: unknown }) => {
+  const line = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy, context: d.context });
   return line ? `; ${line}` : "";
 };
 const capped = (lines: string[], max: number) => (lines.length > max ? [...lines.slice(0, max), MORE(lines.length - max)] : lines);
@@ -169,7 +169,7 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
       .orderBy(asc(tickets.lastActivityAt));
     const open = await db.select().from(decisions).where(and(eq(decisions.companyId, companyId), eq(decisions.tier, "ceo"), eq(decisions.status, "open"))).orderBy(asc(decisions.createdAt));
     const needLines = [
-      ...open.map((d) => `- Decision: "${one(d.question, 120)}" (recommended: ${one(d.recommendedOption, 80)}${whyTail(d)})${staleTail(d)}`),
+      ...open.map((d) => `- Decision: "${one(d.question, 120)}" (recommended: ${one(recommendedAnswerText(d.recommendedOption), 80)}${whyTail(d)})${staleTail(d)}`),
       ...needs
         .sort((a, b) => Number(b.t.systemState === "review") - Number(a.t.systemState === "review"))
         .map(({ t, who }) => `- ${t.systemState === "review" ? stateWords("review") : t.systemState === "blocked" ? stateWords("blocked") : `Silent ${age(t.lastActivityAt)}`}: "${one(t.title, 60)}" (${who ?? "unassigned"}).${noteOf(t)}`),
@@ -280,7 +280,7 @@ export async function buildBrief(db: Db, { companyId, agentId, role, since, now,
     body = [
       ...section("My open tickets", capped(myLines, 5)),
       ...section("Your devices (layout tickets: check at these, not a guessed size)", capped(await deviceLines(mine.length > 0), 4)),
-      ...section("Open decisions on my tickets", capped(asked.map((d) => `- "${one(d.question, 120)}" (recommended: ${one(d.recommendedOption, 80)}${whyTail(d)})${staleTail(d)}`), 3)),
+      ...section("Open decisions on my tickets", capped(asked.map((d) => `- "${one(d.question, 120)}" (recommended: ${one(recommendedAnswerText(d.recommendedOption), 80)}${whyTail(d)})${staleTail(d)}`), 3)),
       ...section("Changed since my last run", capped((await changes(relevant)).map(changeLine), 10)),
       ...section("In flight elsewhere", capped(await flightLines(), 8)),
     ];

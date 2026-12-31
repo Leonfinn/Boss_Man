@@ -28,13 +28,14 @@ import { backupFreshReason } from "./daily-backup.js";
 import { sweepStepOkReason } from "./sweep-step-guard.js";
 import { hostWarningGoneReason } from "./host-warnings.js";
 import { releaseResultWatchOkReason } from "./release-result-watch.js";
-import { runnerMemoryFitsReason } from "./check-limit.js";
+import { reservedMemoryOkReason, runnerMemoryFitsReason } from "./check-limit.js";
 import { ceoCardAnsweredReason } from "./owner-follow-up.js";
 import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stuck-ledger.js";
 import { featureHasOpenDeliveryTickets } from "./stuck-ledger-readback.js";
 import { lineClearReason } from "./stuck-line-rules.js";
 import { fundingFiguresAgreeNow } from "./stuck-ledger-funding.js";
 import { folderFlag } from "./folder-ceilings.js";
+import { googleAgents } from "./google-stopped-card.js";
 import { dailyInstallFreshReason } from "./stuck-ledger-daily-install.js";
 import { groupedUndeliveredQuestion, type UndeliveredGroup, type UndeliveredMember } from "./fault-match.js";
 import type { ActiveWait } from "./update-waits.js";
@@ -95,6 +96,8 @@ export type ClearWhen =
   | { kind: "serverCalm"; rule: "memory" | "freezes" }
   /** BOS-4032: the runner-memory-over card: the launcher's last budget fits the machine. */
   | { kind: "runnerMemoryFits" }
+  /** BOS-4103: the reserved-memory-near card: the server's and database's memory is under 70% of their limits. */
+  | { kind: "reservedMemoryOk" }
   /**
    * The owner's held-off-portal card (BOS-1358): the feature's portal place is settled some other way —
    * someone ticked it on, or marked it keep-off by hand — so asking is no longer needed.
@@ -146,6 +149,8 @@ export type ClearWhen =
   /** DR-085 (BOS-3247), the merge and check line's faults (stuck-line-rules.ts lineClearReason): */
   /** no check has failed with that key for 30 minutes (shared-check-failure). */
   | { kind: "checkFailureQuiet"; companyId: string; key: string }
+  /** BOS-4262: a push of the refused kind (`push`; anything landing when null) went through after the card was raised (shared-gate-fault). */
+  | { kind: "gateFaultCleared"; companyId: string; projectId: string; key: string; push: string | null }
   /** the stall (empty seat or thrash) no longer stands on that project's merge train (merge-line-stalled). */
   | { kind: "mergeStallGone"; projectId: string; cause: string }
   /** the queued check that sat behind a free slot is running or finished (idle-check-slot). */
@@ -247,6 +252,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
       case "runnerMemoryFits":
         out.push({ kind: "runnerMemoryFits" });
         break;
+      case "reservedMemoryOk":
+        out.push({ kind: "reservedMemoryOk" });
+        break;
       case "featurePortalSettled":
         if (typeof c.featureId === "string") out.push({ kind: "featurePortalSettled", featureId: c.featureId });
         break;
@@ -326,6 +334,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "checkFailureQuiet":
         if (typeof c.companyId === "string" && typeof c.key === "string") out.push({ kind: "checkFailureQuiet", companyId: c.companyId, key: c.key });
+        break;
+      case "gateFaultCleared":
+        if (typeof c.companyId === "string" && typeof c.projectId === "string" && typeof c.key === "string") out.push({ kind: "gateFaultCleared", companyId: c.companyId, projectId: c.projectId, key: c.key, push: typeof c.push === "string" ? c.push : null });
         break;
       case "mergeStallGone":
         if (typeof c.projectId === "string" && typeof c.cause === "string") out.push({ kind: "mergeStallGone", projectId: c.projectId, cause: c.cause });
@@ -428,9 +439,9 @@ const hhmm = (d: Date) => d.toISOString().slice(11, 16);
  */
 const SAYS_PROBLEM_GONE = new Set<ClearWhen["kind"]>([
   "accountRanOk", "addonRunning", "agentRanOk", "backupFresh", "ceoStartCauseGone", "chatgptSignedIn", "checkFailureQuiet", "companyRanOk", "costBackInBand",
-  "featureHasTicket", "folderUnderCeiling", "fundingFiguresAgree", "googleAgyStarts", "googleSignedIn", "hostWarningGone",
+  "featureHasTicket", "folderUnderCeiling", "fundingFiguresAgree", "gateFaultCleared", "googleAgyStarts", "googleSignedIn", "hostWarningGone",
   "idleSlotsGone", "landingTurnEnded", "limitReset", "mainGreen", "mergeFailuresCalm", "mergeStallGone", "noReviewerGone",
-  "queueGrowthOver", "quickChecksWithinCeiling", "releaseResultWatchOk", "runnerConnected", "runnerMemoryFits", "secretReplaced", "serverCalm",
+  "queueGrowthOver", "quickChecksWithinCeiling", "releaseResultWatchOk", "reservedMemoryOk", "runnerConnected", "runnerMemoryFits", "secretReplaced", "serverCalm",
   "stuckTrendCalm", "sweepStepOk", "unpricedModelGone",
 ]);
 
@@ -561,6 +572,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return backupFreshReason(db, (deps.now ?? (() => new Date()))());
       case "runnerMemoryFits":
         return runnerMemoryFitsReason(db, (deps.now ?? (() => new Date()))());
+      case "reservedMemoryOk":
+        return reservedMemoryOkReason(db, (deps.now ?? (() => new Date()))());
       case "costBackInBand":
         return backInBandReason(db, c.companyId, card.createdAt);
       case "unpricedModelGone":
@@ -595,7 +608,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         if (!s) return "the Google subscription was removed";
         const [r] = await db.select({ stop: runners.agyStopReason }).from(runners).where(eq(runners.companyId, c.companyId));
         if (!r) return "the company's runner was removed";
-        return r.stop ? null : "the company's runner no longer holds Google agents back";
+        if (!r.stop) return "the company's runner no longer holds Google agents back";
+        return (await googleAgents(db, c.companyId)).length ? null : "no agent here works on Google any more";
       }
       case "ceoCanAct":
         return (await deps.ceoCanAct?.(c.companyId)) ? "the CEO can work again and deals with it from here" : null;
@@ -632,12 +646,13 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       case "updateWaitGone":
         return updateWaitGoneReason(db, c.waitKind, c.since, deps.updateWaits);
       case "checkFailureQuiet":
+      case "gateFaultCleared":
       case "mergeStallGone":
       case "checkJobTaken":
       case "mainGreen":
       case "queueGrowthOver":
       case "quickChecksWithinCeiling":
-        return lineClearReason(db, c, now(), deps);
+        return lineClearReason(db, c, now(), { ...deps, cardCreatedAt: card.createdAt });
       case "landingTurnEnded":
         if (!deps.landingTurnHeld) return null;
         return (await deps.landingTurnHeld(c.companyId, c.ticketId)) ? null : "that ticket no longer holds the landing turn";
@@ -805,15 +820,20 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
       // The conditions are alternatives: the card goes as soon as any one is true (a stalled run whose
       // run stirred, or whose ticket finished). Every true one is named in the reason.
       const reasons: string[] = [];
+      // BOS-4653: a CEO that can work again may be stuck again in minutes, with the cause still there. Such a card keeps its
+      // dedupe key, so it is opened again (google-stopped-card.ts ownerCardAgain) instead of a new one, with a new notice.
+      let causeGone = false;
       for (const c of clearWhen) {
         const reason = c.kind === "undeliveredGroupCleared" ? await evaluateUndeliveredGroup(row, addonFacts) : await reasonIfCleared(c, row, addonFacts);
-        if (reason) reasons.push(reason);
+        if (!reason) continue;
+        reasons.push(reason);
+        if (c.kind !== "ceoCanAct") causeGone = true;
       }
       if (!reasons.length) continue;
       const note = [...new Set(reasons)].join(", and ");
       const [done] = await db
         .update(decisions)
-        .set({ status: "withdrawn", answeredAt: t, dedupeKey: null, context: mergeContext({ withdrawn: { by: "system", note, at: t.toISOString() } }) })
+        .set({ status: "withdrawn", answeredAt: t, ...(causeGone ? { dedupeKey: null } : {}), context: mergeContext({ withdrawn: { by: "system", note, at: t.toISOString() } }) })
         .where(and(eq(decisions.id, row.id), eq(decisions.status, "open")))
         .returning({ id: decisions.id, question: decisions.question });
       if (!done) continue;

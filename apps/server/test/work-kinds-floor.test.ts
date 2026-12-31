@@ -36,7 +36,20 @@ describe("with nothing saved", () => {
       const differ: string[] = [];
       for (const reason of REASONS) {
         const from = ["message", "nudge"].includes(reason) ? { causedByRunId: runId } : {};
-        const card = ["engagement", "idle engagements"].includes(reason) ? { ownerCard: async () => true } : {};
+        const card = [
+          "engagement",
+          "idle engagements",
+          "update alert",
+          "failed update",
+          "host warning",
+          "runner update: can't tell",
+          "deploy left the server unchanged",
+          "live commit not placed",
+          "github security",
+          "github alerts unreadable",
+        ].includes(reason)
+          ? { ownerCard: async () => true }
+          : {};
         const gated = await one(reason, { ...from, ...card });
         const bypassed = await one(reason, { ...from, ...card }, { step: null });
         expect(gated.outcome, reason).not.toBe("stepped_down");

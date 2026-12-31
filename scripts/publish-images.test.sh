@@ -153,8 +153,12 @@ for n in server launcher netguard; do echo "$D1" >"$S/state/ghcr.io_me_boss-man-
 REAL_COMMIT=$(git rev-parse HEAD) # release-json reads the Claude pack lockfile at the commit being released
 WANT_PACK=$(sha256sum apps/runner/claude-pack/package-lock.json | cut -c1-24)
 json=$(run "$V" DOCKERHUB_PUBLISH=true DOCKERHUB_USERNAME=u DOCKERHUB_TOKEN=t $P release-json 0.1.0-beta.1 "$REAL_COMMIT" sha-0123456789ab)
-# BOS-1225: the signed release also names the Claude pack hash (same rule as the runner's lockHash) and the install layout.
-echo "$json" | jq -e --arg h "$WANT_PACK" '.packHash == $h and (.packHash | test("^[0-9a-f]{24}$")) and .installLayout == 1' >/dev/null || fail "release.json must carry packHash and installLayout: $json"
+# BOS-1225 / BOS-4814: the signed release also names the Claude pack hash (same rule as the runner's lockHash) and the install layout.
+echo "$json" | jq -e --arg h "$WANT_PACK" '.packHash == $h and (.packHash | test("^[0-9a-f]{24}$")) and .installLayout == 2' >/dev/null || fail "release.json must carry packHash and installLayout 2: $json"
+# BOS-4814: keep release.json's installLayout aligned with the updater's LAYOUT and UPDATER_LAYOUT default.
+EMITTED_LAYOUT=$(jq -r '.installLayout' <<<"$json")
+grep -qx "export const LAYOUT = ${EMITTED_LAYOUT};" apps/updater/src/spec.ts || fail "apps/updater/src/spec.ts LAYOUT must match release.json installLayout ($EMITTED_LAYOUT)"
+grep -qE "layout: num\(\"UPDATER_LAYOUT\", ${EMITTED_LAYOUT}\)" apps/updater/src/config.ts || fail "apps/updater/src/config.ts UPDATER_LAYOUT default must match release.json installLayout ($EMITTED_LAYOUT)"
 if run "$V" DOCKERHUB_PUBLISH=true DOCKERHUB_USERNAME=u DOCKERHUB_TOKEN=t $P release-json 0.1.0-beta.1 0123456789abcdef0123456789abcdef01234567 sha-0123456789ab 2>"$S/err"; then fail "a commit without the pack lockfile must fail"; fi
 grep -q "Claude pack" "$S/err" || fail "the missing lockfile must be explained"
 # The updater image is a known name with its own Dockerfile, and is not published until PUBLISH_IMAGES lists it.

@@ -285,7 +285,7 @@ describe("runner update drain (docs/09-self-deploy.md, phase 2)", () => {
       slots: async () => 2,
       launch: { enabled: true, setChecks: async () => {}, checks: async () => ({ requested: 2, slots: 2, memoryBytes: 8 * GB, reason: null, runners: [{ slug: "app-co", slots: 1, memoryBytes: 8 * GB }] }) },
       holdActive: async () => !!(await getHold(c.db)),
-      startDrain: (why) => c.maintenance.start({ kind: "settings", why }),
+      startDrain: (why, reason) => c.maintenance.start({ kind: "settings", why, reason }),
     });
     expect(await sizing.step()).toBe("draining");
     await c.maintenance.step();
@@ -297,6 +297,9 @@ describe("runner update drain (docs/09-self-deploy.md, phase 2)", () => {
     // The update's record says who asked and what differed (an owner's own save: settings-limits-routes.test.ts).
     const [hold] = await c.db.select().from(updateHolds);
     expect(JSON.stringify(hold)).toContain("Why: Boss Man's once-a-minute runner sizing check found that the runner launcher's plan differs from what this runner was made with (app-co: check slots 1 → 2).");
+    // BOS-4330: the hold's own reason, which every company can read, says what differed but not whose runner it was.
+    expect(hold!.reason).toBe("runner settings applied by Boss Man (the runner sizes it plans): a runner's check slots 1 → 2");
+    expect(hold!.kind).toBe("settings");
   });
 
   it("at the deadline the owner's ask names the checks still running (BOS-1471)", async () => {
@@ -766,6 +769,7 @@ describe("runner update drain (docs/09-self-deploy.md, phase 2)", () => {
     const [d] = await c.open();
     expect(d!.options).toEqual(["Stop these and carry on", "Stop the checks and update now", "Swap as soon as these finish", "Wait 10 more minutes", "Cancel the runner update"]);
     expect(d!.recommendedOption).toBe("Swap as soon as these finish");
+    expect(d!.recommendedWhy).toBe("nothing is stopped now. The work going finishes, then the runners swap by themselves");
     expect(d!.question).toMatch(/merge check for .*\(full\): running \d+ min, usually 40 min, about \d+ min left/);
     expect(d!.question).toMatch(/running \d+ min, an agent run has no usual length/);
     expect(d!.question).toContain("The swap is expected when the last run ends");
@@ -784,6 +788,8 @@ describe("runner update drain (docs/09-self-deploy.md, phase 2)", () => {
     await c.maintenance.step();
     const [again] = await c.open();
     expect(again!.options).toEqual(["Stop these and carry on", "Stop the checks and update now", "Wait 10 more minutes", "Cancel the runner update"]);
+    expect(again!.recommendedOption).toBe("Wait 10 more minutes");
+    expect(again!.recommendedWhy).toBe("the safe choice. Nothing is stopped; stopping the runs now loses what they haven't saved");
     expect(again!.question).toContain("You chose");
     expect(await c.maint()).toMatchObject({ on: true, blocking: true });
     c.advance(28 * MIN); // 59 minutes after the answer
@@ -2283,6 +2289,21 @@ describe("early building hold (BOS-1955)", () => {
     expect(c.fake.calls.filter((x) => x.includes("recreate"))).toEqual([]);
     expect(await c.maint()).toMatchObject({ on: true, kind: "building", blocking: true, phase: "waiting", chatOpen: true });
     expect(await c.titles()).toContain("note: Runner update building: new work held");
+  });
+
+  it("BOS-4330: a setting change that takes over a building hold, and an update that takes over a wrap-up, keep why they were asked for", async () => {
+    const c = (ctx = await setup({ reconnectMs: 1000 }));
+    await c.company("App Co", "app-co");
+    const events = async () => (await c.db.select().from(updateHolds)).flatMap((r) => r.events.map((e) => e.text));
+    await c.maintenance.start({ kind: "building" });
+    await c.maintenance.start({ kind: "settings", why: "the first test asked for it." });
+    expect(await events()).toContain("Why: the first test asked for it.");
+    expect(await c.maintenance.cancel()).toBe(true);
+    c.advance(MIN);
+    expect((await c.maintenance.start({ kind: "wrapup" })).kind).toBe("wrapup");
+    c.advance(MIN);
+    expect((await c.maintenance.start({ kind: "update", why: "the second test asked for it." })).kind).toBe("update");
+    expect(await events()).toContain("Why: the second test asked for it.");
   });
 
   it("the real drain takes the hold over and keeps its start; its own deadline starts then", async () => {

@@ -8,7 +8,7 @@ import { setHold, useHold } from "../../hold";
 import { MoreAbout } from "../../components/MoreAbout";
 import { Loader } from "../../components/Loader";
 import { Breakdown } from "../../components/Breakdown";
-import { CHECK_PEAK_GB, SCRATCH_TICKET_CEILING_BYTES, type Breakdown as BreakdownData } from "@boss-man/shared";
+import { CHECK_PEAK_GB, SCRATCH_TICKET_CEILING_BYTES, workInHandSettingsLine, type Breakdown as BreakdownData } from "@boss-man/shared";
 import { LoadError } from "../../components/LoadError";
 import { NumberField } from "../../components/NumberField";
 import { when } from "../Runs";
@@ -181,7 +181,7 @@ export function UpdateImpactTable({ days }: { days: UpdateImpactDay[] }) {
         The price of keeping Boss Man up to date, per day for the last 14 days: how many times the server was updated or restarted and the runners were updated, how long new runs and checks were kept from starting while an update waited, and how many merges a new server had to start again. Over 14 days that is {totalUpdates} update{totalUpdates === 1 ? "" : "s"} and {heldTimeWords(totalHeld)} of held starts. Nothing here changes what Boss Man does; it only makes the cost of frequent updates visible so it can be judged.
       </p>
       <div style={{ overflowX: "auto" }} data-testid="update-impact">
-        <table style={{ borderCollapse: "collapse", fontSize: 13, width: "100%", minWidth: 0 }}>
+        <table className="update-impact" style={{ borderCollapse: "collapse", fontSize: 13, width: "100%", minWidth: 0 }}>
           <thead>
             <tr className="muted" style={{ textAlign: "left" }}>
               <th style={{ ...impactHead, whiteSpace: "nowrap" }}>Day</th>
@@ -1237,11 +1237,12 @@ function RecentUpdates({ rows, liveRows, older, progress, wait, maint, queued }:
   );
 }
 
-/** BOS-2408: what each runner-update wait did, kept in the database so a restart doesn't erase it. */
-export type PastWait = { id: string; startedAt: string; kind: string; endedAt: string | null; endOk: boolean | null; endTitle: string | null; swapTries: { slug: string; n: number; at: string; outcome: string; error?: string }[]; events: { at: string; text: string }[] };
-/** BOS-3437: what each kind of hold is called on screen (the server's kinds are update, settings, wrapup and building). */
+/** BOS-2408: what each update wait did (a runner's, and since BOS-4330 the server's), kept in the database so a restart doesn't erase it. */
+export type PastWait = { id: string; startedAt: string; kind: string; reason: string; endedAt: string | null; endOk: boolean | null; endTitle: string | null; swapTries: { slug: string; n: number; at: string; outcome: string; error?: string }[]; events: { at: string; text: string }[] };
+/** BOS-3437: what each kind of hold is called on screen (the kinds are update, settings, wrapup, building and server). */
 export function pastWaitKindLabel(kind: string): string {
   switch (kind) {
+    case "server": return "Server update";
     case "update": return "Runner update";
     case "settings": return "Setting change";
     case "wrapup": return "Wrap-up";
@@ -1251,8 +1252,16 @@ export function pastWaitKindLabel(kind: string): string {
 }
 export function pastWaitLine(w: PastWait): string {
   const failed = w.swapTries.filter((t) => t.outcome === "failed").length;
-  const how = w.endedAt ? (w.endTitle ?? "finished") : "still waiting";
+  const how = w.endedAt ? (w.endTitle ?? "finished") : w.kind === "server" ? "still on" : "still waiting";
   return `${how}${failed ? `, ${failed} ${failed === 1 ? "attempt" : "attempts"} to switch a runner failed` : ""}${w.events.length ? `, ${w.events.length} ${w.events.length === 1 ? "note" : "notes"}` : ""}`;
+}
+/**
+ * BOS-4330: who or what started a wait and why, as its own line, or null where the record says no more than the row's label
+ * ("runner update", "setting change").
+ */
+export function pastWaitReason(w: PastWait): string | null {
+  if ((w.kind !== "server" && w.kind !== "settings") || !w.reason || w.reason === "setting change") return null;
+  return w.reason[0]!.toUpperCase() + w.reason.slice(1);
 }
 /** One attempt to switch a company's runner to the new image, in words (BOS-3437). */
 export function swapTryLine(t: { slug: string; n: number; outcome: string; error?: string }): string {
@@ -1304,12 +1313,13 @@ function PastWaits() {
     <details data-testid="past-waits" style={{ fontSize: 13, margin: "6px 0" }}>
       <summary>Earlier waits for work to finish before an update ({holds.length})</summary>
       <p className="muted" style={{ margin: "6px 0 0" }}>
-        Before Boss Man updates a company's runner, it holds back new runs and waits for the work already going to finish. Each line is one of those waits, with what happened during it.
+        Before Boss Man updates itself or a company's runner, it holds back new work and waits for the work already going to finish. Each line is one of those waits, with what happened during it.
       </p>
       <ul style={{ margin: 0, padding: 0 }}>
         {holds.map((w) => (
           <li key={w.id} style={{ listStyle: "none", marginTop: 6 }}>
             <strong>{when(w.startedAt)}</strong> {pastWaitKindLabel(w.kind)}: {pastWaitLine(w)}
+            {pastWaitReason(w) && <div data-testid="past-wait-reason" style={{ overflowWrap: "anywhere" }}>{pastWaitReason(w)}</div>}
             {[...w.swapTries.map((t) => ({ at: t.at, text: swapTryLine(t) })), ...w.events]
               .sort((a, b) => a.at.localeCompare(b.at))
               .map((e, i) => (
@@ -1457,7 +1467,7 @@ function HoldStarts({ v, onChange }: { v: { checks: string; owner: string }; onC
   );
 }
 
-type InHandView = { agent: number; company: number; kept: number; defaults: { agent: number; company: number; kept: number } };
+type InHandView = { agent: number; company: number; kept: number; defaults: { agent: number; company: number; kept: number }; byCompany?: Record<string, { count: number; mergedLast7Days: number; mergedPerDay: number }> };
 
 /**
  * Work in hand (BOS-4466) and tickets in progress (BOS-1029). A ticket is work in hand from its first start until it is merged,
@@ -1500,6 +1510,11 @@ export function WipLimits({ company, onChanged }: { company?: Company; onChanged
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         <label htmlFor="hand-company">Work in hand, whole company</label>
         <input id="hand-company" type="number" min={1} max={1000} value={v.handCompany} onChange={(e) => setEdit({ ...v, handCompany: e.target.value })} style={{ width: 100 }} />
+        {company && h.byCompany?.[company.id] ? (
+          <p className="muted" style={{ fontSize: 14 }} data-testid="wih-measured">
+            {workInHandSettingsLine(h.byCompany[company.id]!)}
+          </p>
+        ) : null}
         <p className="muted" style={{ fontSize: 14 }} data-testid="kept-places">
           Default {h.defaults.company}. The last {h.kept} places are kept, so at most {h.kept} tickets hold one at a time. They stay open even when the company is already over its number. A ticket may take one if you or the CEO marked it urgent or as fixing a live fault, or if it is the first ticket of a chain that started work is waiting on. So may an urgent ticket Boss Man opens itself when a check on the main branch fails, a server or runner update fails, or a secret leaks. An agent already at its limit may go one over this way, one ticket at a time. An agent's own urgent or live-fix mark does not take one. Only you can change these limits; each change is written in the company's history.
         </p>

@@ -11,6 +11,7 @@ import { lineEvent } from "./merge-line.js";
 import { overlappingFiles } from "./review-diff-page.js";
 import type { HoldWaitInput } from "./review-holds.js";
 import { checkWaitedForLock, checkQueueStuck } from "./check-slot-wait.js";
+import { isStraightToOwner } from "./work-kind-settings.js";
 
 export { checkWaitedForLock, checkQueueStuck, checkTimedOutForSlot, SLOT_RETRY_ATTEMPTS } from "./check-slot-wait.js";
 
@@ -238,7 +239,8 @@ export type LandOnceResult = { outcome: "done" | "merged" | "pull_request" | "em
 
 /** Narrow on purpose: only the owner's "Merge without the check" uses skipChecks, for one landing. */
 /** `adopt` (BOS-1371): a server that took charge picks up a merge whose check job is still live: skip "prepare" and wait on the job for this commit and tree; "finish" still pushes only if that exact tree is what the merge gives now. */
-export type LandOptions = { skipChecks?: boolean; adopt?: { commit: string; tree: string; mergeBase?: string | null; mergeBaseTree?: string | null } };
+/** `gateFaultProbe` (BOS-4262): the open shared-gate-fault decision id this single probe landing is allowed to bypass while every other hold still applies. */
+export type LandOptions = { skipChecks?: boolean; adopt?: { commit: string; tree: string; mergeBase?: string | null; mergeBaseTree?: string | null }; gateFaultProbe?: string };
 
 /**
  * A merge that can't start because the owner's sign-off card is still open (BOS-471): the ticket waits for
@@ -302,7 +304,9 @@ export async function raiseCheckStuck(db: Db, t: { companyId: string; id: string
   }
   // One open merge card per ticket: this one replaces any older card (BOS-149).
   await clearMergeCards(db, t.id, { by: "system", note: `Replaced by a newer merge card: the check \`${command}\` ${reason}.`, at: new Date().toISOString() });
-  const tier = own?.tier ?? "ceo";
+  // BOS-5039: when "Cards and your answers" is "Straight to me", stuck check cards start with the owner directly.
+  const straight = !own?.tier && (await isStraightToOwner(db, t.companyId, "manager_cards"));
+  const tier = own?.tier ?? (straight ? "owner" : "ceo");
   // BOS-1873: a CEO card carries the CEO rung of the alert ladder, or the owner's queue shows it at once.
   const ladder = tier === "ceo" ? ceoFirstLadder(t.id, CEO_FIRST_MERGE_WHY) : null;
   const [row] = await db
@@ -313,6 +317,7 @@ export async function raiseCheckStuck(db: Db, t: { companyId: string; id: string
       question: own?.question ?? `"${t.title}": the merge check \`${command}\` couldn't finish (it ${reason}). This isn't a problem with the agent's work.`,
       options: [CHECK_AGAIN, CHECK_SEND_BACK, CHECK_SKIP],
       recommendedOption: CHECK_AGAIN,
+      recommendedWhy: "the safe choice. The work isn't sent back or changed; if the check passes this time, it merges",
       // The CEO first (BOS-446): Boss Man has already retried by itself, and the CEO can retry or send it back.
       // A CI access or billing card (BOS-1070) goes to the owner: only they can change the token or the plan.
       tier,

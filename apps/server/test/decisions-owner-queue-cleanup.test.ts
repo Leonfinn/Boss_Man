@@ -11,6 +11,7 @@ import { raiseReportCard } from "../src/services/chat-report-back.js";
 import { closeInvalidCards } from "../src/services/card-validity.js";
 import { CHASE, DROP, LET_CEO_DECIDE, raiseMergeStuck, REASSIGN } from "../src/services/decisions.js";
 const LEAVE_IT = "Leave it";
+import { NOT_A_FAULT } from "../src/services/alert-kinds.js";
 import { MERGE_LINE_KIND } from "../src/services/merge-line.js";
 import { cleanupOwnerDecisionsQueueOnce, QUEUE_CLEANUP_DONE, REPORT_CARD_CLEANUP_NOTE, STALE_BLOCKER_CLEANUP_NOTE } from "../src/services/queue-cleanup.js";
 
@@ -370,6 +371,65 @@ describe("BOS-4286 rule 2: no stale-blocker alert for approved blockers held onl
     c.advance(25 * HOUR);
     expect((await c.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
   });
+
+  it("suppresses stale-blocker alerts while a shared-gate-fault card stands after the owner answers Got it, and resumes once cleared or dismissed (BOS-4262)", async () => {
+    const c = (ctx = await setup());
+    const { blocker } = await makeBlockedPair(c);
+    await approveBlocker(c, blocker.id);
+
+    // Owner answered "Got it" on a shared-gate-fault card: status is "answered", clearedAt is null, so it still stands.
+    const faultContext = {
+      type: "question",
+      decisionsKind: "alert:fault_owner",
+      fault: { kind: "shared-gate-fault", projectId: c.project.id, key: `shared-gate-fault:${c.project.id}`, category: "push_refused", push: "main" },
+    };
+    const [card] = await c.db
+      .insert(decisions)
+      .values({
+        companyId: c.company.id,
+        kind: "question",
+        question: "The git host refused a merge push.",
+        options: ["Got it", NOT_A_FAULT],
+        recommendedOption: "Got it",
+        tier: "owner",
+        status: "answered",
+        answer: "Got it",
+        answeredAt: c.clock(),
+        context: faultContext,
+      })
+      .returning();
+
+    // 1. Company-level standing gate fault (faultOrPauseCompanies) suppresses stale-blocker alerts even without a hold row.
+    c.advance(25 * HOUR);
+    expect((await c.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+
+    // 2. System review hold waiting on the answered standing gate-fault card (systemDecisionHeld) also suppresses alerts.
+    const [hold] = await c.db
+      .insert(reviewHolds)
+      .values({ ticketId: blocker.id, reviewRequestId: null, reviewerAgentId: null, reason: "Waiting on shared gate fault" })
+      .returning();
+    await c.db.insert(reviewHoldWaits).values({ holdId: hold!.id, blockerDecisionId: card!.id });
+    c.advance(25 * HOUR);
+    expect((await c.sweep()).staleBlockers).toEqual({ open: 0, raised: 0 });
+
+    // 3. Once cleared by a succeeding push (clearedAt set), the card no longer stands so an idle unmerged blocker alerts again
+    // (clearing any merge-stuck card / activity beat from unmergedApprovals on this runnerless app, as in the test above).
+    await c.db
+      .update(decisions)
+      .set({ context: { ...faultContext, fault: { ...faultContext.fault, clearedAt: c.clock().toISOString(), clearedBy: blocker.id } } })
+      .where(eq(decisions.id, card!.id));
+    await c.db.update(decisions).set({ status: "withdrawn", dedupeKey: null }).where(and(eq(decisions.companyId, c.company.id), eq(decisions.status, "open")));
+    await c.db.delete(activity).where(and(eq(activity.ticketId, blocker.id), eq(activity.kind, MERGE_LINE_KIND)));
+    await c.db.update(tickets).set({ lastActivityAt: new Date(c.clock().getTime() - 25 * HOUR) }).where(eq(tickets.id, blocker.id));
+    expect((await c.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
+
+    // 4. Dismissed with "Not a fault" also does not stand.
+    await c.db.update(decisions).set({ status: "withdrawn", dedupeKey: null }).where(and(eq(decisions.companyId, c.company.id), eq(decisions.status, "open")));
+    await c.db.update(decisions).set({ answer: NOT_A_FAULT, context: faultContext }).where(eq(decisions.id, card!.id));
+    await c.db.delete(activity).where(and(eq(activity.ticketId, blocker.id), eq(activity.kind, MERGE_LINE_KIND)));
+    await c.db.update(tickets).set({ lastActivityAt: new Date(c.clock().getTime() - 25 * HOUR) }).where(eq(tickets.id, blocker.id));
+    expect((await c.sweep()).staleBlockers).toEqual({ open: 1, raised: 1 });
+  }, 30_000);
 
   it("still raises a CEO-only stale-blocker alert for unapproved review blockers, manual reviewer holds, or code check failures (sign-off waits are held by BOS-4275)", async () => {
     const c = (ctx = await setup());

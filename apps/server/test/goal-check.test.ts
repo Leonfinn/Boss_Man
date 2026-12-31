@@ -71,6 +71,17 @@ describe("did it move the goal? follow-up", () => {
     expect(await ctx.open()).toHaveLength(1);
   });
 
+  it("keeps the end of the goal-check Why line with a long feature title (BOS-3855)", async () => {
+    ctx = await setup();
+    const f = await ctx.feature({ title: "A very long feature title that keeps going ".repeat(4).trim().slice(0, 150), objectiveId: ctx.objective.id });
+    await ctx.req("PATCH", `/api/features/${f.id}`, { status: "released" });
+    ctx.advance(16 * DAY);
+    await ctx.req("POST", "/api/sweep");
+    const [d] = await ctx.open();
+    expect(d!.recommendedWhy!.length).toBeLessThanOrEqual(160);
+    expect(d!.recommendedWhy).toMatch(/and its goal stay as they are$/);
+  });
+
   it("raises one decision when due, showing current against target, and stores the answer on the feature", async () => {
     ctx = await setup();
     const f = await ctx.feature({ objectiveId: ctx.objective.id });
@@ -88,6 +99,8 @@ describe("did it move the goal? follow-up", () => {
     expect(d!.question).toContain("Invite links");
     expect(d!.question).toContain("Signups: now 40 users, target 100 users");
     expect(d!.options).toEqual(["Keep", "Change", "Drop"]);
+    expect(d!.recommendedOption).toBe("Keep");
+    expect(d!.recommendedWhy).toBe('the safe choice. "Invite links" and its goal stay as they are');
 
     expect((await ctx.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Maybe" })).status).toBe(422);
     expect((await ctx.req("POST", `/api/decisions/${d!.id}/answer`, { answer: "Change" })).status).toBe(200);

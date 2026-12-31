@@ -166,7 +166,7 @@ export function failingCheckText(key: string, d: HostFactsView, names: string[],
 export type HostImpact = { runnersTotal: number; runnersConnected: number; runsGoing: number };
 /** What Boss Man is doing about one warning: watching it, or the CEO was alerted (the server's host-warnings.ts). */
 export type WarningHandling = {
-  state: "watching" | "ceo_told" | "ceo_answered";
+  state: "watching" | "ceo_told" | "ceo_answered" | "owner_told" | "owner_answered";
   reports: number;
   since: string;
   alertedAt?: string;
@@ -209,12 +209,22 @@ export function warningAdvice(key: string, impact: HostImpact | undefined, handl
   if (key in OWNER_FACT_HELP) return { matters, doing: "Nothing to do on Boss Man's side: only you can give this fact.", needs: `Yes: ${OWNER_FACT_HELP[key]!.where}.` };
   const doing = handling?.ticket
     ? `Ticket ${handling.ticket.ref}: ${handling.ticket.title}. ${warningClaim(handling)}`
+    : handling?.state === "owner_told"
+      ? "Sent straight to your Decisions queue (no agent checked it first because “Update and host alerts” is set to “Straight to me”)."
+    : handling?.state === "owner_answered"
+      ? "You answered this warning's card on your Decisions page. There is no ticket for it yet."
     : handling?.state === "ceo_answered"
       ? `${warningClaim(handling)} There is no ticket for it yet.`
     : handling?.state === "ceo_told"
       ? `${warningClaim(handling)} There is no ticket for it yet. If nobody answers within 30 minutes you are told.`
-      :`Boss Man is watching it. If the next host report (in ${reportedGap}) still shows it, the CEO is told straight away.`;
-  return { matters, doing, needs: "No. Boss Man will ask you with a card if that changes." };
+      : `Boss Man is watching it. If the next host report (in ${reportedGap}) still shows it, the CEO is told straight away.`;
+  const needs =
+    handling?.state === "owner_told" && !handling.ticket
+      ? "Yes: check the card on your Decisions page."
+      : handling?.state === "owner_answered" && !handling.ticket
+        ? "No. Boss Man will raise a new card only if this warning clears and comes back."
+        : "No. Boss Man will ask you with a card if that changes.";
+  return { matters, doing, needs };
 }
 
 /** The line the "Worth a look" block adds for a missing fact or a failing check. */

@@ -78,15 +78,15 @@ export function theyWrote(text: string, max = 600): string {
 export const titled = (title: string) => `“${title.replace(/\s+/g, " ").trim()}”`;
 
 /** What the owner can press, from where the engagement stands now, and the line that says what pressing it does. */
-function choices(status: Engagement["status"], side: Side, act: boolean): { options: string[]; recommended: string; ask: string } {
+function choices(status: Engagement["status"], side: Side, act: boolean): { options: string[]; recommended: string; ask: string; recommendedWhy: string } {
   if (status === "requested" && side === "provider")
-    return { options: [STEP_APPROVE, STEP_REJECT, STEP_CEO], recommended: STEP_CEO, ask: "Approve to start the work on these terms, or reject it. To ask for different terms, press “Write my own answer” instead: the CEO passes it on, and nothing starts yet." };
+    return { options: [STEP_APPROVE, STEP_REJECT, STEP_CEO], recommended: STEP_CEO, ask: "Approve to start the work on these terms, or reject it. To ask for different terms, press “Write my own answer” instead: the CEO passes it on, and nothing starts yet.", recommendedWhy: "no agent has checked these terms yet; the CEO can review them and reply or negotiate" };
   if (status === "countered" && side === "requester")
-    return { options: [STEP_ACCEPT_CHANGES, STEP_WITHDRAW, STEP_CEO], recommended: STEP_CEO, ask: "Accept their changes, or withdraw the request. To answer them instead, press “Write my own answer” and the CEO passes it on." };
+    return { options: [STEP_ACCEPT_CHANGES, STEP_WITHDRAW, STEP_CEO], recommended: STEP_CEO, ask: "Accept their changes, or withdraw the request. To answer them instead, press “Write my own answer” and the CEO passes it on.", recommendedWhy: "no agent has checked their changes yet; the CEO can review them and reply" };
   if (status === "delivered" && side === "requester")
-    return { options: [STEP_SIGN_OFF, STEP_CEO], recommended: STEP_CEO, ask: "Sign it off if it is what you asked for. If something is missing, press “Write my own answer”, say what, and the CEO asks them for it." };
-  if (act) return { options: [STEP_GOT_IT, STEP_CEO], recommended: STEP_CEO, ask: "Press “Got it” if you don't want anything done. Otherwise let the CEO handle it, or press “Write my own answer” to say what you want." };
-  return { options: [STEP_GOT_IT, STEP_CEO], recommended: STEP_GOT_IT, ask: "Nothing is needed from you." };
+    return { options: [STEP_SIGN_OFF, STEP_CEO], recommended: STEP_CEO, ask: "Sign it off if it is what you asked for. If something is missing, press “Write my own answer”, say what, and the CEO asks them for it.", recommendedWhy: "no agent has checked the delivered work yet; the CEO can check it before signing off" };
+  if (act) return { options: [STEP_GOT_IT, STEP_CEO], recommended: STEP_CEO, ask: "Press “Got it” if you don't want anything done. Otherwise let the CEO handle it, or press “Write my own answer” to say what you want.", recommendedWhy: "this update leaves a next step to take, and the CEO can handle it for you" };
+  return { options: [STEP_GOT_IT, STEP_CEO], recommended: STEP_GOT_IT, ask: "Nothing is needed from you.", recommendedWhy: "the company accepted the work or set it aside; Got it closes this card" };
 }
 
 export function engagementCards(db: Db, deps: { release: (ticketId: string) => Promise<unknown>; now: () => Date }) {
@@ -96,9 +96,9 @@ export function engagementCards(db: Db, deps: { release: (ticketId: string) => P
       .from(decisions)
       .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'engagement_step'`, sql`${decisions.context}->>'stepDownKey' = ${key}`));
 
-  async function put(companyId: string, key: string, question: string, about: Pick<EngagementStepContext, "engagementId" | "ceoNote" | "steps" | "idle">, c: { options: string[]; recommended: string }): Promise<boolean> {
+  async function put(companyId: string, key: string, question: string, about: Pick<EngagementStepContext, "engagementId" | "ceoNote" | "steps" | "idle">, c: { options: string[]; recommended: string; recommendedWhy: string }): Promise<boolean> {
     const context: EngagementStepContext = { type: "engagement_step", stepDownKey: key, ...about, ownerOnly: "owner_choice", ownerOnlyWhy: "you chose to get requests from other companies yourself" };
-    const card = { question, options: c.options, recommendedOption: c.recommended, context };
+    const card = { question, options: c.options, recommendedOption: c.recommended, recommendedWhy: c.recommendedWhy, context };
     const [open] = await openWith(companyId, key);
     if (open) {
       const [changed] = await db
@@ -150,7 +150,7 @@ export function engagementCards(db: Db, deps: { release: (ticketId: string) => P
       const idle = [...earlier, ...found];
       const head = idle.length === 1 ? "Nothing has happened for 3 days or more on this work with another company:" : `Nothing has happened for 3 days or more on these ${idle.length} pieces of work with other companies:`;
       const ask = "Press “Got it” to leave things as they are, or let the CEO take the next step or chase the other company. You won't be told about the same one again for 7 days unless something changes on it.";
-      return put(companyId, key, [head, idle.map((x) => x.line).join("\n"), ask, NO_AGENT_CHECKED].join("\n\n"), { engagementId: null, ceoNote: ceoNote(idle.map((x) => x.ceoLine)), idle }, { options: [STEP_GOT_IT, STEP_CEO], recommended: STEP_CEO });
+      return put(companyId, key, [head, idle.map((x) => x.line).join("\n"), ask, NO_AGENT_CHECKED].join("\n\n"), { engagementId: null, ceoNote: ceoNote(idle.map((x) => x.ceoLine)), idle }, { options: [STEP_GOT_IT, STEP_CEO], recommended: STEP_CEO, recommendedWhy: idle.length === 1 ? "this work has been waiting for at least 3 days, so the CEO can take a next step or ask the other company" : `these pieces of work have been waiting for at least 3 days, so the CEO can take a next step or ask the other companies` });
     },
 
     /** The engagements this company's owner already has an open card about. */

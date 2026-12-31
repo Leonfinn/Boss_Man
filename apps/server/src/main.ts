@@ -62,7 +62,7 @@ const leader = createLeader({
 const trustedProxies = (env.BOSSMAN_TRUSTED_PROXIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 const setupCode = await resolveInitialSetupCode({ db, master, env });
 
-const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, releaseResultWatch, secretScan, launcher, companyDelete, githubWatch, githubCalls, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, chatPush, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
+const { app, webhooks, linkSameLogin, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, releaseResultWatch, secretScan, skillsAttention, skills: skillsSvc, launcher, companyDelete, githubWatch, githubCalls, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, chatPush, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
   db,
   master,
   setupCode,
@@ -103,6 +103,7 @@ const checkLimit = checkLimitReconciler({
   companies: async () => readCompanyNeeds(db, scheduler.limits),
   // BOS-4032: one card while the runners and other containers are promised more memory than the machine has.
   onBudget: runnerBudgetWatch(db, {
+    imageInstall: env.BOSSMAN_IMAGE_INSTALL === "1",
     homeCompany: () => serverCompany(db, { notify: (n) => notes.notify(n) }),
     raise: async (input) => {
       const r = await alerts.raise(input);
@@ -112,8 +113,9 @@ const checkLimit = checkLimitReconciler({
   }),
   launch: launcher,
   holdActive: async () => !!(await getHold(db)),
-  // BOS-4360: the reason (which runner is off its plan, and what) goes into the update's record.
-  startDrain: (why) => maintenance.start({ kind: "settings", why }),
+  // BOS-4360: `why` (which runner is off its plan, and what) goes into the update's record, which the owner reads. BOS-4330:
+  // `reason` says the same without naming a runner, since every company can read the hold's reason.
+  startDrain: (why, reason) => maintenance.start({ kind: "settings", why, reason }),
   // BOS-4484: defer runner drains/alerts during an active on-demand staging deploy (capped at 35 min failsafe).
   stagingRunning: async () => isTransientStagingRun(await selfDeploy.stagingStatus().catch(() => null)),
 });
@@ -128,6 +130,9 @@ const bg = createBackground(
     { name: "notification sync", everyMs: Number(env.BOSSMAN_NOTIFY_MS ?? 5000), run: () => notes.syncDecisions() },
     // BOS-3866: unprompted owner-chat messages reach the phone, batched after ~2 minutes and held in quiet hours.
     { name: "chat pushes", everyMs: Number(env.BOSSMAN_CHAT_PUSH_MS ?? 10_000), run: () => chatPush.sweep() },
+    // BOS-3614: check linked skills' sources without the owner opening the Skills page, so a newer version or
+    // failed fetch reaches the CEO. The 6-hour cache keeps GitHub calls rare; nothing is written when nothing changed.
+    { name: "skill upstream check", everyMs: Number(env.BOSSMAN_SKILL_UPSTREAM_MS ?? 60 * 60_000), firstAfterMs: Number(env.BOSSMAN_SKILL_UPSTREAM_FIRST_MS ?? 5 * 60_000), run: async () => { const r = await skillsSvc.upstreamAll(); if (r.failed) app.log.warn(`skills upstream check: ${r.failed} of ${r.companies} companies failed`); } },
     // After a server takes charge: restart approved, unmerged merges (DR-026). Gives up after 30 minutes; the 66-minute merge sweep is the net after that. // leader-only
     { name: "resume merges", everyMs: Number(env.BOSSMAN_RESUME_MERGES_MS ?? 10_000), run: async () => {
       if (!resumeMergesSince) return;
@@ -278,7 +283,11 @@ leader.onPromote(async () => {
   void repairRunSourcesOnce(db, (m) => app.log.info(m), (input) => alerts.raise(input as Parameters<typeof alerts.raise>[0]).then(() => undefined)).catch((err) => app.log.warn({ err }, "run-source repair failed"));
   // BOS-3586: once after this ships, link a default-model agent with no account (the built-in Wiki Maintainer, an
   // older Default hire) to a subscription that can run it, so its row names the plan. Once, guarded; never on a read.
-  void linkUnpaidDefaultAgentsOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "unpaid-agent backfill failed"));
+  // BOS-4727: then, at every start and whether or not that worked, put an agent whose company login is proven to be a shared
+  // plan's own on that plan, and take one off whose login no longer is.
+  void linkUnpaidDefaultAgentsOnce(db, (m) => app.log.info(m))
+    .catch((err) => app.log.warn({ err }, "unpaid-agent backfill failed"))
+    .then(linkSameLogin);
   // BOS-4425: once after this ships, put the planner's plan back on approved plan-first tickets whose stored plan an
   // approver's note replaced. Guarded by a setting so it runs once; a failure leaves the guard unset for the next start.
   void repairOverwrittenPlansOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "plan repair failed"));
@@ -290,6 +299,12 @@ leader.onPromote(async () => {
   void repriceRunsOnSourceChange(db)
     .then(({ runs: priced }) => priced.length && app.log.info(`source-change reprice (BOS-3970): costed ${priced.length} previously-unpriced run${priced.length === 1 ? "" : "s"}.`))
     .catch((err) => app.log.warn({ err }, "source-change reprice failed"));
+  // BOS-3614: once after this ships, scan every company's library so skills already needing attention (for example
+  // body-less rows) get their CEO ticket too. Guarded by a setting, so it runs once; a failure leaves the guard unset.
+  void skillsAttention
+    .scanOnce()
+    .then((r) => !r.skipped && app.log.info(`skills needs-attention scan (BOS-3614): ${r.companies} compan${r.companies === 1 ? "y" : "ies"} scanned${r.failed ? `, ${r.failed} failed` : ""}.`))
+    .catch((err) => app.log.warn({ err }, "skills needs-attention scan failed"));
 });
 leader.onDemote(() => bg.stopBackground());
 // Host signals only (no HTTP endpoint changes the role): SIGUSR1 = hand over, SIGUSR2 = take over.

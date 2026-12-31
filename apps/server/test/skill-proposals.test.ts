@@ -292,6 +292,9 @@ describe("review", () => {
     expect((await c.svc.get(c.company.id, p.id)).status).toBe("in_review");
     const done = await c.svc.recordVerdict(c.company.id, c.reviewer.id, p.id, v);
     expect(done).toMatchObject({ status: "awaiting_owner", verdict: "advise_against", reviewedBundleHash: p.bundleHash });
+    const [advised] = await openDecision(c);
+    expect(advised).toMatchObject({ recommendedOption: SKILL_REJECT });
+    expect(advised!.recommendedWhy).toBe("the Security Reviewer advises against it: Runs remote code.");
     // BOS-304: the verdict ends the review, so the review task closes itself as done, with the verdict as its note.
     const [closed] = await c.db.select().from(tickets).where(eq(tickets.id, p.reviewTicketId!));
     expect(closed).toMatchObject({ systemState: "done", outcome: "completed" });
@@ -347,6 +350,7 @@ describe("decision and install", () => {
     await review(c, p, "recommend");
     const [d] = await openDecision(c);
     expect(d).toMatchObject({ recommendedOption: SKILL_ADD });
+    expect(d!.recommendedWhy).toBe("the Security Reviewer recommends it");
     expect(d!.question).toContain("Security review: recommend");
     expect(await c.db.select().from(skills)).toHaveLength(0);
     const r = await c.decisions.answer(d!.id, SKILL_ADD, { by: "leon" });
@@ -765,7 +769,8 @@ describe("BOS-89 blockers", () => {
     const proposals = readFileSync(join(dir, "services/skill-proposals.ts"), "utf8");
     const mcp = readFileSync(join(dir, "mcp.ts"), "utf8");
     // removalPlan (BOS-3819) only reads: it lists what the owner would be asked about; the removal runs on the owner's press (decisions.ts).
-    expect([...proposals.matchAll(/skillsSvc\.(\w+)/g)].map((m) => m[1]).filter((m) => !["readGitHub", "fetchBytes", "save", "give", "removalPlan"].includes(m!))).toEqual([]);
+    // refreshAttention (BOS-3614) only tells the needs-attention tracker the library changed after a batched save + give.
+    expect([...proposals.matchAll(/skillsSvc\.(\w+)/g)].map((m) => m[1]).filter((m) => !["readGitHub", "fetchBytes", "save", "give", "removalPlan", "refreshAttention"].includes(m!))).toEqual([]);
     expect([...mcp.matchAll(/\bskills\.(write|upload|fromLink|copyFrom|remove|save|setHolders|refresh\w*)\(/g)]).toEqual([]);
   });
 });

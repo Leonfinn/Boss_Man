@@ -192,6 +192,10 @@ describe("plans and review texts carry the gate", () => {
     expect(textOf(refused)).toMatch(/Real use:/);
     const ok = await dev.callTool({ name: "submit_plan", arguments: { ticketId: t.id, plan: `For the owner: Check workers keep running after every update. You will not have to restart them by hand.\n\nOutcome: When this works, the owner never restarts a check worker.\n\nDesign A (chosen): worker container restarts automatically.\nDesign B (rejected): owner restarts by hand.\n\nBuild the worker image.\n${WALK}` } });
     expect(textOf(ok)).toMatch(/Plan card/);
+    const card = (await c.db.select().from(decisions)).find((d) => (d.context as { plan?: boolean }).plan === true);
+    expect(card).toBeDefined();
+    expect(card!.recommendedOption).toBe("Approve plan");
+    expect(card!.recommendedWhy).toBe("Boss Man's plan checks found nothing missing. It has not judged the plan itself.");
   });
 
   it("a plan-mode card for a gated ticket says when its plan has no walk-through", async () => {
@@ -204,9 +208,15 @@ describe("plans and review texts carry the gate", () => {
       return (await c.db.select().from(decisions).where(eq(decisions.dedupeKey, `permission:${requestId}`)))[0]!;
     };
     const gated = await c.raw({ featureId: c.feature.id, planFirst: true });
-    expect((await card(gated.id, "Build it.")).question).toContain(PLAN_REAL_USE_MISSING);
+    const missing = await card(gated.id, "Build it.");
+    expect(missing.question).toContain(PLAN_REAL_USE_MISSING);
+    expect(missing.recommendedOption).toBe("Keep planning");
+    expect(missing.recommendedWhy).toBe("the plan doesn't say how this works in real use (day 1, after updates, a week on)");
     const walked = await c.raw({ featureId: c.feature.id, planFirst: true });
-    expect((await card(walked.id, `Build it.\n${WALK}`)).question).not.toContain(PLAN_REAL_USE_MISSING);
+    const good = await card(walked.id, `Build it.\n${WALK}`);
+    expect(good.question).not.toContain(PLAN_REAL_USE_MISSING);
+    expect(good.recommendedOption).toBe("Approve plan");
+    expect(good.recommendedWhy).toBe("Boss Man's plan checks found nothing missing. It has not judged the plan itself.");
     const plain = await c.raw({ planFirst: true });
     expect((await card(plain.id, "Build it.")).question).not.toContain(PLAN_REAL_USE_MISSING);
     // BOS-4617: a heading with no colon is a walk-through.

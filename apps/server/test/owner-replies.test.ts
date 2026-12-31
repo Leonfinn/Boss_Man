@@ -5,7 +5,7 @@ import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { ownerRepliesService } from "../src/services/owner-replies.js";
 import type { RunnerCommand } from "@boss-man/shared";
-import { DEFAULT_WATCHDOG } from "@boss-man/shared";
+import { DEFAULT_WATCHDOG, diskHoldNotice, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE } from "@boss-man/shared";
 import { agents, companies, decisions, ownerReplies, runs, tickets, wakes } from "../src/db/schema.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -133,6 +133,17 @@ describe("an owner's message on a ticket waits for an answer (BOS-425)", () => {
     await c().db.update(runs).set({ endedAt: c().now() }).where(eq(runs.id, runId));
     await c().ownerReplies.afterRunEnded(runId);
     expect(await wakesFor(c().worker.id, t.id)).toEqual([]);
+  });
+
+  it.each([TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, diskHoldNotice(412)])("a ticket run whose only closing message is a runner notice has not replied (BOS-4870, %s)", async (notice) => {
+    const { t, runId } = await liveRunWithOwnerMessage();
+    await c().db.delete(wakes);
+    await c().ticketChat.onAgentMessage(runId, notice);
+    expect(await c().open(t.id)).toHaveLength(1);
+    expect((await c().state(t.id)).filter((m) => m.author === "agent")).toEqual([]);
+    await c().db.update(runs).set({ endedAt: c().now() }).where(eq(runs.id, runId));
+    await c().ownerReplies.afterRunEnded(runId);
+    expect(await wakesFor(c().worker.id, t.id)).toEqual([expect.objectContaining({ reason: "message", priority: 4 })]);
   });
 
   it("wakes the target again at five minutes when nothing runs on the ticket, but never over a live run", async () => {

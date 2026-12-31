@@ -29,7 +29,7 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { createStepWatch, stepLimitMs } from "./check-clock.js";
-import { createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceBranchState, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
+import { composeReviewDiff, createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TOOLS, ciBranchFor, DEPLOY_REF, type CheckBundleInfo, prepareFullLog, FULL_LOG_MAX, FULL_LOG_HEAD, deployTagNameProblem, detectChecks, type ResolveResult, type TagResult, type CarriedResult, type DetectResult, type DiskReport, type MergeResult, type MergeLineConflict, type MergeLineConflictsResult, type MergeCarried, type MainLogResult, type MigrationsResult, type AdoptMergeResult, type PushResult, type Uncommitted, type VerifyResult, type WorkspaceBranchState, type WorkspaceDiff, CHECK_QUEUED_MARKER, CHECK_STARTED_MARKER, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS, VERIFY_QUEUE_MAX_MS, VERIFY_TIMEOUT_MS } from "@boss-man/shared";
 import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
 import { runFencedCleanup, type MendCopyResult } from "./fenced-cleanup.js";
 import type { SecretScanResult, TrialMergeAhead, TrialMergeItem, TrialMergeResult } from "@boss-man/shared";
@@ -1893,7 +1893,7 @@ export class Workspaces {
     return { base: recorded, staleBase };
   }
 
-  async diff(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, maxBytes = 512 * 1024, baseRef?: string, secrets: Record<string, string | undefined> = {}, pin?: { baseCommit: string; head: string }): Promise<WorkspaceDiff> {
+  async diff(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, maxBytes = 512 * 1024, baseRef?: string, secrets: Record<string, string | undefined> = {}, file?: string, pin?: { baseCommit: string; head: string }): Promise<WorkspaceDiff> {
     const repo = this.repoDir(spec.projectId);
     const dir = await this.reopen(spec);
     const recorded = await this.git(["config", "--get", `bossman.ticket-${spec.ticketId}.base`], { cwd: repo });
@@ -1960,17 +1960,35 @@ export class Workspaces {
       // owner-approval check matches exact paths, so a branch could move scripts/check-all.sh away (or move
       // and edit it in one commit) and merge without the owner's sign-off. With renames off, a move is a
       // delete of the old path plus an add of the new one, so both sides are named. Same rule as `--no-ext-diff`.
-      const numstat = await this.git(["diff", "--cached", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", baseCommit], { cwd: dir, env, repo });
+      const numstat = await this.git(["-c", "core.quotepath=false", "diff", "--cached", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", baseCommit], { cwd: dir, env, repo });
       const files = numstat
         ? numstat.split("\n").map((l) => {
             const [a, r, ...p] = l.split("\t");
             return { path: p.join("\t"), added: a === "-" ? 0 : Number(a), removed: r === "-" ? 0 : Number(r) };
           })
         : [];
-      const full = await this.git(["diff", "--cached", "--no-ext-diff", "--no-textconv", baseCommit], { cwd: dir, env, repo });
-      const truncated = Buffer.byteLength(full) > maxBytes;
+      // BOS-4661: --no-renames here too, so the patch agrees with the file list above (a rename is a delete plus
+      // an add, each with its own section). core.quotepath=false keeps non-ASCII paths unquoted.
+      const full = await this.git(["-c", "core.quotepath=false", "diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv", ...(file ? [baseCommit, "--", file] : [baseCommit])], { cwd: dir, env, repo });
+      // BOS-4661: a single changed file asked for by path uses the whole diff limit for its generated cap,
+      // so a large lockfile or snapshot can still be read in full from the review tool.
+      const composed = composeReviewDiff(full, maxBytes, file ? maxBytes : undefined);
+      const { truncated, cutFiles } = composed;
       const mergedInto = tip && head !== recorded ? await this.landedOn(repo, dir, head, tip) : null;
-      return { baseCommit, head, tree, commits, files, diff: truncated ? full.slice(0, maxBytes) : full, truncated, uncommitted: dirty ? { files: dirty.files, ...(dirty.foreign?.length ? { foreign: dirty.foreign } : {}) } : { files: [] }, ...(unsynced ? { unsynced } : {}), ...(mergedInto ? { mergedInto } : {}), ...(staleBase ? { staleBase } : {}) };
+      return {
+        baseCommit,
+        head,
+        tree,
+        commits,
+        files,
+        diff: composed.diff,
+        truncated,
+        ...(cutFiles.length ? { cutFiles } : {}),
+        uncommitted: dirty ? { files: dirty.files, ...(dirty.foreign?.length ? { foreign: dirty.foreign } : {}) } : { files: [] },
+        ...(unsynced ? { unsynced } : {}),
+        ...(mergedInto ? { mergedInto } : {}),
+        ...(staleBase ? { staleBase } : {}),
+      };
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }
@@ -2073,16 +2091,25 @@ export class Workspaces {
     if (!to) throw new Error("No turn has changed anything yet.");
     const from = { commit: await this.git(["rev-parse", `${to.commit}^`], { cwd: this.repoDir(spec.projectId) }) };
     const cwd = this.repoDir(spec.projectId);
-    const numstat = await this.git(["diff", "--numstat", "--no-ext-diff", "--no-textconv", from.commit, to.commit], { cwd });
+    const numstat = await this.git(["-c", "core.quotepath=false", "diff", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", from.commit, to.commit], { cwd });
     const files = numstat
       ? numstat.split("\n").map((l) => {
           const [a, r, ...p] = l.split("\t");
           return { path: p.join("\t"), added: a === "-" ? 0 : Number(a), removed: r === "-" ? 0 : Number(r) };
         })
       : [];
-    const full = await this.git(["diff", "--no-ext-diff", "--no-textconv", from.commit, to.commit], { cwd });
-    const truncated = Buffer.byteLength(full) > maxBytes;
-    return { baseCommit: from.commit, head: to.commit, commits: [], files, diff: truncated ? full.slice(0, maxBytes) : full, truncated, turn: { number: to.n, at: to.at } };
+    const full = await this.git(["-c", "core.quotepath=false", "diff", "--no-renames", "--no-ext-diff", "--no-textconv", from.commit, to.commit], { cwd });
+    const composed = composeReviewDiff(full, maxBytes);
+    return {
+      baseCommit: from.commit,
+      head: to.commit,
+      commits: [],
+      files,
+      diff: composed.diff,
+      truncated: composed.truncated,
+      ...(composed.cutFiles.length ? { cutFiles: composed.cutFiles } : {}),
+      turn: { number: to.n, at: to.at },
+    };
   }
 
   /** Runs git and returns its exit code instead of throwing on a non-zero exit. */

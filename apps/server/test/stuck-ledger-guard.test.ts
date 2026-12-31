@@ -83,7 +83,7 @@ describe("the ledger on a real database", () => {
 
   // A kind belongs here only when its fixer can do everything asked and the fault still stands until a later event.
   it("only these kinds wait for their act-by time when the fixer's run ends", () => {
-    expect(EXPECT_KINDS.filter((k) => EXPECT_RULES[k].settlesLater).sort()).toEqual(["main-red", "queue-growing", "quick-check-overdue", "restart-cap-held", "shared-check-failure"]);
+    expect(EXPECT_KINDS.filter((k) => EXPECT_RULES[k].settlesLater).sort()).toEqual(["main-red", "queue-growing", "quick-check-overdue", "restart-cap-held", "shared-check-failure", "shared-gate-fault"]);
   });
 
   // Criteria 5 and 7: a healthy day gives 0 fault wakes and 0 fault cards, and the tallies show the checks ran. Six blockers
