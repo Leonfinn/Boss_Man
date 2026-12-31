@@ -132,6 +132,11 @@ const cfg: LauncherConfig = {
 cfg.release = releaseReader(env.BOSSMAN_RELEASE_FILE?.trim() || undefined, { runner: cfg.runnerImage, netguard: cfg.netguardImage }, (msg) => console.error(JSON.stringify({ at: new Date().toISOString(), msg })));
 const socketPath = env.DOCKER_SOCKET ?? "/var/run/docker.sock";
 const docker = dockerClient(socketPath);
+// BOS-4103: which compose project this launcher runs in, so its own server and database (covered by the host reserve) aren't counted as
+// other containers beside the runners. An image install's launcher has none and goes by its install label instead. Neither = they
+// are counted, which can only make runners smaller.
+cfg.composeProject = (await docker.inspect(os.hostname()).catch(() => null))?.Config.Labels?.["com.docker.compose.project"] || undefined;
+if (!cfg.composeProject && !cfg.installLabel) console.error(JSON.stringify({ at: new Date().toISOString(), msg: "couldn't read this launcher's compose project; the server's and database's memory limits are counted beside the runners" }));
 // BOSSMAN_DATA_HOST=auto: the data folder is a named volume; ask Docker where it is on the host (BOS-974). A path = use that. Empty = BOSSMAN_DATA is a host path too.
 if (env.BOSSMAN_DATA_HOST?.trim()) {
   cfg.hostDataRoot = env.BOSSMAN_DATA_HOST.trim() === "auto" ? hostPathOfMount(await docker.inspect(os.hostname()), dataRoot) : env.BOSSMAN_DATA_HOST.trim();
@@ -221,6 +226,15 @@ const heal = () =>
     (err: unknown) => console.error(JSON.stringify({ at: new Date().toISOString(), msg: "could not make runner again; will retry", error: String((err as Error)?.message ?? err) })),
   );
 setInterval(() => void heal(), 5_000).unref();
+// BOS-5077: a failed Claude Code install is tried again by itself after its gap, beside the running runner.
+setInterval(
+  () =>
+    void api.retryPackInstalls().then(
+      (tried) => tried && console.log(JSON.stringify({ at: new Date().toISOString(), msg: "retried the Claude Code pack install" })),
+      (err: unknown) => console.error(JSON.stringify({ at: new Date().toISOString(), msg: "Claude Code pack install retry failed; will try again", error: String((err as Error)?.message ?? err) })),
+    ),
+  5_000,
+).unref();
 // BOS-2926: once at start, then hourly, remove this stack's own unused anonymous volumes (see volume-sweep.ts for how ownership is proved).
 const sweepVolumes = async () => {
   try {

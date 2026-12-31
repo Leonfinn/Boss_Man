@@ -6,7 +6,7 @@
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, ne, notInArray, notLike, or, sql } from "drizzle-orm";
 import { USED_UP_LIKE } from "./account-used-up.js";
 import { shareHeldAgentIds } from "./share-holds.js";
-import { GO_LIVE_WAIT_MAX_MS, actsNext, currentReportSamples, handOverRefusal,splitOwnerSteps, ageWords, formatDate, linkWords, readWatchdogSettings, SHARE_HELD_LIKE, sinceHours, ticketRef, untrusted, WATCHDOG_ACTION_LABEL, WATCHDOG_NON_CAPPED_KINDS, WATCHDOG_NUDGE_KINDS, WATCHDOG_RULE_LABEL, WatchdogSettings, windowHasReset, type WatchdogActionKind, type WatchdogRule } from "@boss-man/shared";
+import { GO_LIVE_WAIT_MAX_MS, actsNext, cleanRecommendedWhy, currentReportSamples, handOverRefusal,splitOwnerSteps, ageWords, formatDate, linkWords, readWatchdogSettings, SHARE_HELD_LIKE, sinceHours, ticketRef, untrusted, WATCHDOG_ACTION_LABEL, WATCHDOG_NON_CAPPED_KINDS, WATCHDOG_NUDGE_KINDS, WATCHDOG_RULE_LABEL, WatchdogSettings, windowHasReset, type WatchdogActionKind, type WatchdogRule } from "@boss-man/shared";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "../db/client.js";
 import { reviewReadLine, ticketHasRepo } from "./no-repo-wording.js";
@@ -75,15 +75,17 @@ export class WatchdogError extends Error {
   }
 }
 
-type Notify = (agentId: string, input: { ticketId?: string | null; reason: string; note?: string | null; priority?: number; causedByRunId?: string | null }) => Promise<{ id: string; status: string; outcome?: string; statusReason?: string | null }>;
-type Nudge = (input: { runId: string; fromAgentId: string; to: string; ticketId?: string | null; why: string }) => Promise<{ ok: true; delivered: string; wakeId: string } | { ok: false; error: string }>;
+type Notify = (agentId: string, input: { ticketId?: string | null; reason: string; note?: string | null; priority?: number; causedByRunId?: string | null }) => Promise<{ id: string | null; status: string; outcome?: string; statusReason?: string | null }>;
+type Nudge = (input: { runId: string; fromAgentId: string; to: string; ticketId?: string | null; why: string }) => Promise<{ ok: true; delivered: string; wakeId: string | null } | { ok: false; error: string }>;
+/** The wake to undo later; none when the owner has that kind of wake turned down (BOS-3538). */
+const wakeIdsOf = (id: string | null) => (id ? [id] : []);
 
 export type WatchdogDeps = {
   /** Add-on facts for the card lint's R9 (DR-023). Absent: R9 is not checked. */
   addons?: () => Promise<AddonFacts>;
   notify: Notify;
   nudge: Nudge;
-  raise: (input: { companyId: string; agentId: string | null; question: string; options: string[]; recommended: string; blocksTicketId?: string; triedFirst?: string; steps?: string[]; stillNeeded?: string; lint?: CardLint; ownerMustDo?: boolean; opening?: CardOpening }) => Promise<{ id: string }>;
+  raise: (input: { companyId: string; agentId: string | null; question: string; options: string[]; recommended: string; why?: string; recommendedWhy?: string; blocksTicketId?: string; triedFirst?: string; steps?: string[]; stillNeeded?: string; lint?: CardLint; ownerMustDo?: boolean; opening?: CardOpening }) => Promise<{ id: string }>;
   assign: (ticketId: string, agentId: string | null) => Promise<unknown>;
   /** Puts a ticket back in the state it was in (through the normal ticket update, so it is versioned and logged). */
   restoreState: (ticketId: string, state: SnapTicket["state"]) => Promise<unknown>;
@@ -946,12 +948,12 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
           note: `- ${f.ticketId} "${title(info?.title ?? "a ticket")}": Boss Man's watchdog is chasing your ${r.kind} review (round ${r.round}): it has had no movement in review for ${ago(d.idleMs ?? 0)}.\n  ${read}.`,
         });
         if (w.outcome === "merged") joinedExisting = true;
-        else if (w.status !== "dropped") wakeIds.push(w.id);
+        else if (w.status !== "dropped") wakeIds.push(...wakeIdsOf(w.id));
       }
     } else {
       const w = await deps.notify(to, { ticketId: f.ticketId, reason: WATCHDOG_REWAKE_REASON, note: fixedStepNote(rule, d) });
       if (w.outcome === "merged") joinedExisting = true;
-      else if (w.status !== "dropped") wakeIds.push(w.id);
+      else if (w.status !== "dropped") wakeIds.push(...wakeIdsOf(w.id));
     }
     // Nobody reached: the wake was dropped, so the Scrum Master gets it now (nothing is logged against the cap), or it
     // only joined a wake already queued, which is already the wake that reaches them.
@@ -980,11 +982,11 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     if (!(await withinCap(c.id, "nudges", s))) return "tripped";
     const w = await deps.notify(boss.id, {
       reason: WATCHDOG_ESCALATE_REASON,
-      note: `Boss Man's watchdog: ${what}. Nothing needs doing on the tickets; the check line is backed up, so look at what holds it (Settings → Server and runner, or the merge line).\n${untrusted("board: the watchdog's problem list", lines.join("\n"))}\nYou are told once per ticket.`,
+      note: `Boss Man's watchdog: ${what}. Nothing needs doing on the tickets; the check line is backed up, so look at what holds it (Settings → Server and runner, or the merge queue).\n${untrusted("board: the watchdog's problem list", lines.join("\n"))}\nYou are told once per ticket.`,
     });
     if (w.status === "dropped") return "hand_off";
     // One note is one action against the cap, however many tickets it names: one row, every flag listed on it.
-    await log({ companyId: c.id, kind: "nudge", ticketId: list[0]!.ticketId, flagId: list[0]!.id, targetAgentId: boss.id, reason: "check line backed up (fixed step, taken by Boss Man)", after: { wakeIds: [w.id], flagIds: list.map((f) => f.id), auto: true }, undoable: true, summary: `Boss Man told ${boss.name} the check line is backed up (${list.map((f) => snap.titles.get(f.ticketId)?.ref ?? "a ticket").join(", ")})` });
+    await log({ companyId: c.id, kind: "nudge", ticketId: list[0]!.ticketId, flagId: list[0]!.id, targetAgentId: boss.id, reason: "check line backed up (fixed step, taken by Boss Man)", after: { wakeIds: wakeIdsOf(w.id), flagIds: list.map((f) => f.id), auto: true }, undoable: true, summary: `Boss Man told ${boss.name} the check line is backed up (${list.map((f) => snap.titles.get(f.ticketId)?.ref ?? "a ticket").join(", ")})` });
     return "stepped";
   }
 
@@ -1378,7 +1380,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         note: `The watchdog hands you this ticket: the Scrum Master snoozed it twice in a row and it still ${WATCHDOG_RULE_LABEL[f.rule as WatchdogRule]}.\n${untrusted("board: the watchdog's problem", flagLine(f, info, names, info?.assigneeAgentId ?? null))}\nLast snooze reason: ${untrusted("agent Scrum Master", f.snoozeReason ?? "(none)")}\nDecide what happens to it.`,
       });
       await db.update(watchdogFlags).set({ escalatedAt: t, lastFlaggedAt: t }).where(eq(watchdogFlags.id, f.id));
-      await log({ companyId: c.id, kind: "auto_escalate", ticketId: f.ticketId, flagId: f.id, targetAgentId: boss.id, reason: "snoozed twice in a row and still tripping", before: { flagIds: [f.id] }, after: { wakeIds: [w.id] }, undoable: true, summary: `Boss Man handed this to ${boss.name}: snoozed twice in a row and still ${WATCHDOG_RULE_LABEL[f.rule as WatchdogRule]}` });
+      await log({ companyId: c.id, kind: "auto_escalate", ticketId: f.ticketId, flagId: f.id, targetAgentId: boss.id, reason: "snoozed twice in a row and still tripping", before: { flagIds: [f.id] }, after: { wakeIds: wakeIdsOf(w.id) }, undoable: true, summary: `Boss Man handed this to ${boss.name}: snoozed twice in a row and still ${WATCHDOG_RULE_LABEL[f.rule as WatchdogRule]}` });
     }
 
     const open = due.filter((x) => x.rule !== "owner_decision_waiting" && x.snoozeCount < 2);
@@ -1890,7 +1892,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       const r = await deps.nudge({ runId, fromAgentId: sm.id, to: t.assigneeAgentId, ticketId: t.id, why: reason });
       if (!r.ok) return refuse(base, r.error);
       const [to] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, t.assigneeAgentId));
-      return log({ ...base, after: { wakeIds: [r.wakeId] }, undoable: true, summary: `${sm.name} nudged ${to?.name ?? "the assignee"}: ${reason}` });
+      return log({ ...base, after: { wakeIds: wakeIdsOf(r.wakeId) }, undoable: true, summary: `${sm.name} nudged ${to?.name ?? "the assignee"}: ${reason}` });
     },
 
     async assign(companyId: string, agentId: string, runId: string, input: { ticketId: string; to: string; reason: string }) {
@@ -1930,7 +1932,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       });
       if (w.status === "dropped") return refuse(base, w.statusReason ?? "The wake was dropped.");
       if (w.outcome === "merged") throw new WatchdogError(409, "No re-wake was sent: its assignee already has a wake queued for it.");
-      return log({ ...base, after: { wakeIds: [w.id] }, undoable: true, summary: `${sm.name} woke the assignee again: ${reason}` });
+      return log({ ...base, after: { wakeIds: wakeIdsOf(w.id) }, undoable: true, summary: `${sm.name} woke the assignee again: ${reason}` });
     },
 
     async chaseReview(companyId: string, agentId: string, runId: string, input: { ticketId: string; reason: string }) {
@@ -1954,7 +1956,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
           causedByRunId: runId,
           note: `- ${t.id} "${title(t.title)}": the Scrum Master is chasing your ${r.kind} review (round ${r.round}).\n  ${untrusted(`agent ${sm.name}`, reason)}\n  ${read}.`,
         });
-        if (w.status !== "dropped") wakeIds.push(w.id);
+        if (w.status !== "dropped") wakeIds.push(...wakeIdsOf(w.id));
       }
       if (!wakeIds.length) return refuse(base, "Every reviewer's wake was dropped.");
       return log({ ...base, after: { wakeIds }, undoable: true, summary: `${sm.name} chased the review: ${reason}` });
@@ -2005,19 +2007,21 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       });
       if (w.status === "dropped") return refuse(base, w.statusReason ?? "The wake was dropped.");
       const flags = await db.update(watchdogFlags).set({ escalatedAt: now() }).where(and(eq(watchdogFlags.id, f.id), eq(watchdogFlags.status, "open"), isNull(watchdogFlags.escalatedAt))).returning({ id: watchdogFlags.id });
-      return log({ ...base, before: { flagIds: flags.map((x) => x.id) }, after: { wakeIds: [w.id] }, undoable: true, summary: `${sm.name} escalated it to ${boss.name}: ${reason}` });
+      return log({ ...base, before: { flagIds: flags.map((x) => x.id) }, after: { wakeIds: wakeIdsOf(w.id) }, undoable: true, summary: `${sm.name} escalated it to ${boss.name}: ${reason}` });
     },
 
     async raiseDecision(
       companyId: string,
       agentId: string,
       runId: string,
-      input: { ticketId: string; question: string; options: string[]; recommended: string; triedFirst: string; ownerMustDo?: boolean; steps?: string[]; why?: string; minutes?: number; reason: string; stillNeeded?: string; proof?: string },
+      input: { ticketId: string; question: string; options: string[]; recommended: string; recommendedWhy?: string; triedFirst: string; ownerMustDo?: boolean; steps?: string[]; why?: string; minutes?: number; reason: string; stillNeeded?: string; proof?: string },
     ) {
       const reason = oneLine(input.reason);
       const { sm, s } = await actor(companyId, agentId);
       const t = await ticketIn(companyId, input.ticketId);
       if (!input.options.includes(input.recommended)) throw new WatchdogError(422, "The recommended answer must be one of the options.");
+      const cleanWhy = cleanRecommendedWhy(input.recommendedWhy);
+      if (input.options.length >= 2 && !cleanWhy) throw new WatchdogError(422, `Give recommendedWhy: one line saying why you recommend "${input.recommended}".`);
       // DR-078 (BOS-2798): this path takes no needsNote / needsAttachment, so an option promising a hand-over is reworded.
       const handOver = handOverRefusal(input.options, undefined);
       if (handOver) throw new WatchdogError(422, handOver.replace(/flag this option .*?, or reword it/, "reword it (this tool can't flag it; raise_decision can)"));
@@ -2030,7 +2034,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       }
       const f = await handedFlag(companyId, t.id, "raise_decision");
       await capOrFail(companyId, s);
-      const d = await deps.raise({ companyId, agentId: sm.id, question: input.question, options: input.options, recommended: input.recommended, blocksTicketId: t.id, triedFirst: input.triedFirst.trim(), ...(input.steps?.length ? (({ steps, stepSources }) => ({ steps, ...(stepSources ? { stepSources } : {}) }))(splitOwnerSteps(input.steps)) : {}), ...(input.steps?.length && ask.opening ? { opening: ask.opening } : {}), stillNeeded: input.stillNeeded?.trim() || undefined, lint: ask.lint, ownerMustDo: input.ownerMustDo || undefined });
+      const d = await deps.raise({ companyId, agentId: sm.id, question: input.question, options: input.options, recommended: input.recommended, why: cleanWhy ?? undefined, blocksTicketId: t.id, triedFirst: input.triedFirst.trim(), ...(input.steps?.length ? (({ steps, stepSources }) => ({ steps, ...(stepSources ? { stepSources } : {}) }))(splitOwnerSteps(input.steps)) : {}), ...(input.steps?.length && ask.opening ? { opening: ask.opening } : {}), stillNeeded: input.stillNeeded?.trim() || undefined, lint: ask.lint, ownerMustDo: input.ownerMustDo || undefined });
       return log({ companyId, kind: "raise_decision", ticketId: t.id, flagId: f.id, actorAgentId: sm.id, actorRunId: runId, reason, before: { state: t.systemState }, after: { decisionId: d.id }, undoable: true, summary: `${sm.name} asked the owner a question about it: ${reason}` });
     },
 

@@ -172,7 +172,7 @@ describe("a real problem still warns, naming the ticket or slot and the cause (B
     await approved(c, "Waiting", -30);
     await landed(c, -5);
     const view = await viewAt(c, 0, { emptySeatSince: async () => at(-8).getTime() });
-    expect(view.line).toMatchObject({ state: "stuck", cause: "empty_seat", title: "A place in the merge line has been empty for 8 min" });
+    expect(view.line).toMatchObject({ state: "stuck", cause: "empty_seat", title: "A merge slot has been empty for 8 min" });
     expectAgreement(view, 0);
   });
 

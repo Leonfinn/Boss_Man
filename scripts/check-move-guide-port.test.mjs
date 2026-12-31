@@ -2,10 +2,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 
-const guide = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "docs", "21-move-to-new-host.md");
+const guide = new URL("../docs/21-move-to-new-host.md", import.meta.url);
 
 // Returns the fenced code blocks, and the text outside them as one more block per paragraph.
 export function hardCodedPortBlocks(text) {

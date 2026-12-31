@@ -26,7 +26,7 @@ afterEach(async () => {
   await ctx?.close();
   ctx = undefined;
 });
-async function setup() {
+async function setup(ticketTitle = "Drop the memory cap") {
   const { db, close } = await openPglite();
   const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false });
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
@@ -34,7 +34,7 @@ async function setup() {
   const req = (method: "POST", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const co = (await req("POST", "/api/companies", { name: "Card Co" })).json() as { company: { id: string } };
   const project = (await req("POST", `/api/companies/${co.company.id}/projects`, { name: "App" })).json() as { id: string };
-  const ticket = (await db.insert(tickets).values({ companyId: co.company.id, projectId: project.id, title: "Drop the memory cap", systemState: "done" }).returning())[0]!;
+  const ticket = (await db.insert(tickets).values({ companyId: co.company.id, projectId: project.id, title: ticketTitle, systemState: "done" }).returning())[0]!;
   const raise = async () => {
     const card = await raiseOwnerSetup(db, { companyId: co.company.id, tickets: [{ ticketId: ticket.id, title: ticket.title, why: "Boss Man sizes the runners itself.", ifSkipped: "Runners stay limited to 9 GB." }], steps: STEPS, commit: "a".repeat(40), facts: FACTS });
     await db.update(tickets).set({ ownerSetupDecisionId: card!.id }).where(eq(tickets.id, ticket.id));
@@ -163,6 +163,16 @@ describe("the read-back about 15 minutes after Done (criteria 1 and 2)", () => {
     expect(await ctx.said()).toContain("The CEO was asked to follow it up");
     expect(await ctx.readback(card, READBACK_GIVE_UP_MS + 60_000, lc).pass()).toEqual({ read: 0, reopened: 0, unreadable: 0 });
     expect(await ctx.ceoCards()).toHaveLength(1);
+  });
+
+  it("keeps the end of the CEO hand-back Why line with a long setup title (BOS-3855)", async () => {
+    ctx = await setup("A very long setup ticket title that keeps going ".repeat(4).trim().slice(0, 150));
+    const card = await ctx.answered(await ctx.raise());
+    expect(await ctx.readback(card, READBACK_AFTER_MS, () => null).pass()).toEqual({ read: 0, reopened: 0, unreadable: 1 });
+    expect(await ctx.readback(card, READBACK_GIVE_UP_MS, () => null).pass()).toEqual({ read: 0, reopened: 0, unreadable: 1 });
+    const [ask] = await ctx.ceoCards();
+    expect(ask!.recommendedWhy!.length).toBeLessThanOrEqual(160);
+    expect(ask!.recommendedWhy).toMatch(/a follow-up ticket keeps it tracked$/);
   });
 
   it("a card that came back and was answered Done again is read again, and stops coming back after the limit", async () => {

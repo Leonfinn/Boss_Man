@@ -49,7 +49,7 @@ afterAll(async () => {
 
 const company: Company = { id: "c1", name: "Fernleaf Studio", mission: null, paused: false, purpose: null, agents: [], projects: [] };
 const body = renderToStaticMarkup(<FirstScreenSetup company={company} onChanged={() => {}} onDone={() => {}} />);
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="setup-frame" style="padding:24px">${body}</main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="setup-frame" style="padding:24px">${body}</main></body></html>`;
 
 const teamBody = renderToStaticMarkup(
   <div style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 720 }}>
@@ -60,7 +60,7 @@ const teamBody = renderToStaticMarkup(
     </button>
   </div>,
 );
-const teamHtml = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="setup-frame" style="padding:24px">${teamBody}</main></body></html>`;
+const teamHtml = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="setup-frame" style="padding:24px">${teamBody}</main></body></html>`;
 
 const hiredBody = renderToStaticMarkup(
   <div style={{ display: "flex", flexDirection: "column", gap: 12, maxWidth: 720 }}>
@@ -78,7 +78,7 @@ const hiredBody = renderToStaticMarkup(
     </button>
   </div>,
 );
-const hiredHtml = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="setup-frame" style="padding:24px">${hiredBody}</main></body></html>`;
+const hiredHtml = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="setup-frame" style="padding:24px">${hiredBody}</main></body></html>`;
 
 const read = () => {
   const h1 = document.querySelector("h1")?.textContent?.trim() ?? "";

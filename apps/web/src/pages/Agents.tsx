@@ -208,7 +208,7 @@ export function FundingField({ id, model, agentKind, value, onChange, sources, l
   const shownBefore = before ? (fits.find((f) => f.id === before) ?? null) : null;
   const line = fundingPickLine(fitting, picked, shownBefore, model);
   const payg = movesToPayAsYouGo(shownBefore, picked);
-  const charge = picked ? fundingChargeText(picked.kind) : null;
+  const charge = picked ? fundingChargeText(picked.kind, picked.provider) : null;
   return (
     <div className="field">
       <label htmlFor={id}>Paid from</label>
@@ -242,7 +242,7 @@ export function FundingField({ id, model, agentKind, value, onChange, sources, l
 
 /** BOS-3590: the account's name, how it charges beside it, and a "no price known" mark for an unpriced model. */
 export function AgentChargeBeside({ a }: { a: Pick<AgentRow, "id" | "model" | "funding" | "fundingKind" | "fundingProvider"> }) {
-  const charge = fundingChargeBeside(a.fundingKind);
+  const charge = fundingChargeBeside(a.fundingKind, a.fundingProvider);
   const noPrice = unpricedModelWarning(a.fundingKind, a.model, a.fundingProvider);
   return (
     <>
@@ -285,7 +285,7 @@ export function StarButton({ agent, onToggle, where = "Chat", disabled }: { agen
 }
 
 const STATUS: Record<AgentRow["status"], [string, string]> = { working: ["Working", "green"], idle: ["Idle", ""], paused: ["Paused", "amber"], retired: ["Retired", ""] };
-const FIELD: Record<string, string> = { hired: "Hired", retired: "Retired", rehired: "Rehired", name: "Name", title: "Job title", instructions: "Instructions", model: "Model", thinking: "Thinking", funding: "Paid from", kind: "Agent kind", paused: "Paused", working_hours: "Working hours" };
+const FIELD: Record<string, string> = { hired: "Hired", retired: "Retired", rehired: "Rehired", name: "Name", title: "Job title", instructions: "Instructions", model: "Model", thinking: "Thinking", funding: "Paid from", funding_linked: "Paid from", kind: "Agent kind", paused: "Paused", working_hours: "Working hours" };
 const compact = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
 const jobOf = (a: Pick<AgentRow, "role" | "title" | "duty">) => (a.role === "ceo" ? "CEO" : (a.title ?? (a.duty === "wiki" ? "Wiki Maintainer" : a.role === "manager" ? "Manager" : "Agent")));
 /** Boolean fields read as plain words, e.g. paused true -> "Paused", false -> "Unpaused", not "yes -> no". */
@@ -869,7 +869,7 @@ function Edit({ a, sources, currentSource, lists, refresh, onSaved, template, po
             <li key={c.id}>
               <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                 <span>
-                  <strong>{flipWord(c.field, c.after) ?? FIELD[c.field] ?? c.field}</strong> <span className="muted">by {by ?? "you"}, {when(c.createdAt)}</span>
+                  <strong>{flipWord(c.field, c.after) ?? FIELD[c.field] ?? c.field}</strong> <span className="muted">by {by ?? (c.field === "funding_linked" ? "Boss Man" : "you")}, {when(c.createdAt)}</span>
                   {c.undoneAt && <span className="tag" style={{ marginLeft: 6 }}>Undone</span>}
                 </span>
                 {!c.undoneAt && c.field !== "hired" && c.field !== "rehired" && (
@@ -901,6 +901,17 @@ function Edit({ a, sources, currentSource, lists, refresh, onSaved, template, po
                     {show(c.before, sources)} → {show(c.after, sources)}
                   </span>
                 )
+              )}
+              {c.field === "funding_linked" && (
+                <div className="muted">
+                  {c.after ? (
+                    "This agent's work already ran on this plan's login, so Boss Man chose the plan for it. Shares now count and hold its work."
+                  ) : (
+                    <>
+                      Boss Man can no longer be sure this agent runs on this plan's login, so it took the plan off. Shares no longer count or hold its work. To put it back, choose the plan under <strong>Paid from</strong> and press <strong>Save</strong>.
+                    </>
+                  )}
+                </div>
               )}
             </li>
           ))}

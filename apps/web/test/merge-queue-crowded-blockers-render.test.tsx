@@ -28,8 +28,8 @@ const rows: CrowdedBlocker[] = [
 ];
 const quietRows: CrowdedBlocker[] = rows.map((r) => ({ ...r, urgent: false }));
 
-const html = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<CrowdedBlockers rows={rows} />)}<p id="after">next</p></main></body></html>`;
-const quietHtml = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<CrowdedBlockers rows={quietRows} />)}<p id="after">next</p></main></body></html>`;
+const html = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<CrowdedBlockers rows={rows} />)}<p id="after">next</p></main></body></html>`;
+const quietHtml = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${css}</style></head><body><main class="main">${renderToStaticMarkup(<CrowdedBlockers rows={quietRows} />)}<p id="after">next</p></main></body></html>`;
 
 const read = () => {
   const section = document.querySelector('[data-crowded-blockers="true"]') as HTMLElement | null;

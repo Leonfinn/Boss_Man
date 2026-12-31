@@ -57,7 +57,7 @@ const SHA_B = "b".repeat(40);
 type S = Awaited<ReturnType<typeof setup>>;
 async function ask(c: S, args: Record<string, unknown>) {
   const mcp = await c.mcp(c.worker.id);
-  const r = await mcp.callTool({ name: "raise_decision", arguments: { options: ["Wait", "Go on"], recommended: "Wait", triedFirst: "Looked at the live state", ...args } });
+  const r = await mcp.callTool({ name: "raise_decision", arguments: { options: ["Wait", "Go on"], recommended: "Wait", recommendedWhy: "waiting changes nothing while the answer is given", triedFirst: "Looked at the live state", ...args } });
   const id = /Decision ([0-9a-f-]{36})/.exec(textOf(r))?.[1];
   return { r, id };
 }

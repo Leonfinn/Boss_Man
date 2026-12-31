@@ -66,3 +66,40 @@ describe("BOSSMAN_PACKAGE_IMPORT_METHOD", () => {
     expect(lines).toContain(`BOSSMAN_PACKAGE_IMPORT_METHOD=${value}`);
   });
 });
+
+// BOS-4808: the images proxy switches versions by DNS alias (server-live), so pooled upstream keep-alive
+// connections would keep hitting the old standby during the 15-minute watch. Both :3100 and :3101 must set
+// `transport http { keepalive off }`.
+describe("docker-compose.images.yml proxy keepalive (BOS-4808)", () => {
+  it("disables upstream HTTP keep-alive in both the app (:3100) and portal (:3101) reverse_proxy blocks", () => {
+    const compose = parse(readFileSync(path.join(root, "docker-compose.images.yml"), "utf8"), { merge: true }) as {
+      services?: { proxy?: { command?: string[] | string } };
+    };
+    const cmd = compose.services?.proxy?.command;
+    const script = Array.isArray(cmd) ? cmd.join("\n") : (cmd ?? "");
+    const match = /cat > \/tmp\/Caddyfile <<'CADDY'\n([\s\S]*?)\nCADDY/.exec(script);
+    expect(match).not.toBeNull();
+    const caddyfile = match![1]!;
+
+    for (const target of ["server-live:3100", "server-live:3101"]) {
+      const start = caddyfile.indexOf(`reverse_proxy ${target} {`);
+      expect(start, `missing reverse_proxy block for ${target}`).toBeGreaterThan(-1);
+      // Walk brace depth to isolate just this reverse_proxy block.
+      let depth = 0;
+      let end = -1;
+      for (let i = caddyfile.indexOf("{", start); i < caddyfile.length; i++) {
+        if (caddyfile[i] === "{") depth++;
+        else if (caddyfile[i] === "}") {
+          depth--;
+          if (depth === 0) {
+            end = i + 1;
+            break;
+          }
+        }
+      }
+      expect(end, `unclosed reverse_proxy block for ${target}`).toBeGreaterThan(start);
+      const block = caddyfile.slice(start, end);
+      expect(block, `${target} must disable upstream keepalive`).toMatch(/transport\s+http\s*\{[^}]*\bkeepalive\s+off\b[^}]*\}/);
+    }
+  });
+});

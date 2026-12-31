@@ -202,6 +202,8 @@ describe("stalled review sweep", () => {
     ctx.advance(HOUR);
     expect(await ctx.sweeps.run()).toMatchObject({ stalledReviews: { woken: 0, gaveUp: 1 } });
     expect((await told())[0]!.question).toContain("waiting for Senior Developer's code review");
+    expect((await told())[0]!.recommendedOption).toBe("Leave it another hour");
+    expect((await told())[0]!.recommendedWhy).toBe("the safe choice. Senior Developer's code review stays as it is for one more hour; nothing is lost");
     ctx.advance(HOUR);
     expect(await ctx.sweeps.run()).toMatchObject({ stalledReviews: { woken: 0, gaveUp: 0 } });
 

@@ -122,6 +122,8 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   "components/WatchdogHealth.tsx": "Any screen",
   // The weekly email switch on Settings → Notifications (BOS-2195).
   "components/WeeklySummaryForm.tsx": "Notifications",
+  // BOS-3517: the company-wide lessons list with its Remove control; shown on Decisions and at the reserved wiki address.
+  "components/CompanyLessons.tsx": "Decisions",
   "components/TicketActivity.tsx": "Ticket",
   "components/ReviewHold.tsx": "Ticket",
   "components/TicketLinks.tsx": "Ticket",
@@ -195,6 +197,7 @@ const FILE_SCREEN: Record<string, OwnerScreen> = {
   // The single-letter-key switch on Settings → Account (BOS-2689, BOS-2671 part 3d).
   "pages/settings/KeyboardShortcuts.tsx": "Account",
   "pages/settings/Watchdog.tsx": "Watchdog",
+  "pages/settings/WorkOutside.tsx": "Work outside tickets",
   "pages/settings/Purpose.tsx": "Settings",
   "pages/settings/RecommendedSetup.tsx": "Settings",
   "pages/settings/shared.tsx": "Any screen",
@@ -251,6 +254,7 @@ const SITE_SCREEN: Record<string, OwnerScreen> = {
   "pages/Settings.tsx>ProjectBudgets": "Funding",
   "pages/Settings.tsx>FundingCards": "Funding",
   "pages/Settings.tsx>BudgetLimits": "Funding",
+  "pages/Settings.tsx>WorkOutsideTickets": "Funding",
   "pages/Settings.tsx>CompanyReviews": "Reviews",
   "pages/Settings.tsx>TicketPrefix": "Team and CEO",
   "pages/Settings.tsx>GoalCheck": "Reviews",
@@ -267,6 +271,7 @@ const SITE_SCREEN: Record<string, OwnerScreen> = {
   "pages/Settings.tsx>FenceSetting": "Permissions",
   "pages/Settings.tsx>SecondOpinionSetting": "Permissions",
   "pages/Settings.tsx>Watchdog": "Watchdog",
+  "pages/Settings.tsx>WorkOutsideTicketsSettings": "Work outside tickets",
   "pages/Settings.tsx>PurposeSetting": "Settings",
   "pages/Settings.tsx>RecommendedSetup": "Settings",
   "pages/Settings.tsx>WorkflowRetros": "Team and CEO",

@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { recommendedWhyLine, ageWords, changedWorkflowFiles, workflowWarningLine, isAfterMerge, readCriteria, RUNNER_BLIND_FROM, RUNNER_BLIND_REVIEW_LINE, runnerBlindRefusal, OWNER_STEPS_OK, REAL_USE_ASK, REAL_USE_LABEL, recurringDutyHits, recurringDutyInDiff, REVIEW_KINDS, touchesInstallSurface, untrusted, usabilityGated, type Criterion } from "@boss-man/shared";
+import { recommendedAnswerText, recommendedWhyLine, ageWords, changedWorkflowFiles, workflowWarningLine, isAfterMerge, readCriteria, RUNNER_BLIND_FROM, RUNNER_BLIND_REVIEW_LINE, runnerBlindRefusal, OWNER_STEPS_OK, REAL_USE_ASK, REAL_USE_LABEL, recurringDutyHits, recurringDutyInDiff, REVIEW_KINDS, touchesInstallSurface, untrusted, usabilityGated, type Criterion } from "@boss-man/shared";
 import type { Db } from "./db/client.js";
 import { agents, decisions as decisionsTable, tickets, tickets as ticketsTable } from "./db/schema.js";
 import { record } from "./services/activity.js";
@@ -64,6 +64,7 @@ export function registerDecisionTools(
         question: z.string().min(1).max(1000).optional(),
         options: z.array(z.string().min(1).max(200)).min(2).max(6).optional(),
         recommended: z.string().max(200).optional(),
+        recommendedWhy: z.string().max(300).optional().describe("With outcome reissue: one line saying why the recommended answer is recommended (at most 160 characters)."),
         summary: z.string().max(1000).optional(),
         id: cardIdInput().optional(),
         answer: z.string().max(200).optional(),
@@ -154,7 +155,7 @@ export function registerDecisionTools(
             ...staleLines(card.staleReason),
             `Options: ${card.options.join(" | ") || "none"} (recommended: ${card.recommended || "none"})`,
             // BOS-3849: the card's one-line reason for the recommended answer, when it saved one.
-            ...(recommendedWhyLine({ options: card.options, recommendedOption: card.recommended, recommendedWhy: card.recommendedWhy }) ? [untrusted("decision card why", recommendedWhyLine({ options: card.options, recommendedOption: card.recommended, recommendedWhy: card.recommendedWhy })!)] : []),
+            ...(recommendedWhyLine({ options: card.options, recommendedOption: card.recommended, recommendedWhy: card.recommendedWhy, context: card.context }) ? [untrusted("decision card why", recommendedWhyLine({ options: card.options, recommendedOption: card.recommended, recommendedWhy: card.recommendedWhy, context: card.context })!)] : []),
             // The same steps lines as the list (BOS-2211), so reading one card by id doesn't hide them.
             ...cardStepLines((card.context ?? {}) as { triedFirst?: string; steps?: string[]; handSteps?: string[] }),
             card.answer ? `Answer: ${untrusted("decision card answer", card.answer)}${note}` : "Answer: not answered yet.",
@@ -236,8 +237,8 @@ export function registerDecisionTools(
                     ...(merge ? [`Merge state: ${merge}`] : []),
                     ...(signoff ? [signoff] : []),
                     ...(r.reasons?.length ? [`Why it ranks here: ${r.reasons.join("; ")}`] : []),
-                    `Options: ${(r.options as string[]).join(" | ") || "none"} (recommended: ${r.recommendedOption ?? "none"})`,
-                    ...(recommendedWhyLine({ options: r.options as string[], recommendedOption: r.recommendedOption, recommendedWhy: r.recommendedWhy }) ? [untrusted("decision card why", recommendedWhyLine({ options: r.options as string[], recommendedOption: r.recommendedOption, recommendedWhy: r.recommendedWhy })!)] : []),
+                    `Options: ${(r.options as string[]).join(" | ") || "none"} (recommended: ${recommendedAnswerText(r.recommendedOption)})`,
+                    ...(recommendedWhyLine({ options: r.options as string[], recommendedOption: r.recommendedOption, recommendedWhy: r.recommendedWhy, context: r.context }) ? [untrusted("decision card why", recommendedWhyLine({ options: r.options as string[], recommendedOption: r.recommendedOption, recommendedWhy: r.recommendedWhy, context: r.context })!)] : []),
                     ...(ctx.explain?.command ? [`Command: ${untrusted("decision card command", ctx.explain.command)}`] : []),
                     ...(ctx.planText ? ["Plan:", untrusted("decision card plan", ctx.planText.slice(0, 1500))] : []),
                     ...(ctx.output ? ["Last output:", untrusted("decision card check output", ctx.output.slice(0, 1500))] : []),
@@ -276,8 +277,8 @@ export function registerDecisionTools(
           open
             .map((d) => {
               const { planText: plan, explain, tempCleanup, workingCopy } = d.context as { planText?: string | null; explain?: { command?: string }; tempCleanup?: boolean; workingCopy?: unknown };
-              const why = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy });
-              return [`${d.id}: ${tempCleanup ? "TEMP-FILE CLEANUP: " : workingCopy ? "WORKING-COPY CLEANUP: " : ""}${d.question}`, ...staleLines(d.staleReason), ...(explain?.command ? [`Command: ${explain.command}`] : []), `Options: ${(d.options as string[]).filter((o) => o !== "Let the CEO decide").join(" | ")} (recommended: ${d.recommendedOption ?? "none"})`, ...(why ? [untrusted("decision card why", why)] : []), ...(plan ? ["Plan:", plan.slice(0, 8000)] : [])].join("\n");
+              const why = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy, context: d.context });
+              return [`${d.id}: ${tempCleanup ? "TEMP-FILE CLEANUP: " : workingCopy ? "WORKING-COPY CLEANUP: " : ""}${d.question}`, ...staleLines(d.staleReason), ...(explain?.command ? [`Command: ${explain.command}`] : []), `Options: ${(d.options as string[]).filter((o) => o !== "Let the CEO decide").join(" | ")} (recommended: ${recommendedAnswerText(d.recommendedOption)})`, ...(why ? [untrusted("decision card why", why)] : []), ...(plan ? ["Plan:", plan.slice(0, 8000)] : [])].join("\n");
             })
             .join("\n\n"),
         );
@@ -309,7 +310,7 @@ export function registerDecisionTools(
             // BOS-1660: the owner reads the question, options and triedFirst with host tokens filled; a recommendation or verdict names its option's new text.
             const filledAs = new Map(input.options.map((o, i) => [o, ask.options?.[i] ?? o]));
             const verdicts = input.optionVerdicts ? Object.fromEntries(Object.entries(input.optionVerdicts).map(([k, v]) => [filledAs.get(k) ?? k, v])) : undefined;
-            r = await decisions.advise({ id: input.id, companyId: scope.companyId, agentId: scope.agentId, outcome: "reissue", runId: scope.runId, question: ask.question ?? input.question, options: ask.options ?? input.options, recommended: filledAs.get(input.recommended) ?? input.recommended, triedFirst: (ask.triedFirst ?? input.triedFirst ?? "").trim(), steps: reissueSteps, ...(reissueSteps?.length && ask.stepSources ? { stepSources: ask.stepSources } : {}), ...(reissueSteps?.length && ask.opening ? { opening: ask.opening } : {}), lint: ask.lint, ...(verdicts ? { optionVerdicts: verdicts } : {}), ...(input.urgent ? { urgentWhy: input.urgentWhy!.trim() } : {}), ...(input.needsAttachment?.length ? { attachOptions: input.needsAttachment.map((o) => filledAs.get(o) ?? o) } : {}), ...(input.needsNote?.length ? { noteOptions: input.needsNote.map((o) => filledAs.get(o) ?? o) } : {}) });
+            r = await decisions.advise({ id: input.id, companyId: scope.companyId, agentId: scope.agentId, outcome: "reissue", runId: scope.runId, question: ask.question ?? input.question, options: ask.options ?? input.options, recommended: filledAs.get(input.recommended) ?? input.recommended, triedFirst: (ask.triedFirst ?? input.triedFirst ?? "").trim(), ...(input.recommendedWhy ? { recommendedWhy: input.recommendedWhy } : {}), steps: reissueSteps, ...(reissueSteps?.length && ask.stepSources ? { stepSources: ask.stepSources } : {}), ...(reissueSteps?.length && ask.opening ? { opening: ask.opening } : {}), lint: ask.lint, ...(verdicts ? { optionVerdicts: verdicts } : {}), ...(input.urgent ? { urgentWhy: input.urgentWhy!.trim() } : {}), ...(input.needsAttachment?.length ? { attachOptions: input.needsAttachment.map((o) => filledAs.get(o) ?? o) } : {}), ...(input.needsNote?.length ? { noteOptions: input.needsNote.map((o) => filledAs.get(o) ?? o) } : {}) });
           } else if (input.outcome === "advice") {
             const [card] = await db.select({ kind: decisionsTable.kind, context: decisionsTable.context }).from(decisionsTable).where(and(eq(decisionsTable.id, input.id), eq(decisionsTable.companyId, scope.companyId)));
             const permission = !!card && card.kind === "permission" && (card.context as { type?: string }).type === "permission";
@@ -385,7 +386,7 @@ export function registerDecisionTools(
           .union([z.literal(OWNER_STEPS_OK), z.array(z.object({ step: z.string().min(1).max(500), why: z.string().min(1).max(1000) })).max(30)])
           .optional()
           .describe(`With submit: your verdict on the ticket's owner setup steps. Required on a code or infra approval of a ticket that has them. "${OWNER_STEPS_OK}", or a list of {step, why} for each step that is wrong, not needed, missing or unclear. Any listed step means the verdict must be changes_requested.`),
-        lesson: z.string().max(1000).optional(),
+        lesson: z.string().max(10_000).optional(),
         kind: z.enum(["code", ...REVIEW_KINDS]).optional(),
         order: z.array(z.enum(["code", ...REVIEW_KINDS])).max(4).optional(),
         reason: z.string().max(2000).optional(),
@@ -419,14 +420,15 @@ export function registerDecisionTools(
           const [t] = await db.select({ id: tickets.id }).from(tickets).where(and(eq(tickets.id, input.ticketId), eq(tickets.companyId, scope.companyId)));
           if (!t) return fail("No such ticket in your company.");
           const job = await checkQueue(db).moveToFront(scope.companyId, input.ticketId, me.name, input.reason.trim());
-          // BOS-1516: a ticket still waiting for a merge train seat has no job yet: it moves on the train. BOS-3879: this now
+          // BOS-1516: a ticket still waiting for a merge slot has no job yet: it moves in the merge queue. BOS-3879: this now
           // also moves an urgent ticket (already tier 0), which the old tier-only raise left where it was.
           const seat = await checkQueue(db).moveSeatWaiter(scope.companyId, input.ticketId, me.name, input.reason.trim());
-          if (!job && !seat) return fail("That ticket has no merge or quick check waiting for a check slot, and isn't waiting for a place in a full merge line (it may be running, held, already first, or not queued yet), so there is nothing to move.");
+          if (!job && !seat) return fail("That ticket has no merge or quick check waiting for a check slot, and isn't waiting for a place in a full merge queue (it may be running, held, already first, or not queued yet), so there is nothing to move.");
           // BOS-4234: wake the CEO when this ticket's next check ends, pass or fail.
           await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId: input.ticketId, trigger: "prioritise_merge" });
-          const what = job ? (job.kind === "merge" ? "merge" : "quick check") : "merge (it was waiting for a place in the merge line)";
-          return text(`This ${what} is next in line, below a fix for a broken main. It still runs its whole check; nothing was skipped, and a check already running is not stopped. You will be woken when its next check ends, pass or fail.`);
+          const what = job ? (job.kind === "merge" ? "merge" : "quick check") : "merge (it was waiting for a place in the merge queue)";
+          const place = job && job.kind !== "merge" ? "next in line" : "next in the merge queue";
+          return text(`This ${what} is ${place}, below a fix for a broken main. It still runs its whole check; nothing was skipped, and a check already running is not stopped. You will be woken when its next check ends, pass or fail.`);
         }
         if (input.action === "release_hold" || input.action === "cancel_hold") {
           const by = { name: me.name, agentId: scope.agentId, isCeo: me.role === "ceo" };

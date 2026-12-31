@@ -5,7 +5,8 @@
 // Boss Man's board tools is refused. Each agent has its own conversation and answers one
 // message batch at a time.
 import path from "node:path";
-import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lt, ne, notExists, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, ne, notExists, notLike, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { agentIdentity, builtInRulesFor, isRunnerNotice } from "@boss-man/shared";
 import { readPurpose, togglesOf } from "./purpose.js";
 import type { Db } from "../db/client.js";
@@ -152,6 +153,41 @@ export function chatRetryDelayMs(failures: number): number {
   return failures <= 1 ? 0 : failures === 2 ? 5 * 60_000 : failures === 3 ? 15 * 60_000 : 30 * 60_000;
 }
 
+/** Every "why no reply yet" line (BOS-3659) starts with this: the sweep finds its own lines by it, and the prompt leaves them out. */
+export const SILENCE_MARK = "Boss Man: no reply yet.";
+/** Past this an unanswered message is no longer chased: the owner has plainly left it. */
+export const WAITING_MAX_MS = 24 * 60 * 60_000;
+
+const replyRow = alias(ownerChatMessages, "reply");
+/**
+ * The thread's owner messages of the last day that no reply answers. A reply answers a message when it came from the run that
+ * claimed it, or from a run that started after it was sent (so the message was in its prompt): one sent mid-run still waits
+ * after that run's reply. `ack` is a reply with no run that answers a claimed message (the PA's "Passing this to the CEO.").
+ */
+export function unansweredOwner(db: Db, companyId: string, agentId: string, t: Date, ack?: string) {
+  return and(
+    eq(ownerChatMessages.companyId, companyId),
+    eq(ownerChatMessages.agentId, agentId),
+    eq(ownerChatMessages.role, "owner"),
+    gte(ownerChatMessages.createdAt, new Date(t.getTime() - WAITING_MAX_MS)),
+    notExists(
+      db
+        .select({ id: replyRow.id })
+        .from(replyRow)
+        .leftJoin(runs, eq(runs.id, replyRow.runId))
+        .where(
+          and(
+            eq(replyRow.companyId, companyId),
+            eq(replyRow.agentId, agentId),
+            eq(replyRow.role, "assistant"),
+            gte(replyRow.createdAt, ownerChatMessages.createdAt),
+            or(eq(replyRow.runId, ownerChatMessages.runId), gte(runs.startedAt, ownerChatMessages.createdAt), ack ? and(eq(replyRow.text, ack), isNotNull(ownerChatMessages.runId)) : undefined),
+          ),
+        ),
+    ),
+  );
+}
+
 /** Why a run stopped, in plain words with the recorded outcome kept (BOS-1734). */
 export function stopWords(outcome: string | null): string {
   if (!outcome) return "no stop reason was recorded";
@@ -202,16 +238,10 @@ export function chatService(
   async function startFailed(r: { runId: string; companyId: string; agentId: string; name: string; startedAt: Date | null; stop: string; did: string }) {
     const t = now();
     const mine = and(eq(ownerChatMessages.companyId, r.companyId), eq(ownerChatMessages.agentId, r.agentId));
-    const [answered] = await db
-      .select({ at: ownerChatMessages.createdAt })
-      .from(ownerChatMessages)
-      .where(and(mine, eq(ownerChatMessages.role, "assistant")))
-      .orderBy(desc(ownerChatMessages.createdAt))
-      .limit(1);
     const [oldest] = await db
       .select({ at: ownerChatMessages.createdAt })
       .from(ownerChatMessages)
-      .where(and(mine, eq(ownerChatMessages.role, "owner"), answered ? gt(ownerChatMessages.createdAt, answered.at) : undefined))
+      .where(unansweredOwner(db, r.companyId, r.agentId, t))
       .orderBy(asc(ownerChatMessages.createdAt))
       .limit(1);
     const since = oldest?.at ?? r.startedAt ?? t;
@@ -469,7 +499,8 @@ export function chatService(
         await db
           .select()
           .from(ownerChatMessages)
-          .where(and(eq(ownerChatMessages.companyId, companyId), eq(ownerChatMessages.agentId, agentId)))
+          // The "why no reply yet" lines are left out before the limit: a day of them would push the waiting message out.
+          .where(and(eq(ownerChatMessages.companyId, companyId), eq(ownerChatMessages.agentId, agentId), or(ne(ownerChatMessages.role, "system"), notLike(ownerChatMessages.text, `${SILENCE_MARK}%`))))
           .orderBy(desc(ownerChatMessages.createdAt))
           .limit(HISTORY)
       )
@@ -562,18 +593,23 @@ export function chatService(
       if (r?.purpose !== "chat" || r.duty === "assistant") return;
       // Earlier text first, each its own message, so it is never joined onto the reply's first sentence.
       for (const line of split.progress) await db.insert(ownerChatMessages).values({ companyId: r.companyId, agentId: r.agentId, role: "assistant", text: line, runId });
-      // A chat reply has no tool result to come back in, so a link to a page that isn't there is
-      // named in a line under the saved reply (BOS-359); the agent's words are left as written.
-      const links = await missingPageNote(db, r.companyId, text);
-      // What the run actually changed is checked against its claims, in code (BOS-758).
-      const done = await doneInThisReply(db, runId, text, changesAtReply.get(runId));
-      // BOS-2741 (R2): a chat reply is the run's closing message, so it can't be held; the receipt check's rewrite is named under it.
-      const receipt = ownerTextReceiptRefusal(text)?.replace(/^Not sent\. /, "Boss Man check: ") ?? null;
-      // BOS-3550: a CEO's promise of later work, with no ticket made in this run or named in the reply, is noted under it (not held, same reason). BOS-4524 keeps this note for the CEO's chat only.
-      const unbacked = r.agentId && (await isCeo(r.agentId)) ? await unbackedPromise(db, { companyId: r.companyId, agentId: r.agentId, runId }, text) : null;
-      // BOS-3565: and the CEO is woken, once per run, with the promise sentence, so the ticket gets filed. The note says so only when the wake was made.
-      const woken = unbacked && r.agentId ? await wakeForUnbackedPromise(r.agentId, runId, unbacked) : false;
-      const notes = [links, done, receipt, unbacked ? (woken ? UNBACKED_PROMISE_CHAT_NOTE_WOKEN : UNBACKED_PROMISE_CHAT_NOTE) : null].filter(Boolean);
+      let notes: string[] = [];
+      try {
+        // A chat reply has no tool result to come back in, so a link to a page that isn't there is
+        // named in a line under the saved reply (BOS-359); the agent's words are left as written.
+        const links = await missingPageNote(db, r.companyId, text);
+        // What the run actually changed is checked against its claims, in code (BOS-758).
+        const done = await doneInThisReply(db, runId, text, changesAtReply.get(runId));
+        // BOS-2741 (R2): a chat reply is the run's closing message, so it can't be held; the receipt check's rewrite is named under it.
+        const receipt = ownerTextReceiptRefusal(text)?.replace(/^Not sent\. /, "Boss Man check: ") ?? null;
+        // BOS-3550: a CEO's promise of later work, with no ticket made in this run or named in the reply, is noted under it (not held, same reason). BOS-4524 keeps this note for the CEO's chat only.
+        const unbacked = r.agentId && (await isCeo(r.agentId)) ? await unbackedPromise(db, { companyId: r.companyId, agentId: r.agentId, runId }, text) : null;
+        // BOS-3565: and the CEO is woken, once per run, with the promise sentence, so the ticket gets filed. The note says so only when the wake was made.
+        const woken = unbacked && r.agentId ? await wakeForUnbackedPromise(r.agentId, runId, unbacked) : false;
+        notes = [links, done, receipt, unbacked ? (woken ? UNBACKED_PROMISE_CHAT_NOTE_WOKEN : UNBACKED_PROMISE_CHAT_NOTE) : null].filter((n): n is string => !!n);
+      } catch {
+        notes = [];
+      }
       const saved = notes.length ? `${text}\n\n${notes.join("\n\n")}` : text;
       // The Thinking trace so far is saved with the reply (BOS-1368), so a reload shows it; a reply
       // with no steps saves nothing, so it shows no trace. Taken before the insert can fail, so its
@@ -672,7 +708,7 @@ export function chatService(
       // Anywhere in the note: a wake that joined another one carries both notes (BOS-4404).
       const [woke] = await db.select({ id: wakes.id }).from(wakes).where(and(eq(wakes.runId, runId), sql`position(${NO_REPLY_NOTE} in coalesce(${wakes.note}, '')) > 0`));
       if (!woke && !byHand) {
-        await db.insert(ownerChatMessages).values({ companyId: r.companyId, agentId, role: "system", text: `${r.name} finished without a reply (${stop}), so it was asked again.${did}`, runId, pushHandledAt: now() });
+        await db.insert(ownerChatMessages).values({ companyId: r.companyId, agentId, role: "system", text: `${r.name} finished without a reply (${stop}), so Boss Man started it again.${did}`, runId, pushHandledAt: now() });
         await deps.notify(agentId, { reason: CHAT_REASON, priority: 4, note: NO_REPLY_NOTE, causedByRunId: runId });
         return;
       }
