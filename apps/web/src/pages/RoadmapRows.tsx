@@ -293,10 +293,10 @@ export function historyLines(m: RoadmapMilestone): string[] {
     }
   }
   if (h.doneAt) {
-    const lastFinished = h.lastFinishedAt ?? h.doneAt;
     if (m.status === "done") {
-      lines.push(`Its last ticket finished on ${shortDay(lastFinished)}${estimated(h.doneEstimated)}.`);
-      if (shortDay(h.doneAt) !== shortDay(lastFinished)) lines.push(`It was marked done on ${shortDay(h.doneAt)}${estimated(h.doneEstimated)}.`);
+      lines.push(`The milestone became Done on ${shortDay(h.doneAt)}${estimated(h.doneEstimated)}.`);
+      if (h.lastFinishedAt && shortDay(h.lastFinishedAt) !== shortDay(h.doneAt))
+        lines.push(`Its last ticket finished on ${shortDay(h.lastFinishedAt)}${estimated(h.doneEstimated)}.`);
     } else lines.push(`It was done on ${shortDay(h.doneAt)}${estimated(h.doneEstimated)}, but is not done now.`);
   }
   return lines;

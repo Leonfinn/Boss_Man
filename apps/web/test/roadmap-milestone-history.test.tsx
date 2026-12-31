@@ -89,7 +89,7 @@ describe("milestone history on the Roadmap (BOS-4925)", () => {
 
     // Done milestones carry their history too, inside the folded Done group.
     const group = screen.getByText(/^Done \(1/).closest("details")!;
-    expect(group.querySelector("[data-testid='rm-done-history']")?.textContent).toContain(`Its last ticket finished on ${s(day(-7))} (estimated).`);
+    expect(group.querySelector("[data-testid='rm-done-history']")?.textContent).toContain(`The milestone became Done on ${s(day(-7))} (estimated).`);
   });
 
   it("marks only the latest scope as estimated, and caps the inline added list", async () => {
@@ -175,8 +175,9 @@ describe("milestone history on the Roadmap (BOS-4925)", () => {
     const row = (await screen.findByText("Launch")).closest("li")!;
     fireEvent.click(within(row).getByRole("button", { expanded: false }));
     const form = screen.getByLabelText("Target date").closest("form")!;
+    expect(within(form).queryByLabelText("Reason for changing the target date (optional)")).toBeNull();
     fireEvent.change(within(form).getByLabelText("Target date"), { target: { value: day(21) } });
-    fireEvent.change(within(form).getByLabelText("Why the date changed (optional)"), { target: { value: "Waiting on a real install" } });
+    fireEvent.change(within(form).getByLabelText("Reason for changing the target date (optional)"), { target: { value: "Waiting on a real install" } });
     fireEvent.click(within(form).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(patches).toEqual([{ title: "Launch", targetDate: day(21), reason: "Waiting on a real install" }]));
     await waitFor(() => expect(screen.getByTestId("rm-history").textContent).toContain(`Reason: Waiting on a real install.`));
@@ -240,14 +241,17 @@ describe("milestone history on the Roadmap (BOS-4925)", () => {
     expect(histOf({ status: "done" }, { dateSetEstimated: false, dateChanges: [], doneAt: stamp(-7, 10), doneEstimated: true })).toEqual([
       `First target date ${s(day(7))}, set on ${s(day(-20))}.`,
       `It had 3 tickets (9 points) when its date was set on ${s(day(-20))} (estimated).`,
-      `Its last ticket finished on ${s(day(-7))} (estimated).`,
+      `The milestone became Done on ${s(day(-7))} (estimated).`,
     ]);
     expect(histOf({ status: "on_track" }, { dateSetEstimated: false, dateChanges: [], doneAt: stamp(-7, 10), doneEstimated: false })).toContain(
       `It was done on ${s(day(-7))}, but is not done now.`,
     );
-    // Done by a ticket leaving: its last ticket finished earlier than the day it was marked done, so both are shown.
+    // Done by a ticket leaving: its last ticket finished on an earlier recorded day, so both are shown, with the milestone's Done day first.
     const doneByLeaving = histOf({ status: "done" }, { dateSetEstimated: false, dateChanges: [], doneAt: stamp(-5, 10), lastFinishedAt: stamp(-8, 10), doneEstimated: false });
-    expect(doneByLeaving).toContain(`Its last ticket finished on ${s(day(-8))}.`);
-    expect(doneByLeaving).toContain(`It was marked done on ${s(day(-5))}.`);
+    expect(doneByLeaving.slice(-2)).toEqual([`The milestone became Done on ${s(day(-5))}.`, `Its last ticket finished on ${s(day(-8))}.`]);
+    // Same day: only the milestone sentence.
+    expect(histOf({ status: "done" }, { dateSetEstimated: false, dateChanges: [], doneAt: stamp(-5, 10), lastFinishedAt: stamp(-5, 15), doneEstimated: false }).at(-1)).toBe(
+      `The milestone became Done on ${s(day(-5))}.`,
+    );
   });
 });

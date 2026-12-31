@@ -20,10 +20,10 @@ function MilestoneDetail({ m, onChanged }: { m: RoadmapMilestone; onChanged: () 
   const [date, setDate] = useState(m.targetDate ?? "");
   const [reason, setReason] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const targetDate = date || null;
+  const dateChanged = targetDate !== (m.targetDate ?? null);
   const save = (e: FormEvent) => {
     e.preventDefault();
-    const targetDate = date || null;
-    const dateChanged = targetDate !== (m.targetDate ?? null);
     void api(`/api/milestones/${m.id}`, {
       method: "PATCH",
       body: { title: title.trim(), targetDate, ...(dateChanged && reason.trim() ? { reason: reason.trim() } : {}) },
@@ -40,10 +40,12 @@ function MilestoneDetail({ m, onChanged }: { m: RoadmapMilestone; onChanged: () 
           <label htmlFor={`ms-d-${m.id}`}>Target date</label>
           <input id={`ms-d-${m.id}`} type="date" value={date} onChange={(e) => setDate(e.target.value)} />
         </div>
-        <div className="field" style={{ flex: "2 1 220px" }}>
-          <label htmlFor={`ms-r-${m.id}`}>Why the date changed (optional)</label>
-          <input id={`ms-r-${m.id}`} maxLength={240} value={reason} onChange={(e) => setReason(e.target.value)} />
-        </div>
+        {dateChanged && (
+          <div className="field" style={{ flex: "2 1 220px" }}>
+            <label htmlFor={`ms-r-${m.id}`}>Reason for changing the target date (optional)</label>
+            <input id={`ms-r-${m.id}`} maxLength={240} value={reason} onChange={(e) => setReason(e.target.value)} />
+          </div>
+        )}
         <button className="btn" type="submit">
           Save
         </button>
