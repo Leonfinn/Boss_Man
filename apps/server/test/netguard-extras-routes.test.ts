@@ -1,6 +1,9 @@
 // BOS-3267: Settings → Extra addresses for a company, end to end on the server: the owner adds and removes, the company's
 // allow list the launcher is sent carries it (with the private mark), nobody else can write, and a company package carries none.
 import { randomBytes } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,7 +11,9 @@ import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { activity, companies, companyNetworkExtras, mcpServers, projects } from "../src/db/schema.js";
+import { activity, agents, companies, companyNetworkExtras, mcpServers, projects } from "../src/db/schema.js";
+import { issueRunToken } from "../src/mcp.js";
+import { GUARD_REFUSAL_RULE } from "@boss-man/shared";
 import { record } from "../src/services/activity.js";
 import { exportCompany } from "../src/services/company-export.js";
 import { readPackage } from "../src/services/company-import.js";
@@ -33,6 +38,7 @@ type Call = { method: string; path: string; body: { allow?: string[]; private?: 
 /** A stand-in launcher that remembers the calls it got. `down` makes every call fail like a launcher that is not running. */
 function fakeLauncher() {
   const calls: Call[] = [];
+  let guardAllow: string[] = [];
   let down = false;
   /** When set, the next allow-list send is "slow on the wire": it reaches the launcher (is recorded) only when this opens. */
   let gate: Promise<void> | undefined;
@@ -49,7 +55,7 @@ function fakeLauncher() {
     calls.push({ method, path: url.pathname, body: init?.body ? JSON.parse(String(init.body)) : undefined });
     if (down) throw new Error("connect ECONNREFUSED");
     const json = (status: number, b: unknown) => new Response(JSON.stringify(b), { status, headers: { "content-type": "application/json" } });
-    if (method === "GET" && url.pathname === "/netguard") return json(200, { mode: "auto", allow: [] });
+    if (method === "GET" && url.pathname === "/netguard") return json(200, { mode: "auto", allow: guardAllow });
     if (method === "GET" && url.pathname === "/runners") return json(200, []);
     if (method === "PUT") return json(200, { slug: url.pathname.split("/")[2], id: "abc" });
     return json(404, { error: "unknown" });
@@ -61,7 +67,7 @@ function fakeLauncher() {
     const started = new Promise<void>((r) => (sawGated = r));
     return { started, release: open };
   };
-  return { fetch, calls, setDown: (v: boolean) => (down = v), holdNextAllow };
+  return { fetch, calls, setDown: (v: boolean) => (down = v), setGuardAllow: (v: string[]) => (guardAllow = v), holdNextAllow };
 }
 
 /** A made-up DNS: names not in the table do not exist. */
@@ -100,6 +106,38 @@ const allowPuts = (c: { fake: { calls: Call[] } }, slug: string) => c.fake.calls
 // Every test opens its own database and builds the whole app (the first one in a worker also loads it cold: 3 s on a quiet machine, more on a busy one).
 // The package's vitest config allows 30 s for that; a run started from the repo root doesn't read it and would cut the first test at vitest's 5 s default, so the limit is stated here.
 describe("extra addresses for a company (BOS-3267)", { timeout: 30_000 }, () => {
+  it("gives each worker the same scoped addresses sent to its runner, with and without extras (BOS-4523)", async () => {
+    const c = (ctx = await setup());
+    c.fake.setGuardAllow(["192.168.10.1:22"]);
+    await c.db.insert(mcpServers).values({ companyId: c.homelab, name: "Tools", url: "https://tools.example.lan:8443/mcp?key=made-up", transport: "http", allowPrivate: true });
+    await c.db.insert(projects).values({ companyId: c.homelab, name: "Repo", repoUrl: "https://git.example.lan/group/repo.git", allowPrivate: true });
+    await c.req("POST", `/api/companies/${c.homelab}/netguard-extras`, { address: "192.168.1.50:8443", note: "Example API" });
+    await c.launcher.syncAllow(c.homelab);
+    await c.launcher.syncAllow(c.other);
+    await c.app.listen({ host: "127.0.0.1", port: 0 });
+    const base = `http://127.0.0.1:${(c.app.server.address() as { port: number }).port}/mcp`;
+    const read = async (companyId: string) => {
+      const [worker] = await c.db.insert(agents).values({ companyId, name: `Worker ${companyId}`, role: "worker", agentKind: "claude" } as never).returning();
+      const token = await issueRunToken(c.db, { companyId, agentId: worker!.id, runId: randomUUID() });
+      const client = new Client({ name: "test", version: "0" });
+      await client.connect(new StreamableHTTPClientTransport(new URL(base), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
+      try {
+        const result = await client.callTool({ name: "network_guard_addresses", arguments: {} }) as { isError?: boolean; content: Array<{ text: string }> };
+        expect(result.isError).not.toBe(true);
+        return JSON.parse(result.content[0]!.text) as { serverWide: string[]; company: { allow: string[]; private: string[]; automatic: string[]; extras: string[] }; rule: string };
+      } finally { await client.close(); }
+    };
+    const a = await read(c.homelab);
+    const b = await read(c.other);
+    expect(a.serverWide).toEqual(["192.168.10.1:22"]);
+    expect(a.company).toEqual({ ...allowPuts(c, "home-lab-co").at(-1)!.body, automatic: ["tools.example.lan:8443", "git.example.lan:443"], extras: ["192.168.1.50:8443"] });
+    expect(b.company).toEqual({ ...allowPuts(c, "other-co").at(-1)!.body, automatic: [], extras: [] });
+    expect(b.serverWide).toEqual(a.serverWide);
+    expect(a.rule).toContain(GUARD_REFUSAL_RULE.slice(2));
+    expect(a.rule).toContain("Any other private address is refused at once");
+    expect(JSON.stringify(a)).not.toContain("/mcp?key=");
+    expect(JSON.stringify(b)).not.toContain("192.168.1.50");
+  });
   it("adds one for one company: the list sent to the launcher has it, with the private mark, and the other company's does not", async () => {
     const c = (ctx = await setup());
     const r = await c.req("POST", `/api/companies/${c.homelab}/netguard-extras`, { address: "192.168.1.50:8443", note: "TrueNAS API" });
