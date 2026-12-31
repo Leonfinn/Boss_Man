@@ -38,12 +38,6 @@ If you run the phone notifications or public portal add-on, stop it first: run t
    docker ps -aq --filter label=com.docker.compose.project=boss-man | xargs -r docker rm -f -v
    ```
 
-The database's daily backup container carries the install label only in newer releases. One made by an older compose file has no label, and while it exists Docker will not remove the `backups` and `db-secret` volumes. This second command catches it, by the project label Compose puts on every container it starts (it finds only this project's, so another install is left alone):
-
-```sh Run in the folder with images.env
-docker ps -aq --filter label=com.docker.compose.project=boss-man | xargs -r docker rm -f
-```
-
 2. Remove this install's runners, then its network guards, found by the install label:
 
    ```sh Run in the folder with images.env
@@ -77,12 +71,6 @@ docker ps -aq --filter label=com.docker.compose.project=boss-man | xargs -r dock
    ```sh Run in the folder with images.env
    docker network ls -q --filter label=com.docker.compose.project=boss-man | xargs -r docker network rm
    ```
-
-Compose removes its four private networks (`launcher`, `updater`, `egress` and `front`) and its default one with it, but only when this command can read the compose file and `images.env` of the install. If it could not (the files were deleted first, or you used another project name), remove the project's networks by the project label Compose put on them. A command that finds nothing prints nothing:
-
-```sh Run in the folder with images.env
-docker network ls -q --filter label=com.docker.compose.project=boss-man | xargs -r docker network rm
-```
 
 4. Remove the storage that holds Claude Code. The second command catches one an older install made without the label:
 
