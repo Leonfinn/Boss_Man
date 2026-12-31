@@ -92,7 +92,7 @@ describe("milestone history on the Roadmap (BOS-4925)", () => {
     expect(group.querySelector("[data-testid='rm-done-history']")?.textContent).toContain(`The milestone became Done on ${s(day(-7))} (estimated).`);
   });
 
-  it("marks only the latest scope as estimated, and caps the inline added list", async () => {
+  it("marks only the latest scope as estimated, points to the expanded list and shows every addition once", async () => {
     const added = Array.from({ length: 8 }, (_, i) => ({ id: `t${i}`, ref: `BOS-${i + 1}`, title: `Ticket ${i + 1}`, points: 1 }));
     const m = ms("m1", "Launch", "on_track", {
       history: {
@@ -105,16 +105,38 @@ describe("milestone history on the Roadmap (BOS-4925)", () => {
     stub([m]);
     render(<Roadmap companies={[company]} tab="timeline" go={() => {}} />);
     const line = await screen.findByTestId("rm-added");
-    expect(line.textContent).toBe(
-      `8 tickets (8 points) added since its date was set on ${s(day(-3))}: BOS-1 (1 point), BOS-2 (1 point), BOS-3 (1 point), BOS-4 (1 point), BOS-5 (1 point), BOS-6 (1 point) and 2 more`,
-    );
+    expect(line.textContent).toBe(`8 tickets (8 points) added since its date was set on ${s(day(-3))}. Open this milestone to see the list.`);
     const row = screen.getByText("Launch").closest("li")!;
     expect(within(row).queryByTestId("rm-added-all")).toBeNull();
     fireEvent.click(within(row).getByRole("button", { expanded: false }));
+    expect(within(row).getByTestId("rm-added").textContent).toBe(`8 tickets (8 points) added since its date was set on ${s(day(-3))}.`);
     const all = within(row).getByTestId("rm-added-all");
-    expect(all.textContent).toContain(`All tickets added since its date was set on ${s(day(-3))}`);
-    expect(within(all).getByText("BOS-7 (1 point)")).toBeTruthy();
-    expect(within(all).getByText("BOS-8 (1 point)")).toBeTruthy();
+    expect(within(all).getByRole("heading").textContent).toBe("Added tickets");
+    for (let i = 1; i <= 8; i++) {
+      expect(within(all).getAllByText(`BOS-${i} (1 point)`)).toHaveLength(1);
+    }
+    expect(within(row).getByTestId("rm-added").textContent).not.toContain("BOS-1");
+  });
+
+  it("points to the expanded list after a date change when more than six tickets were added", async () => {
+    const added = Array.from({ length: 7 }, (_, i) => ({ id: `t${i}`, ref: `BOS-${i + 1}`, title: `Ticket ${i + 1}`, points: i === 6 ? 0 : 1 }));
+    const m = ms("m1", "Launch", "on_track", {
+      history: {
+        ...history,
+        dateChanges: [{ at: stamp(-5), oldDate: day(7), newDate: day(21), who: "the owner", reason: null, estimated: false }],
+        scope: { at: stamp(-5), kind: "date_change", ticketCount: 2, points: 4, estimated: false },
+        addedSince: { count: 7, points: 6, tickets: added },
+      },
+    });
+    stub([m]);
+    render(<Roadmap companies={[company]} tab="timeline" go={() => {}} />);
+    const line = await screen.findByTestId("rm-added");
+    expect(line.textContent).toBe(`7 tickets (6 points) added since its date last changed on ${s(day(-5))}. Open this milestone to see the list.`);
+    const row = screen.getByText("Launch").closest("li")!;
+    fireEvent.click(within(row).getByRole("button", { expanded: false }));
+    const all = within(row).getByTestId("rm-added-all");
+    expect(within(all).getAllByText("BOS-1 (1 point)")).toHaveLength(1);
+    expect(within(all).getAllByText("BOS-7 (no size)")).toHaveLength(1);
   });
 
   it("says the date was last changed when the scope comes from a date change, and shows a reason ending in a full stop once", async () => {

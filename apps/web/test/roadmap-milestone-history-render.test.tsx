@@ -91,6 +91,7 @@ const measure = () => {
     sideways: document.documentElement.scrollWidth > innerWidth,
     added: [...document.querySelectorAll(".rm-added")].map((e) => e.textContent ?? ""),
     addedAll: [...document.querySelectorAll(".rm-added-all li")].map((e) => e.textContent ?? ""),
+    addedHeadings: [...document.querySelectorAll(".rm-added-all h4")].map((e) => e.textContent ?? ""),
     hist: [...document.querySelectorAll(".rm-history li")].map((e) => e.textContent ?? ""),
   };
 };
@@ -114,6 +115,10 @@ describe.skipIf(!browser || !vite)("Roadmap milestone history (BOS-4925)", () =>
         await stubApi(page, api);
         await page.goto(`${vite!.resolvedUrls.local[0]}#roadmap/timeline`, { waitUntil: "networkidle" });
         await page.waitForSelector(".rm-obj", { timeout: 15_000 });
+        // Before opening, the row points to the expanded list instead of repeating six ticket references.
+        const collapsed = await page.evaluate(measure);
+        expect(collapsed.added[0]).toMatch(/^8 tickets \(25 points\) added since its date last changed on \w+ \d+ \(estimated\)\. Open this milestone to see the list\.$/);
+        expect(collapsed.added[0]).not.toContain("BOS-101");
         // Open the first milestone to show its full history.
         await page.locator(".rm-rowbtn").first().click();
         await page.waitForSelector(".rm-history", { timeout: 10_000 });
@@ -125,11 +130,20 @@ describe.skipIf(!browser || !vite)("Roadmap milestone history (BOS-4925)", () =>
         expect(got.outside, "nothing runs out of the card").toEqual([]);
         expect(overlap(got.boxes), "no history or added lines overlap").toEqual([]);
         expect(got.added[0]).toContain("added since its date last changed");
-        expect(got.added[0]).toContain("8 tickets (25 points)");
-        expect(got.added[0]).toContain("BOS-101 (8 points)");
-        expect(got.added[0]).toContain("and 2 more");
-        expect(got.addedAll).toContain("BOS-107 (3 points)");
-        expect(got.addedAll).toContain("BOS-108 (2 points)");
+        expect(got.added[0]).toBe("8 tickets (25 points) added since its date last changed on " + collapsed.added[0]!.match(/on ((?:\w+ \d+) \(estimated\))\./)![1]! + ".");
+        expect(got.added[0]).not.toContain("Open this milestone to see the list.");
+        expect(got.added[0]).not.toContain("BOS-101");
+        expect(got.addedHeadings).toEqual(["Added tickets"]);
+        expect(got.addedAll).toEqual([
+          "BOS-101 (8 points)",
+          "BOS-102 (5 points)",
+          "BOS-103 (3 points)",
+          "BOS-104 (2 points)",
+          "BOS-105 (1 point)",
+          "BOS-106 (1 point)",
+          "BOS-107 (3 points)",
+          "BOS-108 (2 points)",
+        ]);
         expect(got.added[1]).toContain("No tickets added");
         expect(got.hist.join(" ")).toContain("First target date");
         expect(got.hist.join(" ")).toContain("date moved from");

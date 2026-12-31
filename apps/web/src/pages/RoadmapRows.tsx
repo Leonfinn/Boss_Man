@@ -248,28 +248,27 @@ const addedSincePhrase = (h: NonNullable<RoadmapMilestone["history"]>): string |
 const ticketWithPoints = (t: { ref: string; points: number }) => `${t.ref} (${t.points ? countOf(t.points, "point", "points") : "no size"})`;
 
 /** BOS-4925: the tickets and points added since the milestone's date was set, so nobody works it out by hand. */
-export function addedSinceText(m: RoadmapMilestone): string | null {
+export function addedSinceText(m: RoadmapMilestone, open = false): string | null {
   const h = m.history;
   const since = h ? addedSincePhrase(h) : null;
   if (!h?.scope || !h.addedSince || !since) return null;
   if (h.addedSince.count === 0) return `No tickets added ${since}`;
-  // A backfilled milestone can have many added tickets; cap the inline list so the collapsed row stays short.
-  const shown = h.addedSince.tickets.slice(0, ADDED_TICKETS_SHOWN);
-  const more = h.addedSince.count - shown.length;
-  const list = shown.map(ticketWithPoints).join(", ") + (more > 0 ? ` and ${more} more` : "");
   const tickets = countOf(h.addedSince.count, "ticket", "tickets");
   const points = h.addedSince.points > 0 ? ` (${countOf(h.addedSince.points, "point", "points")})` : "";
+  // A backfilled milestone can have many added tickets; point to the expanded list rather than repeat it in the row.
+  if (h.addedSince.count > ADDED_TICKETS_SHOWN) return `${tickets}${points} added ${since}${open ? "." : ". Open this milestone to see the list."}`;
+  const list = h.addedSince.tickets.map(ticketWithPoints).join(", ");
   return `${tickets}${points} added ${since}: ${list}`;
 }
 
-/** BOS-4925: the full added list on expansion when the inline summary had to cut it, so every added ticket and its points can be read. */
+/** BOS-4925: the full added list on expansion when the summary could not show it, so every added ticket and its points can be read once. */
 export function AddedSinceAll({ m }: { m: RoadmapMilestone }) {
   const h = m.history;
   const since = h ? addedSincePhrase(h) : null;
   if (!h?.scope || !h.addedSince || !since || h.addedSince.count <= ADDED_TICKETS_SHOWN) return null;
   return (
     <div className="rm-added-all" data-testid="rm-added-all">
-      <h4>All tickets added {since}</h4>
+      <h4>Added tickets</h4>
       <ul>
         {h.addedSince.tickets.map((t) => (
           <li key={t.id}>{ticketWithPoints(t)}</li>
@@ -437,9 +436,9 @@ export function MilestoneRows({ ms, range, now, selected, onSelect, detail, onCh
                     </p>
                   )}
                   {/* BOS-4925: the tickets and points added since the date was set, shown for every open milestone. */}
-                  {addedSinceText(m) && (
+                  {addedSinceText(m, isOpen) && (
                     <p className="rm-added" data-testid="rm-added">
-                      {addedSinceText(m)}
+                      {addedSinceText(m, isOpen)}
                     </p>
                   )}
                   <MilestoneRiskSwitch m={m} onChanged={onChanged} />{/* BOS-2581 */}
