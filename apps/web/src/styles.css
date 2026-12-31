@@ -834,8 +834,8 @@ code { font-family: var(--mono); font-size: 0.92em; }
 .rm-plan-label { font-weight: 600; }
 /* BOS-4925: what was added since the date was set, and the milestone's history in its open card. */
 .rm-added { margin: 0 10px 10px 172px; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
-.rm-history ul { margin: 0; padding: 0 0 0 18px; display: flex; flex-direction: column; gap: 3px; font-size: 13px; }
-.rm-history li { overflow-wrap: anywhere; }
+.rm-history ul, .rm-added-all ul { margin: 0; padding: 0 0 0 18px; display: flex; flex-direction: column; gap: 3px; font-size: 13px; }
+.rm-history li, .rm-added-all li { overflow-wrap: anywhere; }
 .rm-done-history { flex-basis: 100%; overflow-wrap: anywhere; }
 /* The switch is a tappable target, not a small text button (WCAG 2.2 target size). */
 .rm-risk .btn, .rm-risk-all .btn { min-height: 36px; }

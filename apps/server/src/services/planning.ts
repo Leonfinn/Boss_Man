@@ -165,8 +165,8 @@ async function milestoneFigures(db: Db, ms: MilestoneRow[], today: string) {
 }
 
 export function planningService(db: Db, deps: { release: (ticketId: string) => Promise<unknown>; unlinked: (ticketId: string) => Promise<unknown> }) {
-  async function companyOfObjective(id: string) {
-    const [o] = await db.select({ companyId: objectives.companyId }).from(objectives).where(eq(objectives.id, id));
+  async function companyOfObjective(id: string, reader: Db = db) {
+    const [o] = await reader.select({ companyId: objectives.companyId }).from(objectives).where(eq(objectives.id, id));
     if (!o) throw new WorkError(404, "No such objective.");
     return o.companyId;
   }
@@ -320,28 +320,29 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
     },
 
     async updateMilestone(id: string, patch: { title?: string; targetDate?: string | null; objectiveId?: string; horizon?: Horizon | null; ceoManagesRisk?: boolean; ceoPlan?: string | null }, meta?: { by?: MilestoneActor; reason?: string | null }) {
-      const [m] = await db.select().from(milestones).where(eq(milestones.id, id));
-      if (!m) throw new WorkError(404, "No such milestone.");
-      if (patch.objectiveId && (await companyOfObjective(patch.objectiveId)) !== (await companyOfObjective(m.objectiveId))) throw new WorkError(422, "A milestone can only move to an objective of the same company.");
-      // BOS-2627: a plan line only means something on a milestone the CEO manages while it is At risk or Late. Any plan
-      // stored while it leaves those states is cleared by the sweep (milestone-risk.ts), so the page shows none either way.
-      if (patch.ceoPlan) {
-        if (!(patch.ceoManagesRisk ?? m.ceoManagesRisk)) throw new WorkError(422, 'Only a milestone the CEO manages at risk can have a plan. Turn on "CEO manages at risk" for it first.');
-        // BOS-3953: the same live-card check as roadmap set_plan and update_ticket ceoPlan, covering the PATCH route too.
-        const planCheck = await planSaveCheck(db, await companyOfObjective(m.objectiveId), patch.ceoPlan);
-        if (planCheck.refusal) throw new WorkError(422, planCheck.refusal);
-        const planned = { ...m, ...patch };
-        // BOS-2653: the owner's Roadmap works out "today" in their browser's time zone, while this read and the sweep use
-        // UTC, so around midnight the two can be a calendar day apart and the screen can say At risk while a UTC read says
-        // On track. Accept a plan if the milestone is At risk or Late on UTC today or either side of it (which covers every
-        // time zone), so the CEO is never refused a plan the owner's own screen is asking for.
-        const now = new Date();
-        const ok = await Promise.all([0, -dayMs, dayMs].map(async (shift) => needsCeoPlan((await milestoneFigures(db, [planned], dateIn(new Date(now.getTime() + shift), "UTC")))(planned).status)));
-        if (!ok.some(Boolean)) throw new WorkError(422, "A plan is shown under the reason while the milestone is At risk or Late, and this one isn't. Record it once it is.");
-      }
-      const at = new Date();
-      // BOS-4925: the date and its history are one write: a failure in either leaves the date as it was, and a retry records it.
+      // BOS-4925: lock and read the current row inside the transaction, so overlapping edits record the real old date
+      // (A->B, then B->C) and a stale save back to A records B->A instead of erasing B silently.
       return db.transaction(async (tx) => {
+        const [m] = await tx.select().from(milestones).where(eq(milestones.id, id)).for("update");
+        if (!m) throw new WorkError(404, "No such milestone.");
+        if (patch.objectiveId && (await companyOfObjective(patch.objectiveId, tx)) !== (await companyOfObjective(m.objectiveId, tx))) throw new WorkError(422, "A milestone can only move to an objective of the same company.");
+        // BOS-2627: a plan line only means something on a milestone the CEO manages while it is At risk or Late. Any plan
+        // stored while it leaves those states is cleared by the sweep (milestone-risk.ts), so the page shows none either way.
+        if (patch.ceoPlan) {
+          if (!(patch.ceoManagesRisk ?? m.ceoManagesRisk)) throw new WorkError(422, 'Only a milestone the CEO manages at risk can have a plan. Turn on "CEO manages at risk" for it first.');
+          // BOS-3953: the same live-card check as roadmap set_plan and update_ticket ceoPlan, covering the PATCH route too.
+          const planCheck = await planSaveCheck(tx, await companyOfObjective(m.objectiveId, tx), patch.ceoPlan);
+          if (planCheck.refusal) throw new WorkError(422, planCheck.refusal);
+          const planned = { ...m, ...patch };
+          // BOS-2653: the owner's Roadmap works out "today" in their browser's time zone, while this read and the sweep use
+          // UTC, so around midnight the two can be a calendar day apart and the screen can say At risk while a UTC read says
+          // On track. Accept a plan if the milestone is At risk or Late on UTC today or either side of it (which covers every
+          // time zone), so the CEO is never refused a plan the owner's own screen is asking for.
+          const now = new Date();
+          const ok = await Promise.all([0, -dayMs, dayMs].map(async (shift) => needsCeoPlan((await milestoneFigures(tx, [planned], dateIn(new Date(now.getTime() + shift), "UTC")))(planned).status)));
+          if (!ok.some(Boolean)) throw new WorkError(422, "A plan is shown under the reason while the milestone is At risk or Late, and this one isn't. Record it once it is.");
+        }
+        const at = new Date();
         const [u] = await tx.update(milestones).set(patch).where(eq(milestones.id, id)).returning();
         // Every later date change records the old and new date, who, when and why, and its scope that day.
         if (patch.targetDate !== undefined && patch.targetDate !== m.targetDate) {

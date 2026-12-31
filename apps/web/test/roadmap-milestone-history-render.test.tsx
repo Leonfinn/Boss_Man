@@ -21,7 +21,20 @@ const history = (extra: Record<string, unknown> = {}) => ({
   doneAt: null,
   doneEstimated: false,
   scope: { at: hoursAgo(24 * 5), kind: "date_change", ticketCount: 12, points: 34, estimated: true },
-  addedSince: { count: 3, points: 16, tickets: [{ id: "t1", ref: "BOS-101", title: "A long ticket title for the added list", points: 8 }, { id: "t2", ref: "BOS-102", title: "Another ticket", points: 5 }, { id: "t3", ref: "BOS-103", title: "Third ticket", points: 3 }] },
+  addedSince: {
+    count: 8,
+    points: 25,
+    tickets: [
+      { id: "t1", ref: "BOS-101", title: "A long ticket title for the added list", points: 8 },
+      { id: "t2", ref: "BOS-102", title: "Another ticket", points: 5 },
+      { id: "t3", ref: "BOS-103", title: "Third ticket", points: 3 },
+      { id: "t4", ref: "BOS-104", title: "Fourth ticket", points: 2 },
+      { id: "t5", ref: "BOS-105", title: "Fifth ticket", points: 1 },
+      { id: "t6", ref: "BOS-106", title: "Sixth ticket", points: 1 },
+      { id: "t7", ref: "BOS-107", title: "Seventh ticket", points: 3 },
+      { id: "t8", ref: "BOS-108", title: "Eighth ticket", points: 2 },
+    ],
+  },
   ...extra,
 });
 
@@ -64,7 +77,7 @@ type Box = { name: string; text: string; x: number; y: number; w: number; h: num
 const measure = () => {
   const card = document.querySelector(".rm-obj")!.getBoundingClientRect();
   const boxes: Box[] = [];
-  for (const sel of [".rm-added", ".rm-history li", ".rm-done-history"]) {
+  for (const sel of [".rm-added", ".rm-added-all li", ".rm-history li", ".rm-done-history"]) {
     for (const el of document.querySelectorAll(sel)) {
       const r = el.getBoundingClientRect();
       if (!el.checkVisibility() || r.width === 0) continue;
@@ -77,6 +90,7 @@ const measure = () => {
     outside: boxes.filter((b) => b.x < card.left - 0.5 || b.x + b.w > card.right + 0.5).map((b) => `${b.name} "${b.text}"`),
     sideways: document.documentElement.scrollWidth > innerWidth,
     added: [...document.querySelectorAll(".rm-added")].map((e) => e.textContent ?? ""),
+    addedAll: [...document.querySelectorAll(".rm-added-all li")].map((e) => e.textContent ?? ""),
     hist: [...document.querySelectorAll(".rm-history li")].map((e) => e.textContent ?? ""),
   };
 };
@@ -111,15 +125,18 @@ describe.skipIf(!browser || !vite)("Roadmap milestone history (BOS-4925)", () =>
         expect(got.outside, "nothing runs out of the card").toEqual([]);
         expect(overlap(got.boxes), "no history or added lines overlap").toEqual([]);
         expect(got.added[0]).toContain("added since its date last changed");
-        expect(got.added[0]).toContain("3 tickets (16 points)");
+        expect(got.added[0]).toContain("8 tickets (25 points)");
         expect(got.added[0]).toContain("BOS-101 (8 points)");
+        expect(got.added[0]).toContain("and 2 more");
+        expect(got.addedAll).toContain("BOS-107 (3 points)");
+        expect(got.addedAll).toContain("BOS-108 (2 points)");
         expect(got.added[1]).toContain("No tickets added");
         expect(got.hist.join(" ")).toContain("First target date");
         expect(got.hist.join(" ")).toContain("date moved from");
         expect(got.hist.join(" ")).toContain("when its date last changed");
         expect(got.hist.join(" ")).toContain("(estimated)");
         // Every line wraps inside its own width rather than overflowing.
-        const clipped = await page.evaluate(() => [...document.querySelectorAll(".rm-added, .rm-history li, .rm-done-history")].filter((e) => e.checkVisibility() && e.scrollWidth > e.clientWidth + 1).map((e) => (e.textContent ?? "").slice(0, 40)));
+        const clipped = await page.evaluate(() => [...document.querySelectorAll(".rm-added, .rm-added-all li, .rm-history li, .rm-done-history")].filter((e) => e.checkVisibility() && e.scrollWidth > e.clientWidth + 1).map((e) => (e.textContent ?? "").slice(0, 40)));
         expect(clipped).toEqual([]);
       } finally {
         await page.close();

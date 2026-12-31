@@ -239,21 +239,44 @@ const estimated = (on: boolean) => (on ? " (estimated)" : "");
 const countOf = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 const ADDED_TICKETS_SHOWN = 6;
 
+const addedSincePhrase = (h: NonNullable<RoadmapMilestone["history"]>): string | null => {
+  if (!h.scope) return null;
+  const when = shortDay(h.scope.at);
+  const est = estimated(h.scope.estimated);
+  return h.scope.kind === "date_change" ? `since its date last changed on ${when}${est}` : `since its date was set on ${when}${est}`;
+};
+const ticketWithPoints = (t: { ref: string; points: number }) => `${t.ref} (${t.points ? countOf(t.points, "point", "points") : "no size"})`;
+
 /** BOS-4925: the tickets and points added since the milestone's date was set, so nobody works it out by hand. */
 export function addedSinceText(m: RoadmapMilestone): string | null {
   const h = m.history;
-  if (!h?.scope || !h.addedSince) return null;
-  const when = shortDay(h.scope.at);
-  const est = estimated(h.scope.estimated);
-  const since = h.scope.kind === "date_change" ? `since its date last changed on ${when}${est}` : `since its date was set on ${when}${est}`;
+  const since = h ? addedSincePhrase(h) : null;
+  if (!h?.scope || !h.addedSince || !since) return null;
   if (h.addedSince.count === 0) return `No tickets added ${since}`;
   // A backfilled milestone can have many added tickets; cap the inline list so the collapsed row stays short.
   const shown = h.addedSince.tickets.slice(0, ADDED_TICKETS_SHOWN);
   const more = h.addedSince.count - shown.length;
-  const list = shown.map((t) => `${t.ref} (${t.points ? countOf(t.points, "point", "points") : "no size"})`).join(", ") + (more > 0 ? ` and ${more} more` : "");
+  const list = shown.map(ticketWithPoints).join(", ") + (more > 0 ? ` and ${more} more` : "");
   const tickets = countOf(h.addedSince.count, "ticket", "tickets");
   const points = h.addedSince.points > 0 ? ` (${countOf(h.addedSince.points, "point", "points")})` : "";
   return `${tickets}${points} added ${since}: ${list}`;
+}
+
+/** BOS-4925: the full added list on expansion when the inline summary had to cut it, so every added ticket and its points can be read. */
+export function AddedSinceAll({ m }: { m: RoadmapMilestone }) {
+  const h = m.history;
+  const since = h ? addedSincePhrase(h) : null;
+  if (!h?.scope || !h.addedSince || !since || h.addedSince.count <= ADDED_TICKETS_SHOWN) return null;
+  return (
+    <div className="rm-added-all" data-testid="rm-added-all">
+      <h4>All tickets added {since}</h4>
+      <ul>
+        {h.addedSince.tickets.map((t) => (
+          <li key={t.id}>{ticketWithPoints(t)}</li>
+        ))}
+      </ul>
+    </div>
+  );
 }
 
 /** BOS-4925: the milestone's history as plain lines: first date, every change, the scope it had and the done day. */
@@ -422,6 +445,7 @@ export function MilestoneRows({ ms, range, now, selected, onSelect, detail, onCh
                   <MilestoneRiskSwitch m={m} onChanged={onChanged} />{/* BOS-2581 */}
                   {isOpen && (
                     <div className="rm-open">
+                      <AddedSinceAll m={m} />
                       <MilestoneHistoryDetails m={m} />
                       <h4>Progress over the last 8 weeks</h4>
                       <p className="rm-legend">

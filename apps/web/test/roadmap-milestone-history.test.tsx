@@ -108,6 +108,13 @@ describe("milestone history on the Roadmap (BOS-4925)", () => {
     expect(line.textContent).toBe(
       `8 tickets (8 points) added since its date was set on ${s(day(-3))}: BOS-1 (1 point), BOS-2 (1 point), BOS-3 (1 point), BOS-4 (1 point), BOS-5 (1 point), BOS-6 (1 point) and 2 more`,
     );
+    const row = screen.getByText("Launch").closest("li")!;
+    expect(within(row).queryByTestId("rm-added-all")).toBeNull();
+    fireEvent.click(within(row).getByRole("button", { expanded: false }));
+    const all = within(row).getByTestId("rm-added-all");
+    expect(all.textContent).toContain(`All tickets added since its date was set on ${s(day(-3))}`);
+    expect(within(all).getByText("BOS-7 (1 point)")).toBeTruthy();
+    expect(within(all).getByText("BOS-8 (1 point)")).toBeTruthy();
   });
 
   it("says the date was last changed when the scope comes from a date change, and shows a reason ending in a full stop once", async () => {

@@ -254,6 +254,58 @@ describe("milestone history and scope (BOS-4925)", () => {
     expect(moved!.targetDate).toBe(newDate);
     expect((await c.history(m.id)).filter((e) => e.kind === "date_change")).toMatchObject([{ oldDate, newDate, reason: "Needs a real install" }]);
   });
+
+  it("overlapping date edits record the real old date each time and keep both scope snapshots", async () => {
+    const c = await setup();
+    const a = daysFromToday(20);
+    const b = daysFromToday(40);
+    const d = daysFromToday(60);
+    const m = await c.milestone("Launch", a);
+    await c.ticket("Work", { milestoneId: m.id, size: 3 });
+    // Hold the first date-change transaction after its row update until the second edit has started, so it must wait
+    // for the row lock and read B rather than the stale A from before the transaction.
+    await c.db.execute(sql.raw(`create function slow_ms_move() returns trigger language plpgsql as $$ begin if new.kind = 'date_change' and new.milestone_id = '${m.id}' and new.new_date = '${b}' then perform pg_sleep(0.6); end if; return new; end $$`));
+    await c.db.execute(sql.raw("create trigger slow_ms_move before insert on milestone_history for each row execute function slow_ms_move()"));
+    const first = c.req("PATCH", `/api/milestones/${m.id}`, { targetDate: b, reason: "first move" });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const second = c.req("PATCH", `/api/milestones/${m.id}`, { targetDate: d, reason: "second move" });
+    const [r1, r2] = await Promise.all([first, second]);
+    expect([r1.statusCode, r2.statusCode]).toEqual([200, 200]);
+    await c.db.execute(sql.raw("drop trigger slow_ms_move on milestone_history"));
+    await c.db.execute(sql.raw("drop function slow_ms_move()"));
+    expect((await c.history(m.id)).filter((e) => e.kind === "date_change")).toMatchObject([
+      { oldDate: a, newDate: b, reason: "first move", actorKind: "owner", estimated: false },
+      { oldDate: b, newDate: d, reason: "second move", actorKind: "owner", estimated: false },
+    ]);
+    expect(await c.scopes(m.id)).toMatchObject([
+      { kind: "date_set", ticketCount: 0, totalPoints: 0 },
+      { kind: "date_change", ticketCount: 1, totalPoints: 3 },
+      { kind: "date_change", ticketCount: 1, totalPoints: 3 },
+    ]);
+  });
+
+  it("a stale save back to the earlier date records the change rather than erasing it", async () => {
+    const c = await setup();
+    const a = daysFromToday(20);
+    const b = daysFromToday(40);
+    const m = await c.milestone("Launch", a);
+    await c.db.execute(sql.raw(`create function slow_ms_move_back() returns trigger language plpgsql as $$ begin if new.kind = 'date_change' and new.milestone_id = '${m.id}' and new.new_date = '${b}' then perform pg_sleep(0.6); end if; return new; end $$`));
+    await c.db.execute(sql.raw("create trigger slow_ms_move_back before insert on milestone_history for each row execute function slow_ms_move_back()"));
+    const moved = c.req("PATCH", `/api/milestones/${m.id}`, { targetDate: b, reason: "moved on another screen" });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    // A screen still showing A saves A back.
+    const stale = c.req("PATCH", `/api/milestones/${m.id}`, { targetDate: a, reason: "old screen" });
+    const [r1, r2] = await Promise.all([moved, stale]);
+    expect([r1.statusCode, r2.statusCode]).toEqual([200, 200]);
+    await c.db.execute(sql.raw("drop trigger slow_ms_move_back on milestone_history"));
+    await c.db.execute(sql.raw("drop function slow_ms_move_back()"));
+    const [nowRow] = await c.db.select().from(milestones).where(eq(milestones.id, m.id));
+    expect(nowRow!.targetDate).toBe(a);
+    expect((await c.history(m.id)).filter((e) => e.kind === "date_change")).toMatchObject([
+      { oldDate: a, newDate: b, reason: "moved on another screen" },
+      { oldDate: b, newDate: a, reason: "old screen" },
+    ]);
+  });
 });
 
 describe("existing milestone history backfill (BOS-4925)", () => {
@@ -525,5 +577,111 @@ describe("existing milestone history backfill (BOS-4925)", () => {
     expect(move.at.toISOString()).toBe(answeredAt.toISOString());
     expect((await c.history(ms!.id)).some((e) => e.kind === "date_set")).toBe(false);
     expect((await c.scopes(ms!.id)).at(-1)).toMatchObject({ kind: "date_change", at: answeredAt, ticketCount: 1, totalPoints: 3, estimated: true });
+  });
+
+  it("a confirmed approval replaces the review-log estimate of the same move, using the owner's day and scope", async () => {
+    const c = await setup();
+    const firstTarget = daysFromToday(30);
+    const secondTarget = daysFromToday(50);
+    const firstReview = at(-10, 21);
+    const secondReview = at(-5, 21);
+    const answeredAt = at(-2, 12);
+    const [ms] = await c.db.insert(milestones).values({ objectiveId: c.objective.id, title: "Observed launch", targetDate: secondTarget }).returning();
+    const [t1] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 1, title: "Before first", milestoneId: ms!.id, size: 3, systemState: "in_progress", createdAt: at(-12, 9), stateChangedAt: at(-12, 9) } as never).returning();
+    const [t2] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 2, title: "Between reviews", milestoneId: ms!.id, size: 5, systemState: "in_progress", createdAt: at(-7, 9), stateChangedAt: at(-7, 9) } as never).returning();
+    const [t3] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 3, title: "Before approval", milestoneId: ms!.id, size: 2, systemState: "in_progress", createdAt: at(-3, 9), stateChangedAt: at(-3, 9) } as never).returning();
+    await c.db.insert(wikiPages).values({
+      companyId: c.company.id,
+      slug: "product/milestone-review-log",
+      title: "Milestone review log",
+      body: [
+        "# Milestone review log",
+        `### Review 2: ${reviewHeading(secondReview)}`,
+        `| Observed launch | ${dayMonth(secondTarget)} | On track |`,
+        `### Review 1: ${reviewHeading(firstReview)}`,
+        `| Observed launch | ${dayMonth(firstTarget)} | On track |`,
+      ].join("\n"),
+    });
+    await c.db.insert(decisions).values({
+      companyId: c.company.id,
+      kind: "approval",
+      question: "Move it?",
+      options: ["Approve", "Keep the old date"],
+      recommendedOption: "Approve",
+      status: "answered",
+      answer: "Approve",
+      answeredAt,
+      context: { type: "milestone_date", milestoneId: ms!.id, targetDate: secondTarget, oldTargetDate: firstTarget, milestoneTitle: "Observed launch", reason: "Needs a real install" },
+    });
+    await c.db.insert(activity).values({
+      companyId: c.company.id,
+      kind: "roadmap",
+      at: answeredAt,
+      summary: `The owner approved moving the milestone "Observed launch" from ${firstTarget} to ${secondTarget}: Needs a real install`,
+    });
+
+    await backfillMilestoneHistory(c.db);
+    const events = await c.history(ms!.id);
+    expect(events.find((e) => e.kind === "date_set")).toMatchObject({ newDate: firstTarget, estimated: true });
+    const changes = events.filter((e) => e.kind === "date_change");
+    expect(changes).toHaveLength(1);
+    expect(changes[0]).toMatchObject({ oldDate: firstTarget, newDate: secondTarget, actorKind: "owner", reason: "Needs a real install", estimated: false });
+    expect(changes[0]!.at.toISOString()).toBe(answeredAt.toISOString());
+    const scopes = await c.scopes(ms!.id);
+    expect(scopes).toHaveLength(2);
+    expect(scopes[0]).toMatchObject({ kind: "date_set", ticketCount: 1, totalPoints: 3, estimated: true });
+    // The confirmed day is the approval day, so tickets joining between the reviews and before the approval are in scope.
+    expect(scopes[1]).toMatchObject({ kind: "date_change", at: answeredAt, ticketCount: 3, totalPoints: 10, estimated: true });
+    expect((scopes[1]!.tickets as Array<{ id: string }>).map((t) => t.id).sort()).toEqual([t1!.id, t2!.id, t3!.id].sort());
+  });
+
+  it("an approval for the date the milestone already had adds no confirmed move over the review-log estimate", async () => {
+    const c = await setup();
+    const firstTarget = daysFromToday(30);
+    const secondTarget = daysFromToday(50);
+    const firstReview = at(-10, 21);
+    const secondReview = at(-5, 21);
+    const approvedAt = at(-2, 12);
+    const [ms] = await c.db.insert(milestones).values({ objectiveId: c.objective.id, title: "Already on date", targetDate: secondTarget }).returning();
+    await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 1, title: "Before first", milestoneId: ms!.id, size: 3, systemState: "in_progress", createdAt: at(-12, 9), stateChangedAt: at(-12, 9) } as never);
+    await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 2, title: "Between reviews", milestoneId: ms!.id, size: 5, systemState: "in_progress", createdAt: at(-7, 9), stateChangedAt: at(-7, 9) } as never);
+    await c.db.insert(wikiPages).values({
+      companyId: c.company.id,
+      slug: "product/milestone-review-log",
+      title: "Milestone review log",
+      body: [
+        "# Milestone review log",
+        `### Review 2: ${reviewHeading(secondReview)}`,
+        `| Already on date | ${dayMonth(secondTarget)} | On track |`,
+        `### Review 1: ${reviewHeading(firstReview)}`,
+        `| Already on date | ${dayMonth(firstTarget)} | On track |`,
+      ].join("\n"),
+    });
+    const ctx = { type: "milestone_date" as const, milestoneId: ms!.id, targetDate: secondTarget, oldTargetDate: firstTarget, milestoneTitle: "Already on date", reason: "Proposed later" };
+    await c.db.insert(decisions).values({
+      companyId: c.company.id,
+      kind: "approval",
+      question: "Move it?",
+      options: ["Approve", "Keep the old date"],
+      recommendedOption: "Approve",
+      status: "answered",
+      answer: "Approve",
+      answeredAt: approvedAt,
+      context: ctx,
+    });
+    // milestone-date.ts writes the "already its date" activity line and no history for an approval that moved nothing.
+    const svc = milestoneDateService(c.db, { wake: async () => undefined, now: () => approvedAt });
+    expect((await svc.answered(ctx, c.company.id, "Approve", { raisedByAgentId: null, question: "Move it?" })).applied).toBe(true);
+    expect(await c.history(ms!.id)).toHaveLength(0);
+
+    await backfillMilestoneHistory(c.db);
+    const changed = (await c.history(ms!.id)).filter((e) => e.kind === "date_change");
+    expect(changed).toHaveLength(1);
+    expect(changed[0]).toMatchObject({ oldDate: firstTarget, newDate: secondTarget, actorKind: "system", reason: null, estimated: true });
+    expect(changed[0]!.at.toISOString()).toBe(secondReview.toISOString());
+    expect(await c.scopes(ms!.id)).toMatchObject([
+      { kind: "date_set", ticketCount: 1, totalPoints: 3, estimated: true },
+      { kind: "date_change", at: secondReview, ticketCount: 2, totalPoints: 8, estimated: true },
+    ]);
   });
 });

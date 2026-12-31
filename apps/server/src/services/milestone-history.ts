@@ -3,9 +3,9 @@
 // in the milestone that day. From then on each ticket that joins or leaves is recorded as it happens. The day the
 // last ticket finishes, the day it was marked done is recorded. Existing milestones are filled in once from the
 // milestone review log and ticket creation times, and every such figure is marked estimated.
-import { and, asc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, like, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { agents, companies, decisions, features, milestoneHistory, milestoneMembers, milestoneScopes, milestones, objectives, settings, tickets, wikiPages } from "../db/schema.js";
+import { activity, agents, companies, decisions, features, milestoneHistory, milestoneMembers, milestoneScopes, milestones, objectives, settings, tickets, wikiPages } from "../db/schema.js";
 import { ticketsOfMilestones } from "./milestone-tickets.js";
 
 export type MilestoneActor = { kind: "owner" | "agent" | "system"; agentId?: string | null };
@@ -432,27 +432,42 @@ export function planMilestoneDateHistory(
       if (last.estimated && !event.estimated) out[out.length - 1] = event;
       return;
     }
-    if (last && last.newDate === event.newDate && !event.estimated) return;
+    if (last && last.newDate === event.newDate && !event.estimated) {
+      if (last.estimated && (last.oldDate === event.oldDate || last.oldDate === null)) out[out.length - 1] = event;
+      return;
+    }
     out.push(event);
   };
+  const decisionEvent = (item: { at: Date; oldDate: string | null; newDate: string | null; reason: string | null }): PlannedDateEvent => ({
+    kind: item.oldDate === null && item.newDate !== null ? "date_set" : "date_change",
+    at: item.at,
+    oldDate: item.oldDate === null && item.newDate !== null ? null : item.oldDate,
+    newDate: item.newDate,
+    actorKind: "owner",
+    agentId: null,
+    reason: item.reason,
+    estimated: false,
+  });
   let seen = false;
   let current: string | null = null;
   for (const item of items) {
     if (item.type === "decision") {
       if (!seen) {
         seen = true;
-        if (item.oldDate === null && item.newDate !== null) {
-          fold({ kind: "date_set", at: item.at, oldDate: null, newDate: item.newDate, actorKind: "owner", agentId: null, reason: item.reason, estimated: false });
-          current = item.newDate;
-        } else {
-          if (item.oldDate !== item.newDate) fold({ kind: "date_change", at: item.at, oldDate: item.oldDate, newDate: item.newDate, actorKind: "owner", agentId: null, reason: item.reason, estimated: false });
-          current = item.newDate;
-        }
+        if (item.oldDate === null && item.newDate !== null) fold(decisionEvent(item));
+        else if (item.oldDate !== item.newDate) fold(decisionEvent(item));
+        current = item.newDate;
         continue;
       }
-      if (item.newDate === current) continue;
-      const oldDate = item.oldDate ?? current;
-      fold({ kind: "date_change", at: item.at, oldDate, newDate: item.newDate, actorKind: "owner", agentId: null, reason: item.reason, estimated: false });
+      if (item.newDate === current) {
+        // A card for the date already current may confirm an estimated move the review log saw earlier: replace that
+        // estimate with this dated fact so its owner, time, reason and scope on the day the owner approved it stand.
+        const event = decisionEvent(item);
+        const idx = out.findIndex((e) => e.estimated && e.kind === event.kind && e.oldDate === event.oldDate && e.newDate === event.newDate);
+        if (idx >= 0) out[idx] = event;
+        continue;
+      }
+      fold(decisionEvent({ ...item, oldDate: item.oldDate ?? current }));
       current = item.newDate;
     } else {
       if (!seen) {
@@ -492,18 +507,38 @@ export async function backfillMilestoneHistory(db: Db, log: (message: string) =>
       : [];
     const reviewsByCompany = new Map<string, Array<{ at: Date; text: string }>>();
     for (const p of pages) reviewsByCompany.set(p.companyId, parseMilestoneReviewEntries(p.body));
-    // BOS-4925: confirmed owner approvals on milestone_date cards are dated facts, so recover any move they record.
+    // BOS-4925: confirmed owner approvals on milestone_date cards are dated facts, but the activity log distinguishes a
+    // move that was applied from an approval for the date it already had (milestone-date.ts writes both).
     const decisionRows = companyIds.length
       ? await db
           .select({ companyId: decisions.companyId, answer: decisions.answer, context: decisions.context, answeredAt: decisions.answeredAt })
           .from(decisions)
           .where(and(inArray(decisions.companyId, companyIds), eq(decisions.status, "answered"), isNotNull(decisions.answeredAt), sql`${decisions.context}->>'type' = 'milestone_date'`))
       : [];
+    const approvalActivity = companyIds.length
+      ? await db
+          .select({ companyId: activity.companyId, at: activity.at, summary: activity.summary })
+          .from(activity)
+          .where(and(inArray(activity.companyId, companyIds), eq(activity.kind, "roadmap"), or(like(activity.summary, 'The owner approved moving the milestone "%'), like(activity.summary, 'The owner approved %which was already its date%'))))
+      : [];
+    const approvalKind = (summary: string, ctx: { oldTargetDate?: string | null; targetDate?: string }): "applied" | "already" | null => {
+      const oldText = ctx.oldTargetDate ?? "no date";
+      if (summary.startsWith('The owner approved moving the milestone "') && summary.includes(` from ${oldText} to ${ctx.targetDate}`)) return "applied";
+      if (summary.startsWith(`The owner approved ${ctx.targetDate} for the milestone "`) && summary.includes('", which was already its date')) return "already";
+      return null;
+    };
     const decisionsByMilestone = new Map<string, Array<{ at: Date; oldDate: string | null; newDate: string | null; reason: string | null }>>();
     for (const d of decisionRows) {
       if (d.answer !== "Approve" || !d.answeredAt) continue;
       const ctx = d.context as { type?: string; milestoneId?: string; oldTargetDate?: string | null; targetDate?: string; reason?: string };
       if (ctx.type !== "milestone_date" || !ctx.milestoneId || !ctx.targetDate) continue;
+      const match = approvalActivity
+        .filter((a) => a.companyId === d.companyId && approvalKind(a.summary, ctx))
+        .sort((a, b) => Math.abs(a.at.getTime() - d.answeredAt!.getTime()) - Math.abs(b.at.getTime() - d.answeredAt!.getTime()))[0];
+      // The log line belongs to this answer when it is close in time; without one, keep the earlier assumption that an
+      // approval applied the move (older records or decisions inserted without an activity row).
+      const kind = match && Math.abs(match.at.getTime() - d.answeredAt.getTime()) <= 15 * 60_000 ? approvalKind(match.summary, ctx) : null;
+      if (kind === "already") continue;
       const list = decisionsByMilestone.get(ctx.milestoneId) ?? [];
       list.push({ at: d.answeredAt, oldDate: ctx.oldTargetDate ?? null, newDate: ctx.targetDate, reason: ctx.reason ?? null });
       decisionsByMilestone.set(ctx.milestoneId, list);
