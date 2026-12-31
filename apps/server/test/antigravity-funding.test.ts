@@ -9,6 +9,7 @@ import { parseAgyUsageText, type RunnerCommand, type RunnerEvent } from "@boss-m
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, decisions, fundingSources, notifications, quotaSamples, runners, runs, wakes } from "../src/db/schema.js";
+import { googleStoppedText } from "../src/services/google-stopped-card.js";
 import { weeklyMeters } from "../src/services/plan-share.js";
 
 const CODE ="4/0-made-up-one-time-code";
@@ -374,7 +375,7 @@ describe("a runner that isn't starting agy", () => {
     expect(made).toHaveLength(1);
     expect(made[0]).toMatchObject({ tier: "owner", status: "open" });
     expect(made[0]!.question).toContain("Your CEO, Morgan, is one of them");
-    expect(made[0]!.question).toContain("open the menu on Morgan's row and press Edit Morgan, choose an Agent other than Antigravity (Google), a Model and a Paid from account, then press Save");
+    expect(made[0]!.question).toContain("open the menu on Morgan's row and press Edit Morgan, choose an Agent other than Antigravity (Google), choose a Model, check the account shown under Paid from, then press Save");
     expect(await told(c, made[0]!.id)).toBe(1);
 
     // The owner moves the CEO: their card closes, and the next reading gives the CEO its own, for the agents still waiting.
@@ -422,6 +423,176 @@ describe("a runner that isn't starting agy", () => {
     expect(forOwner!.tier).toBe("owner");
     expect(forOwner!.question).toContain("Your CEO, Morgan, is paused");
     expect(forOwner!.question).not.toContain("is one of them");
+  });
+
+  // BOS-4653, Freddy's simulation on BOS-4616: a CEO going in and out of its usage limit gave the owner a card and a notice each time.
+  /** The CEO on a Claude account that is used up, or has room again. */
+  const claudeCeo = async (c: NonNullable<typeof ctx>) => {
+    const claude = (await c.req("POST", "/api/funding-sources", { name: "Claude Max", kind: "subscription", provider: "anthropic" })).json() as { id: string };
+    await ceoIs(c, { name: "Morgan", agentKind: "claude_code", fundingSourceId: claude.id });
+    return (usedUp: boolean) =>
+      c.db
+        .update(fundingSources)
+        .set(usedUp ? { usedUpSince: new Date(), usedUpUntil: new Date(Date.now() + 3_600_000), usedUpResetKnown: true } : { usedUpSince: null, usedUpUntil: null, usedUpResetKnown: false })
+        .where(eq(fundingSources.id, claude.id));
+  };
+  const ownerCards = async (c: NonNullable<typeof ctx>) => (await cards(c)).filter((d) => d.tier === "owner");
+  const notices = async (c: NonNullable<typeof ctx>) => {
+    let n = 0;
+    for (const d of await ownerCards(c)) n += await told(c, d.id);
+    return n;
+  };
+
+  it("one stop, the CEO in and out of its limit 15 times: one card and one notice for the owner; the next stop gives new ones", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.agentOn(g.id, "gemini-3-pro");
+    const limit = await claudeCeo(c);
+    for (let i = 0; i < 15; i++) {
+      await limit(true);
+      await stopped(c, OPEN, true);
+      expect((await ownerCards(c)).filter((d) => d.status === "open")).toHaveLength(1);
+      await limit(false);
+      await c.alerts.sweep();
+      expect((await ownerCards(c)).filter((d) => d.status === "open")).toHaveLength(0);
+      await stopped(c, OPEN, true); // the CEO's turn: it has its own card
+    }
+    expect((await cards(c)).filter((d) => d.tier === "ceo")).toHaveLength(1);
+    expect(await ownerCards(c)).toHaveLength(1);
+    expect(await notices(c)).toBe(1);
+
+    // Now it stays stuck: the same card is open again, and stays open, with nothing left of its closing.
+    await limit(true);
+    await stopped(c, OPEN, true);
+    await c.alerts.sweep();
+    await stopped(c, OPEN, true);
+    const [first] = await ownerCards(c);
+    expect(first).toMatchObject({ status: "open", answeredAt: null });
+    expect(first!.context).not.toHaveProperty("withdrawn");
+    expect(await ownerCards(c)).toHaveLength(1);
+    expect(await notices(c)).toBe(1);
+
+    // Google's tool starts again, then stops again: a new card, and the owner is told again.
+    await c.reading(true, { "gemini.weekly": 0.9 });
+    expect(await closed(c, first!.id)).toBe("withdrawn");
+    await stopped(c, OPEN, true);
+    const after = await ownerCards(c);
+    expect(after).toHaveLength(2);
+    expect(after.filter((d) => d.status === "open").map((d) => d.id)).not.toContain(first!.id);
+    expect(after.filter((d) => d.status === "open")).toHaveLength(1);
+    expect(await notices(c)).toBe(2);
+  });
+
+  it("a stop that ended while the owner's card was closed doesn't bring that card back in the next one", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.agentOn(g.id, "gemini-3-pro");
+    const limit = await claudeCeo(c);
+    await limit(true);
+    await stopped(c, OPEN, true);
+    await limit(false);
+    await c.alerts.sweep();
+    // The runner's record says the stop is over, but the server went down before it handled that.
+    await c.db.update(runners).set({ agyStopReason: null }).where(eq(runners.companyId, c.company.id));
+    await limit(true);
+    await stopped(c, OPEN, true);
+    const made = await ownerCards(c);
+    expect(made.map((d) => d.status).sort()).toEqual(["open", "withdrawn"]);
+    expect(await notices(c)).toBe(2);
+  });
+
+  it("a card the owner answered stays quiet for a day, whatever the CEO does; still stopped and stuck after that is a new card (BOS-4788)", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.agentOn(g.id, "gemini-3-pro");
+    const limit = await claudeCeo(c);
+    await limit(true);
+    await stopped(c, OPEN, true);
+    const [card] = await ownerCards(c);
+    await c.db.update(decisions).set({ status: "answered", answeredAt: new Date() }).where(eq(decisions.id, card!.id));
+    await limit(false);
+    await c.alerts.sweep();
+    await limit(true);
+    await stopped(c, OPEN, true);
+    expect((await ownerCards(c)).map((d) => d.status)).toEqual(["answered"]);
+    await c.db.update(decisions).set({ answeredAt: new Date(Date.now() - 25 * 3_600_000) }).where(eq(decisions.id, card!.id));
+    await stopped(c, OPEN, true);
+    expect((await ownerCards(c)).map((d) => d.status).sort()).toEqual(["answered", "open"]);
+  });
+
+  it("a CEO both paused and on Google: the card has the steps for both, and drops each once it is done, with no second notice", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await c.agentOn(g.id, "gemini-3-pro");
+    await ceoIs(c, { name: "Morgan", paused: true, agentKind: "antigravity", fundingSourceId: g.id, model: "gemini-3-pro" });
+    await stopped(c, OPEN, true);
+    const [card] = await ownerCards(c);
+    expect(card!.question).toContain("Your CEO, Morgan, is one of them and is paused too");
+    expect(card!.question).toContain("press Edit Morgan, choose an Agent other than Antigravity (Google)");
+    expect(card!.question).toContain("press Start on Morgan's row");
+
+    // Moved off Google, still paused. The once-a-minute sweep rewrites the card; it doesn't wait for the runner's next reading.
+    await ceoIs(c, { agentKind: "claude_code", fundingSourceId: null, model: null });
+    await c.alerts.sweep();
+    const [moved] = await ownerCards(c);
+    expect(moved).toMatchObject({ id: card!.id, status: "open" });
+    expect(moved!.question).toContain("Your CEO, Morgan, is paused");
+    expect(moved!.question).toContain("press Start on Morgan's row");
+    expect(moved!.question).not.toContain("is one of them");
+    expect(moved!.question).not.toContain("Edit Morgan");
+    expect(moved!.question).toContain("Waiting here: Agent gemini-3-pro.");
+    await stopped(c, OPEN, true);
+    expect(await ownerCards(c)).toHaveLength(1);
+    expect(await notices(c)).toBe(1);
+
+    // Started: the CEO can deal with it, so the owner's card goes.
+    await ceoIs(c, { paused: false });
+    await c.alerts.sweep();
+    expect((await ownerCards(c)).map((d) => d.status)).toEqual(["withdrawn"]);
+  });
+
+  it("the other way round: a paused CEO on Google that is started first is asked only to move", async () => {
+    const c = (ctx = await setup());
+    const g = await c.google();
+    await ceoIs(c, { name: "Morgan", paused: true, agentKind: "antigravity", fundingSourceId: g.id, model: "gemini-3-pro" });
+    await stopped(c, OPEN, true);
+    await ceoIs(c, { paused: false });
+    await c.alerts.sweep();
+    const [card] = await ownerCards(c);
+    expect(card).toMatchObject({ status: "open" });
+    expect(card!.question).toContain("press Edit Morgan");
+    expect(card!.question).not.toContain("press Start");
+    // Only the CEO is on Google, so there is nobody else to move; moved while paused again, the card has nothing left to say.
+    expect(card!.question).not.toContain("move the others");
+    await ceoIs(c, { paused: true, agentKind: "claude_code", fundingSourceId: null, model: null });
+    await c.alerts.sweep();
+    expect((await ownerCards(c)).map((d) => d.status)).toEqual(["withdrawn"]);
+  });
+
+  // The Writer's words, in full, for every state the card can be in (wiki: BOS-4653 words for the card).
+  describe("the card's words", () => {
+    const steps = "choose an Agent other than Antigravity (Google), choose a Model, check the account shown under Paid from, then press Save.";
+    const moveRobin = `To get work going again, move the CEO off Google: on the Agents page, open the menu on Robin's row and press Edit Robin, ${steps}`;
+    const moveAny = `move each waiting agent to another model`;
+    const anySteps = `on the Agents page, open the menu on the agent's row and press Edit, ${steps}`;
+    const closes = "This card closes by itself once the runner starts Google's tool again";
+    const ownerEnd = `${closes}, once no agent here is on Google, or once the CEO can work.`;
+    const causes = "its account has reached a usage limit, or was refused because of its sign-in, key or credit. So you are told instead.";
+    const robin = { name: "Robin", google: false, paused: false, cannotRun: false };
+    const onGoogle = { ...robin, google: true, cannotRun: true };
+    it.each([
+      ["the CEO and others on Google", ["Ada", "Robin"], onGoogle, `Your CEO, Robin, is one of them, so it can't deal with this and you are told instead. ${moveRobin} The CEO can then move the others. ${ownerEnd}`],
+      ["only the CEO on Google", ["Robin"], onGoogle, `Your CEO, Robin, is the one waiting, so it can't deal with this and you are told instead. ${moveRobin} ${ownerEnd}`],
+      ["the CEO on Google and paused", ["Ada", "Robin"], { ...onGoogle, paused: true }, `Your CEO, Robin, is one of them and is paused too, so it can't deal with this and you are told instead. ${moveRobin} Then, on the same page, press Start on Robin's row, since it is paused too. The CEO can then move the others. ${ownerEnd}`],
+      ["only the CEO on Google, and paused", ["Robin"], { ...onGoogle, paused: true }, `Your CEO, Robin, is the one waiting and is paused too, so it can't deal with this and you are told instead. ${moveRobin} Then, on the same page, press Start on Robin's row, since it is paused too. ${ownerEnd}`],
+      ["the CEO paused", ["Ada"], { ...robin, paused: true }, `Your CEO, Robin, is paused, so you are told instead. To let the CEO deal with it, press Start on Robin's row on the Agents page. Or ${moveAny} yourself: ${anySteps} ${ownerEnd}`],
+      ["the CEO paused and unable to run", ["Ada"], { ...robin, paused: true, cannotRun: true }, `Your CEO, Robin, is paused, and couldn't work if you started it: ${causes} If the work can't wait, ${moveAny}: ${anySteps} ${ownerEnd}`],
+      ["the CEO unable to run", ["Ada"], { ...robin, cannotRun: true }, `Your CEO, Robin, can't work right now: ${causes} If the work can't wait, ${moveAny}: ${anySteps} ${ownerEnd}`],
+      ["no CEO", ["Ada"], { ...robin, name: null }, `This company has no CEO, so you are told instead. If the work can't wait, ${moveAny}: ${anySteps} ${closes}, or once no agent here is on Google.`],
+      ["the CEO's own card", ["Ada"], null, `If their work can't wait, move them to another model. ${closes}, or once no agent here is on Google.`],
+    ])("%s", (_case, waiting, stuck, words) => {
+      expect(googleStoppedText(OPEN, waiting, stuck)).toBe(`${OPEN} Waiting here: ${waiting.join(", ")}. Signing in to Google again doesn't help. ${words}`);
+    });
   });
 
   it("no card when nobody works on the Google source, or after the owner's own Sign out", async () => {

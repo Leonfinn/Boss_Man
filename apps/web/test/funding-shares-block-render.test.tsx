@@ -522,6 +522,61 @@ describe("the Shares between companies block (BOS-4677)", () => {
   });
 });
 
+const uncovered = (companyId: string, name: string, agents: string[], canChoose = true) => ({ companyId, name, canChoose, agents: agents.map((a, i) => ({ id: `${companyId}-${i}`, name: a })) });
+
+describe("agents the shares don't cover (BOS-4727)", () => {
+  const part = () => screen.queryByTestId("shares-not-covered");
+
+  it("names one company and its agents, what it means and how to bring them in, each name a link to that agent", () => {
+    block(status({ outside: [uncovered("a", "Acme", ["Ada", "Bo"])] }));
+    const text = part()!.textContent!;
+    expect(text).toContain("Not covered by a share");
+    expect(text).toContain("Acme: Ada, Bo");
+    expect(text).toContain("An agent with no account saved runs on its company's own Claude login or API key, so shares don't count or hold its work.");
+    expect(text).toContain("If that login is this plan's, the work still uses up this plan.");
+    expect(text).toContain("open it, choose Claude Max under Paid from (it may already be showing), then press Save.");
+    expect(text).not.toContain("can't be chosen");
+    expect(screen.getByRole("link", { name: "Bo" }).getAttribute("href")).toBe("#/agents/a-1");
+  });
+
+  it("names several companies one by one and folds a long list", () => {
+    block(status({ outside: ["Acme", "Birch", "Cedar", "Dune", "Elm"].map((n, i) => uncovered(`c${i}`, n, ["Ada"])) }));
+    expect([...part()!.querySelectorAll("li")].map((li) => li.textContent)).toEqual(["Acme: Ada", "Birch: Ada", "Cedar: Ada", "Dune: Ada", "Elm: Ada"]);
+    expect(part()!.querySelectorAll("details li")).toHaveLength(2);
+    expect(part()!.textContent).toContain("2 more companies");
+  });
+
+  it("says what to do first when a company can't use the plan yet, with a link to that company's secrets", () => {
+    block(status({ outside: [uncovered("a", "Acme", ["Ada"], false), uncovered("b", "Birch", ["Bo"])] }));
+    const [acme, birch] = [...part()!.querySelectorAll("li")];
+    expect(acme!.textContent).toContain(
+      "Claude Max can't be chosen for Acme yet. To allow it, give Acme the login Claude Max uses. Acme's agents then use Claude Max in place of the Claude login they have now. Open Acme's variables. If CLAUDE_CODE_OAUTH_TOKEN is listed, press Remove beside it. Under Add choose Claude setup-token, under Value choose the saved login Claude Max uses, choose Every agent in this company, then press Save.",
+    );
+    expect(birch!.textContent).toBe("Birch: Bo");
+    expect(screen.getByRole("link", { name: "Acme's variables" }).getAttribute("href")).toBe("#/settings/a/secrets");
+  });
+
+  it("shows nothing when there are none, when no shares are set, or when the server doesn't say", () => {
+    block(status({ outside: [] }));
+    expect(part()).toBeNull();
+    cleanup();
+    block(status());
+    expect(part()).toBeNull();
+    cleanup();
+    block(status({ shares: sharesView({ total: 0, shares: [] }), outside: [] }));
+    expect(part()).toBeNull();
+  });
+
+  it("says so when it couldn't be checked, and shows the agents before the plan's first reading", () => {
+    block(status({ outside: null }));
+    expect(part()!.textContent).toContain("Boss Man couldn't check which agents the shares miss.");
+    cleanup();
+    const el = block(status({ weeklyShares: [], outside: [uncovered("a", "Acme", ["Ada"])] }))!;
+    expect(el.textContent).toContain("Waiting for this plan's first reading.");
+    expect(part()!.textContent).toContain("Acme: Ada");
+  });
+});
+
 type Page = { setContent: (html: string, opts?: { waitUntil?: "load" }) => Promise<void>; evaluate: <T>(fn: () => T) => Promise<T>; screenshot: (opts: { path: string; fullPage?: boolean }) => Promise<unknown>; close: () => Promise<void> };
 type Browser = { newPage: (opts?: { viewport?: { width: number; height: number }; deviceScaleFactor?: number; hasTouch?: boolean; isMobile?: boolean }) => Promise<Page>; close: () => Promise<void> };
 async function launch(): Promise<Browser | null> {
@@ -613,6 +668,16 @@ const states: Array<{ name: string; build: () => FundingStatus; act?: () => void
     name: "no-reading-yet",
     build: () => status({ weeklyShares: [] }),
   },
+  { name: "uncovered-one", build: () => status({ outside: [uncovered("a", "Acme", ["Ada", "Bo"])] }) },
+  { name: "uncovered-cant-choose", build: () => status({ outside: [uncovered("a", "Acme", ["Ada", "Bo"], false)] }) },
+  {
+    name: "uncovered-many",
+    build: () =>
+      status({
+        outside: ["Acme", "Birch", "AVeryLongCompanyNameWithNoSpacesInItAtAllToWrapOn", "Dune", "Elm"].map((name, i) => uncovered(`c${i}`, name, Array.from({ length: 14 }, (_, n) => `Agent ${n + 1} - Senior Web Developer`), i % 2 === 0)),
+      }),
+    act: () => document.querySelectorAll<HTMLDetailsElement>("[data-testid='shares-not-covered'] details").forEach((d) => (d.open = true)),
+  },
 ];
 
 describe.skipIf(!browser)("its layout in a real browser (BOS-4677)", () => {
@@ -648,6 +713,10 @@ describe.skipIf(!browser)("its layout in a real browser (BOS-4677)", () => {
               head,
               heading,
               change,
+              // Every line box of the "Not covered" part, so a wrapped sentence is measured line by line.
+              uncovered: [...block.querySelectorAll<HTMLElement>("[data-testid='shares-not-covered'] :is(h4, p, li, a, summary)")].flatMap((el) => [...el.getClientRects()].map((r) => ({ left: r.left, right: r.right, height: r.height, link: el.tagName === "A" }))),
+              uncoveredTop: rects("[data-testid='shares-not-covered']")[0]?.top ?? null,
+              lastRowBottom: Math.max(...rows.map((r) => r.bottom)),
               inputProblem: rects(".error").map((e) => ({ text: e.text, right: e.right })),
             };
           });
@@ -662,6 +731,15 @@ describe.skipIf(!browser)("its layout in a real browser (BOS-4677)", () => {
           for (const r of got.rows) {
             expect(r.left, where).toBeGreaterThanOrEqual(got.blockBox.left - 1);
             expect(r.right, where).toBeLessThanOrEqual(got.blockBox.right + 1);
+          }
+          if (state.name.startsWith("uncovered")) {
+            expect(got.uncovered.length, where).toBeGreaterThan(4);
+            expect(got.uncoveredTop, `${where}: the part sits under the rows`).toBeGreaterThanOrEqual(got.lastRowBottom);
+            for (const r of got.uncovered) {
+              expect(r.left, where).toBeGreaterThanOrEqual(got.blockBox.left - 1);
+              expect(r.right, where).toBeLessThanOrEqual(got.blockBox.right + 1);
+              if (r.link) expect(r.height, `${where}: a link is too short to press`).toBeGreaterThanOrEqual(20);
+            }
           }
           if (d.name === "phone-390" && got.change && got.heading && Math.abs(got.heading.top - got.change.top) < 4) {
             expect(got.change.left, `${where}: button overlaps the heading`).toBeGreaterThanOrEqual(got.heading.right - 1);

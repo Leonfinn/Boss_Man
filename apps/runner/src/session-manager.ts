@@ -11,7 +11,7 @@ import path from "node:path";
 import { Readable, Writable } from "node:stream";
 import { PROTOCOL_VERSION as ACP_PROTOCOL_VERSION, client as acpClient, methods, ndJsonStream } from "@agentclientprotocol/sdk";
 import type { McpServer, RequestPermissionRequest, RequestPermissionResponse, SessionNotification } from "@agentclientprotocol/sdk";
-import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, CHATGPT_ERRORS, CHATGPT_NOT_REMOVED, CHATGPT_PLAN_BASE_URL, CHATGPT_PLAN_ENV_NAME, CHATGPT_PLAN_PROVIDER_ID, CHATGPT_PLAN_RATE_LIMIT_PREFIX, CHATGPT_PLAN_REFUSED_PREFIX, CHATGPT_PLAN_USAGE_LIMIT_PREFIX, CHATGPT_RENEWAL_WAIT, CHATGPT_SIGNIN_NEEDED, CHATGPT_TOKEN_EXPIRED_STOP, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, cutPermissionDetail, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, workspaceGoneError, type RunnerCommand, type RunnerEvent, type RunSetupStep, type TokenCheckStatus } from "@boss-man/shared";
+import { AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, agentProcessExitedError, CHATGPT_ERRORS, CHATGPT_NOT_REMOVED, CHATGPT_PLAN_BASE_URL, CHATGPT_PLAN_ENV_NAME, CHATGPT_PLAN_PROVIDER_ID, CHATGPT_PLAN_RATE_LIMIT_PREFIX, CHATGPT_PLAN_REFUSED_PREFIX, CHATGPT_PLAN_USAGE_LIMIT_PREFIX, CHATGPT_RENEWAL_WAIT, CHATGPT_SIGNIN_NEEDED, CHATGPT_TOKEN_EXPIRED_STOP, FENCE_DENIED_PATTERN, FENCE_UNAVAILABLE_ERROR, clipField, cutPermissionDetail, infiniteLaunchModel, isDaemonOnlySecret, isInfiniteModel, parseAcpUsageCost, recordsPlanCost, redact, runFenceLevelOf, RUN_SETUP_REPEAT_MS, TOOLS_RETRY_NOTICE, TOOLS_UNREACHABLE_NOTICE, traceKindOf, TRACE_CLIP, workspaceGoneError, type RunFence, type RunnerCommand, type RunnerEvent, type RunSetupStep, type TokenCheckStatus } from "@boss-man/shared";
 import { probeModels } from "./models-probe.js";
 import { CLAUDE_API_KEY_LOGINS, codexShellPolicy, CommandEnvError, leaveToolLoginsOut, modelLoginNames, openCodeShellEnv, toolLoginNames } from "./command-env.js";
 import { ClaudeAuthTamperError, parseClaudeModelConfig, planClaudeAuth, prepareClaudeRelayLaunchEnv, startClaudeAuthRelay, type ClaudeAuthPlan, type ClaudeAuthSession, type ClaudeAuthSettings } from "./claude-auth.js";
@@ -241,7 +241,7 @@ export type SessionManagerOptions = {
    * unavailable level, such runs are refused (BOS-373), except board-tools-only ones, which start unfenced. Each run's temp folder goes under runTmpRoot
    * (default: run-tmp beside agentsRoot), outside every agent's home, so it is granted to that run alone (BOS-555).
    */
-  fence?: { level: FenceLevel; agentsRoot: string; runTmpRoot?: string; pnpmStore?: string };
+  fence?: { level: FenceLevel; /** What the start-up test found the kernel cannot do (BOS-4407); reported per run on a partial level. */ missing?: string[]; agentsRoot: string; runTmpRoot?: string; pnpmStore?: string };
   /** The folder check-all.sh's queue and results share across sessions and the merge check (checkQueueEnv). */
   coordDir?: string;
   /** Runs and stops server-queued check jobs (BOS-316). */
@@ -1009,6 +1009,9 @@ export class SetupDeadline extends Error {}
 
 /** BOS-3731: how long an atNextStep message waits for the agent's open tool calls to end before the turn is cancelled anyway. */
 export const AT_NEXT_STEP_WAIT_MS = 120_000;
+
+/** BOS-4870: the one extra prompt an owner chat run gets after a normal end_turn with no message text. */
+export const SILENT_OWNER_CHAT_PROMPT = "You ended without writing your reply to the owner. Write it now: what you found and what you changed.";
 
 /**
  * Stops an adapter and everything it started: SIGTERM, then SIGKILL after the grace to what is left. With the run's mark
@@ -2001,6 +2004,11 @@ export class SessionManager {
       if (cmd.model && !CLAUDE_ALIASES.has(cmd.model)) {
         // ACP refuses unlisted models; pinning the alias at launch works (spike S2).
         env.ANTHROPIC_DEFAULT_OPUS_MODEL = cmd.model;
+        // BOS-4668: Claude Code falls back to 32,000 max output tokens for models absent from its
+        // built-in list (e.g. claude-opus-5-6 on 2.1.316). Set 128000 unless a granted value is
+        // already set; Claude Code clamps lower-cap helpers (claude-haiku-4-5 -> 64000) and keeps
+        // the same autocompact threshold.
+        if (!env.CLAUDE_CODE_MAX_OUTPUT_TOKENS?.trim()) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = "128000";
       }
     }
     if (cmd.agentKind === "codex") {
@@ -2521,6 +2529,16 @@ export class SessionManager {
       });
       return;
     }
+    // BOS-4407 (DR-095 section 6, Jane's C4): the level this run got and its real folders, read here from the runner's own
+    // start-up test and the folders it made, before the agent starts, so nothing the agent writes (its environment, a file,
+    // its output) can reach it. A run that is not fenced says "none" whatever the runner could have done.
+    const runFence: RunFence = {
+      level: fenced === true ? runFenceLevelOf(this.opts.fence?.level) : "none",
+      missing: fenced === true && this.opts.fence?.level === "partial" ? (this.opts.fence.missing ?? ["not reported by the runner"]).slice(0, 10) : [],
+      runDir: path.resolve(cmd.cwd),
+      scratchDir: env.BOSSMAN_SCRATCH ? path.resolve(env.BOSSMAN_SCRATCH) : null,
+      tmpDir: fenced === true ? runTmp : null,
+    };
     // BOS-4044: an unfenced OpenCode run (owner chat on a runner that can't fence) reads the runner's own config folder; closed the same way.
     if (cmd.agentKind === "opencode" && !fenced) {
       const xdg = env.XDG_CONFIG_HOME || (env.HOME ? path.join(env.HOME, ".config") : null);
@@ -3489,7 +3507,7 @@ export class SessionManager {
         emit({ type: "runner.models", agentKind: cmd.agentKind, models: choices });
       }
       this.setupDone(cmd.runId);
-      emit({ type: "run.started", runId: cmd.runId, agentId: cmd.agentId, acpSessionId: session.sessionId, model, resumed: session.resumed, steering: canSteer, ...(fenced === undefined ? {} : { fenced }) });
+      emit({ type: "run.started", runId: cmd.runId, agentId: cmd.agentId, acpSessionId: session.sessionId, model, resumed: session.resumed, steering: canSteer, ...(fenced === undefined ? {} : { fenced }), fence: runFence });
 
       // A session that couldn't be reopened gets the full prompt, so it doesn't miss what the old one knew.
       const first = !session.resumed && cmd.resumeSessionId && cmd.freshPrompt ? cmd.freshPrompt : cmd.prompt;
@@ -3541,22 +3559,35 @@ export class SessionManager {
       // the agent reads a queued message. Checked again after each later turn below.
       this.workspaceGone(cmd.runId, state);
       // Messages that arrived during the turn continue the same session (R37).
-      while (state.queued.length && this.runs.has(cmd.runId)) {
-        const held = state.queued.splice(0);
-        const text = [...(state.planCut && state.lapsedPlans.size ? [PLAN_STILL_WAITING] : []), ...held].join("\n\n");
-        state.planCut = false;
+      let askedSilent = false;
+      const nextTurn = (): { text: string; held: string[] } | null => {
+        if (state.queued.length) {
+          const held = state.queued.splice(0);
+          const text = [...(state.planCut && state.lapsedPlans.size ? [PLAN_STILL_WAITING] : []), ...held].join("\n\n");
+          state.planCut = false;
+          return { text, held };
+        }
+        if (cmd.ownerChat && result.stopReason === "end_turn" && !askedSilent && !message.update()) {
+          askedSilent = true;
+          return { text: SILENT_OWNER_CHAT_PROMPT, held: [] };
+        }
+        return null;
+      };
+      while (this.runs.has(cmd.runId)) {
+        const turn = nextTurn();
+        if (!turn) break;
         if (state.leavePlan && cmd.agentKind === "claude") await setMode("default");
         state.leavePlan = false;
         // The step shown on the ticket's feed is short (the full text is in the conversation anyway),
         // but a long owner message should still be recognisable rather than cut after a couple of lines.
         // One report per message (BOS-3656): a joined one is cut, and the chat would answer a message past the cut again.
-        for (const m of held) emit({ type: "run.update", runId: cmd.runId, update: { kind: "message_delivered", text: m.slice(0, 4000), fullLength: m.length } });
+        for (const m of turn.held) emit({ type: "run.update", runId: cmd.runId, update: { kind: "message_delivered", text: m.slice(0, 4000), fullLength: m.length } });
         message.split();
         codexAdapterChunks.length = 0;
         lastCodexInfoError = null;
         promptSent = true;
         turnOpen = true;
-        result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text }] });
+        result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text: turn.text }] });
         turnEnded();
         await countTokens(result);
         await checkpoint("after a turn");

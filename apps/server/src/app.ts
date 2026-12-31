@@ -23,6 +23,7 @@ import { fittingSubscriptionForCompany, usableFundingSources } from "./services/
 import { planShareAccuracy } from "./services/plan-share.js";
 import { RUN_SOURCE_REPAIR_DONE, findMisBookedRuns, sourceCounts } from "./services/run-source-repair.js";
 import { AGENT_APPROVALS, AgentError, WIKI_MAINTAINER_HARNESS, agentsService, currentAgents, linkUnpaidDefaultAgents } from "./services/agents.js";
+import { isClaudeLoginName, linkSameLoginAgents } from "./services/unshared-agents.js";
 import { notesService } from "./services/agent-notes.js";
 import { modelsService } from "./services/models.js";
 import { modelProbeService } from "./services/model-probe.js";
@@ -92,7 +93,7 @@ import { failureRecorded, joinMainCiFailure, logFailureKey, noteCheckFailure } f
 import { isMainRerun } from "./services/main-rerun.js";
 import { mainFaultFor } from "./services/main-rot.js";
 import { alertClearing } from "./services/alert-clearing.js";
-import { ceoCanAct, googleStoppedText, stuckCeo } from "./services/google-stopped-card.js";
+import { ceoCanAct, googleAgents, googleStoppedText, ownerCardAgain, refreshOwnerCards, releaseStoppedCards, stoppedKey, stoppedOwnerKey, stuckCeo } from "./services/google-stopped-card.js";
 import { ceoStartCauseService, type CeoStartCause } from "./services/ceo-start-cause.js";
 import { closeInvalidCards } from "./services/card-validity.js";
 import { markStaleCards } from "./services/card-facts.js";
@@ -466,6 +467,14 @@ export async function buildApp(opts: AppOptions) {
   });
   // BOS-2335: the second-account card closes when GIT_CI_TOKEN is granted, not at the next merge.
   watchCiTokenGrant(secretsSvc, db);
+  // BOS-4727: agents with no account whose company login is proven to be a shared plan's own go on that plan, and come off it
+  // when that is no longer so. Run at every start (main.ts) and when a login, a subscription or its shares change. It never
+  // throws. One pass at a time: the last one always reads the logins as the last change left them.
+  let lastLink: Promise<number> = Promise.resolve(0);
+  const linkSameLogin = () => (lastLink = lastLink.then(() => linkSameLoginAgents(db, { reveal: (id) => secretsSvc.reveal(id), log: (m) => app.log.info(m) })));
+  secretsSvc.onGrantChange(({ envName }) => {
+    if (isClaudeLoginName(envName)) void linkSameLogin();
+  });
   const rules = policyRulesService(db);
   const notes = notificationsService(db, { reveal: (id) => secretsSvc.reveal(id), now: opts.now, fetch: opts.fetch, log: (m) => app.log.warn(m) });
   // BOS-3866: unprompted owner-chat messages reach the owner's phone, batched and held in quiet hours.
@@ -1164,21 +1173,24 @@ export async function buildApp(opts: AppOptions) {
     // the CEO can't act (google-stopped-card.ts): at once when agy was seen to answer other programs, otherwise at the second reading
     // in a row, since one busy moment passes by itself. None while no agent here is on Google, or after the owner's own Sign out.
     // Every reading asks again who can act: the owner is told once the CEO gets stuck, and the CEO once it is free again.
-    const stoppedKey = `google-agy-stopped:${companyId}`;
-    const stoppedOwnerKey = `google-agy-stopped-owner:${companyId}`;
+    // BOS-4653: the owner has one card per stop, opened again and reworded rather than raised again.
     if (stopped) {
+      // A stop's first reading lets go of the last stop's cards too, in case the server was down when that one ended.
+      if (!wasStopped) await releaseStoppedCards(db, companyId);
       if (ownerSignedOut || !(stopped.sure || wasStopped)) return;
-      const waiting = (await currentAgents(db, companyId)).filter((a) => a.fundingSourceId === source.id);
+      const waiting = await googleAgents(db, companyId);
       if (!waiting.length) return;
       const stuck = await stuckCeo(db, companyId, (id) => scheduler.ceoCanRun(id));
+      const question = googleStoppedText(stopped.reason, waiting.map((a) => a.name), stuck);
+      if (stuck && (await ownerCardAgain(db, companyId, question))) return;
       const raised = await alerts.raise({
         companyId,
         kind: stuck ? "google_agy_stopped_owner" : "google_agy_stopped",
         from: stuck ? "owner" : "ceo",
         ...(stuck ? { why: "Google agents are stopped and the CEO can't act on it" } : {}),
         about: waiting.map((a) => a.id),
-        question: googleStoppedText(stopped.reason, waiting.map((a) => a.name), stuck),
-        dedupeKey: stuck ? stoppedOwnerKey : stoppedKey,
+        question,
+        dedupeKey: stuck ? stoppedOwnerKey(companyId) : stoppedKey(companyId),
         clearWhen: [{ kind: "googleAgyStarts", companyId }, ...(stuck ? [{ kind: "ceoCanAct" as const, companyId }] : [])],
         context: { type: "question" },
       });
@@ -1187,8 +1199,7 @@ export async function buildApp(opts: AppOptions) {
     }
     if (wasStopped) {
       await clearing.check().then((closed) => (closed ? notes.syncDecisions() : null));
-      // An answered card keeps its key; let it go, so the next stop makes a new card.
-      await db.update(decisions).set({ dedupeKey: null }).where(and(inArray(decisions.dedupeKey, [stoppedKey, stoppedOwnerKey]), ne(decisions.status, "open")));
+      await releaseStoppedCards(db, companyId);
     }
     if (signedIn === true) {
       await clearing.check().then((closed) => (closed ? notes.syncDecisions() : null));
@@ -1629,6 +1640,8 @@ export async function buildApp(opts: AppOptions) {
     clearExpired: async () => {
       const n = await clearing.check();
       if (n) await notes.syncDecisions();
+      // BOS-4653: a card still open says what is true now, without waiting for the runner's next reading.
+      await refreshOwnerCards(db, (id) => scheduler.ceoCanRun(id)).catch((err) => app.log.error({ err }, "rewording the stopped Google agents' cards failed"));
       return n;
     },
     now: opts.now,
@@ -1806,6 +1819,9 @@ export async function buildApp(opts: AppOptions) {
   const ceoStartCauses = ceoStartCauseService(db, {
     ceoRunBlock: (companyId) => scheduler.ceoRunBlock(companyId),
     startBlock: (companyId) => setup.startBlock(companyId),
+    launcherOn: () => launch.enabled,
+    launcherStatus: (companyId) => launch.status(companyId),
+    now: opts.now,
   });
   ceoStartCauseOf = (companyId) => ceoStartCauses.forCompany(companyId);
   const startHoldDeps = () => ({ isConnected: (id: string) => runners.isConnected(id), requireProof: !!opts.requireRunnerProof, now: opts.now?.() ?? new Date() });
@@ -2773,6 +2789,8 @@ export async function buildApp(opts: AppOptions) {
       const { id } = IdParam.parse(req.params);
       const body = SecretInput.pick({ value: true, acceptUnusualFormat: true, verify: true, endsOn: true }).parse(req.body);
       const result = await secretsSvc.rotate(id, body.value, body);
+      // A plan's own login may be given to no company, so no grant change says it was replaced (BOS-4727).
+      await linkSameLogin();
       return result ?? reply.code(404).send({ error: "not_found" });
     });
 
@@ -2788,7 +2806,9 @@ export async function buildApp(opts: AppOptions) {
 
     owner.delete("/api/secrets/:id", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
-      return (await secretsSvc.remove(id)) ? reply.code(204).send() : reply.code(404).send({ error: "not_found" });
+      const removed = await secretsSvc.remove(id);
+      await linkSameLogin();
+      return removed ? reply.code(204).send() : reply.code(404).send({ error: "not_found" });
     });
 
     const GrantInput = z.object({
@@ -3067,6 +3087,7 @@ export async function buildApp(opts: AppOptions) {
         // BOS-3586: a plan connected after a company exists links its unpaid default-model agents (the built-in Wiki
         // Maintainer) straight away, without waiting for a restart. Only a subscription is linked; a key never is.
         if (row.kind === "subscription") await linkUnpaidDefaultAgents(db, undefined, (m) => app.log.info(m));
+        await linkSameLogin();
         return reply.code(201).send(row);
       }
       // Two saves at once: saveGoogle re-checks under one lock, so the second is refused here, not saved.
@@ -3140,6 +3161,7 @@ export async function buildApp(opts: AppOptions) {
         row = saved.row;
       } else row = await funding.update(id, patch);
       models.forget(id);
+      await linkSameLogin();
       return row;
     });
 
@@ -3359,7 +3381,7 @@ export async function buildApp(opts: AppOptions) {
     chatgptSigninRoutes(owner, chatgpt);
 
     // The Spend page's read (BOS-2194): routes/spend-report.ts.
-    spendReportRoutes(owner, db, { now: opts.now });
+    spendReportRoutes(owner, db, { now: opts.now, onSharesSaved: linkSameLogin });
 
     // The permission judge's agreement report (BOS-3001): routes/judge-report.ts, read-only.
     judgeReportRoutes(owner, db, { now: opts.now });
@@ -4326,5 +4348,5 @@ export async function buildApp(opts: AppOptions) {
   const briefUpkeep = () => refreshBriefs(db, { work, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "check")).GIT_TOKEN, log: (m) => app.log.warn(m) });
   /** BOS-2159: removes login rows past their expiry (they are refused already; this stops the table growing). Returns how many. */
   const sweepExpiredSessions = async () => (await db.delete(sessions).where(lte(sessions.expiresAt, new Date())).returning({ h: sessions.tokenHash })).length;
-  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, companyDelete, setupReadback, githubWatch, githubCalls, githubWrites, githubRateLimit, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, releaseResultWatch, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chatPush, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
+  return { app, webhooks, linkSameLogin, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, companyDelete, setupReadback, githubWatch, githubCalls, githubWrites, githubRateLimit, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, releaseResultWatch, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chatPush, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
 }

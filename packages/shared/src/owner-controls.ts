@@ -226,7 +226,7 @@ export const OWNER_CONTROLS = {
   Settings: [
     // "Server and runner" is the name of the last group, not a page (BOS-1492); its pages are Updates … Devices and privacy.
     "Purpose and toggles", "Delete a company",
-    "Funding", "Secrets", "Account", "Notifications", "Tools and deploys", "Reviews", "Team and CEO", "Watchdog", "Permissions",
+    "Funding", "Secrets", "Account", "Notifications", "Tools and deploys", "Reviews", "Team and CEO", "Watchdog", "Work outside tickets", "Permissions",
     "Updates", "Limits and checks", "Runner", "Email", "This server", "Devices and privacy", "Import and export",
     "Server and runner",
     "Run the setup wizard", "Clear",
@@ -288,6 +288,8 @@ export const OWNER_CONTROLS = {
   Permissions: ["Delete", "Edit", "Save", "Cancel", "Ask the CEO to draft it", "Add rule", "Make a rule", "Check", "Test", "Choose Off: run agents without the fence", "Download CSV"],
   // The Scrum Master's watchdog: its limits, its record-only rehearsal and its safety cap.
   Watchdog: ["Switch off", "Switch back on", "Switch on", "Run the test", "Download CSV"],
+  // How far each kind of work outside tickets is turned down (BOS-5041).
+  "Work outside tickets": ["Switch to …", "Turn off", "Keep as it is"],
   "Import and export": ["Check name", "Import as a new company", "Open …"],
   // BOS-3869: pick another company, type its name, delete it; Try again finishes a delete that stopped halfway; Keep this company backs out.
   "Delete a company": ["Delete", "Deleting", "Try again", "Keep this company"],
@@ -541,7 +543,7 @@ export const OWNER_MENU = [
 /** The tabs along the top of a screen (Settings.tsx TABS, Board.tsx PROJECT_TABS). */
 export const OWNER_TABS = {
   Settings: [
-    "Funding", "Secrets", "Account", "Notifications", "Tools and deploys", "Reviews", "Team and CEO", "Watchdog", "Permissions",
+    "Funding", "Secrets", "Account", "Notifications", "Tools and deploys", "Reviews", "Team and CEO", "Watchdog", "Work outside tickets", "Permissions",
     "Updates", "Limits and checks", "Runner", "Email", "This server", "Devices and privacy", "Import and export",
     "Purpose and toggles", "Delete a company",
   ],
@@ -564,6 +566,7 @@ export const OWNER_SECTIONS = {
     "What the CEO can do without asking", "Did it move the goal?", "Cleaning up temp files",
   ],
   Watchdog: ["Watchdog"],
+  "Work outside tickets": ["Always kept, whatever you set here", "Talking", "Cards and alerts", "Upkeep and reports", "Boss Man's own model calls"],
   Permissions: ["Permission rules", "Advice on permission cards", "Second opinion", "Second opinion from a model (optional)", "Agent fence", "Setting up a host", "Try a command"],
   Updates: ["Updates", "Other actions", "Now running", "Recent updates", "Updates and held starts", "Stop all work", "Server health", "What the host said"],
   "Limits and checks": ["Agents at once", "Work in hand and in progress", "Checks", "Check workers"],

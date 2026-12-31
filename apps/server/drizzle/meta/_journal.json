@@ -1940,6 +1940,13 @@
       "when": 1798563893403,
       "tag": "0295_goofy_robin_chapel",
       "breakpoints": true
+    },
+    {
+      "idx": 296,
+      "version": "7",
+      "when": 1798628612438,
+      "tag": "0296_run_fence_report",
+      "breakpoints": true
     }
   ]
 }

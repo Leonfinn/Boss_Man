@@ -1,5 +1,6 @@
-// Where the server's memory sits, sampled every few minutes (BOS-410 step 1). The live server
-// holds 10-13 GiB while its JS heap is capped near 4 GiB, so most of it is off-heap. This logs
+// Where the server's memory sits, sampled every few minutes (BOS-410 step 1). In early Nov 2026 the live server
+// held 10-13 GiB while its JS heap was capped near 4 GiB, so most of it was off-heap (fixed by BOS-410: host readings
+// of 29 Nov and 5 Dec 2026 show 0.15 to 0.55 GB, and the compose files now give it a 3g limit, BOS-4103). This logs
 // one structured "memory" line per sample (docker logs | grep '"msg":"memory"' gives a time
 // series, no DB writes) and keeps the last two hours for server_status. Pure reading: no
 // behaviour change. It runs on every process, standby included, not as leader-only background

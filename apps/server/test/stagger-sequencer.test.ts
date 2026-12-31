@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { stagger } from "./stagger-sequencer.js";
+import { HEAVY_FILES, stagger } from "./stagger-sequencer.js";
 
 describe("stagger (BOS-2220: the biggest files must not start together)", () => {
   const heavy = (s: string) => s.startsWith("H");
@@ -27,5 +27,16 @@ describe("stagger (BOS-2220: the biggest files must not start together)", () => 
 
   it("changes nothing when no file is heavy", () => {
     expect(stagger(["a", "b", "c"], heavy, 8)).toEqual(["a", "b", "c"]);
+  });
+
+  // BOS-5244: the top >100 KB server suites must not share the first round of 4 workers alongside self-deploy.test.ts.
+  it("staggers all listed heavy server suites so at most one starts in the first round of 4 workers (BOS-5244)", () => {
+    expect(HEAVY_FILES).toContain("self-deploy.test.ts");
+    expect(HEAVY_FILES).toContain("scheduler.test.ts");
+    expect(HEAVY_FILES).toContain("after-merge-check-tickets.test.ts");
+    const order = [...HEAVY_FILES, ...Array.from({ length: 40 }, (_, i) => `light-${i}.test.ts`)];
+    const out = stagger(order, (f) => HEAVY_FILES.includes(f), 8);
+    expect(out.slice(0, 4).filter((f) => HEAVY_FILES.includes(f))).toHaveLength(1);
+    expect(out[0]).toBe("self-deploy.test.ts");
   });
 });

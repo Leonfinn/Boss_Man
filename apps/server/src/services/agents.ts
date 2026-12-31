@@ -1,7 +1,7 @@
 // The Agents tab (R62): who works for each company, what they cost this month, and every change
 // to them, with what it was before so it can be undone.
 import { and, desc, eq, gte, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
-import { AGENT_TEMPLATES, CEO_TEMPLATE, DAY_NAMES, WORKING_HOURS_REASON, nextWorkingStart, workingHoursProblem, startLabel, FUNDING_PROVIDERS, HARNESSES, INFINITE_MODEL_CHOICE, isClaudeModel, isInfiniteModel, harnessLabel, harnessProviderProblem, modelFitProblem, modelProvider, providerLabel, speakerNameProblem, templateInstructions, fitsFundingSources, fittingSubscriptionFor, formatDate, type FundingFit } from "@boss-man/shared";
+import { AGENT_TEMPLATES, CEO_TEMPLATE, DAY_NAMES, WORKING_HOURS_REASON, nextWorkingStart, workingHoursProblem, startLabel, FUNDING_PROVIDERS, HARNESSES, INFINITE_MODEL_CHOICE, isClaudeModel, isInfiniteModel, harnessLabel, harnessProviderProblem, modelFitProblem, modelProvider, providerLabel, speakerNameProblem, templateInstructions, fitsFundingSources, fittingSubscriptionFor, formatDate, cleanRecommendedWhy, type FundingFit } from "@boss-man/shared";
 import { builtinSkillsForTemplate } from "./builtin-skills.js";
 import { readPurpose, togglesOf } from "./purpose.js";
 import { SCRUM_MASTER } from "./run-capabilities.js";
@@ -13,7 +13,7 @@ import { closeCardBySystem } from "./card-validity.js";
 import { cantMoveSql, isWorkingRun, readWipLimits } from "./agent-wip.js";
 import { pictureType } from "./company-import.js";
 import { shrinkPicture } from "./picture-shrink.js";
-import { MODEL_APPROVE, MODEL_EDIT, MODEL_REJECT, TEAM_HIRE, TEAM_NOT_NOW, type AgentModelConfig, type HireProposal, type TeamHire } from "./decisions.js";
+import { MODEL_APPROVE, MODEL_EDIT, MODEL_REJECT, NO_RECOMMENDATION, TEAM_HIRE, TEAM_NOT_NOW, type AgentModelConfig, type HireProposal, type TeamHire } from "./decisions.js";
 import type { ModelChoice } from "./models.js";
 import { getStandingRules, normalizeStandingRules, setStandingRules, standingRulesError, StandingRulesError } from "./standing-rules.js";
 import { coverageFromRows, type PricedCoverage } from "./cost-check.js";
@@ -141,7 +141,8 @@ const TRACKED: Array<[keyof AgentPatch, string]> = [
   ["paused", "paused"],
   ["workingHours", "working_hours"],
 ];
-const FIELD_COLUMN = Object.fromEntries(TRACKED.map(([col, field]) => [field, col])) as Record<string, keyof AgentPatch>;
+/** `funding_linked` is an account Boss Man chose itself (unshared-agents.ts, BOS-4727); undoing it is the owner's own "funding" change. */
+const FIELD_COLUMN = { ...Object.fromEntries(TRACKED.map(([col, field]) => [field, col])), funding_linked: "fundingSourceId" } as Record<string, keyof AgentPatch>;
 const OPEN = ["backlog", "ready", "in_progress", "blocked", "review"] as const;
 
 /** What the CEO may do to the team without asking the owner (R62). */
@@ -207,7 +208,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
     const live: AgentModelConfig = { harness: a.agentKind, provider: source?.provider ?? "", model: a.model ?? "", fundingSourceId: a.fundingSourceId ?? "", fundingSourceName: source?.name };
     let at = changedAt;
     if (!at) {
-      const [last] = await db.select({ at: agentChanges.createdAt }).from(agentChanges).where(and(eq(agentChanges.agentId, a.id), inArray(agentChanges.field, ["model", "funding", "kind"]))).orderBy(desc(agentChanges.createdAt)).limit(1);
+      const [last] = await db.select({ at: agentChanges.createdAt }).from(agentChanges).where(and(eq(agentChanges.agentId, a.id), inArray(agentChanges.field, ["model", "funding", "funding_linked", "kind"]))).orderBy(desc(agentChanges.createdAt)).limit(1);
       at = last?.at ?? now();
     }
     return `${a.name}'s setup was changed to ${labelConfig(live)} on ${formatDate("en-GB", at, { day: "numeric", month: "short" })}; this proposal no longer applies.`;
@@ -488,7 +489,8 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
           tier: "owner",
           question: [`The CEO wants to hire ${p.name} as ${job}.`, labelConfig(config), p.skills?.length ? `Skills: ${p.skills.join(", ")}.` : null, p.reason ? `Why: ${p.reason}` : null, instructions ? `Their instructions:\n${instructions.slice(0, 3000)}` : null, "If you want different values, choose Don't hire and ask the CEO to propose it again; you can also change them on the Agents page after hiring."].filter(Boolean).join("\n\n"),
           options: [HIRE, DONT_HIRE],
-          recommendedOption: HIRE,
+          recommendedOption: p.reason?.trim() ? HIRE : NO_RECOMMENDATION,
+          ...(p.reason?.trim() ? { recommendedWhy: cleanRecommendedWhy("the CEO asked for this; their reason is above") } : {}),
           context: { type: "hire", proposal: { ...p, ...config, model: config.model, fundingSourceId: config.fundingSourceId, harness: config.harness, provider: config.provider, instructions }, byAgentId: ceoId },
         })
         .returning({ id: decisions.id });
@@ -556,7 +558,8 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
           tier: "owner",
           question: [`The CEO wants to change ${a.name}'s model setup.`, `Current: ${labelConfig(before)}`, `Proposed: ${labelConfig(config)}`, `Thinking stays at ${a.thinking || "default"}.`, p.reason ? `Why: ${p.reason}` : null, when].filter(Boolean).join("\n\n"),
           options: [MODEL_APPROVE, MODEL_EDIT, MODEL_REJECT],
-          recommendedOption: MODEL_APPROVE,
+          recommendedOption: p.reason?.trim() ? MODEL_APPROVE : NO_RECOMMENDATION,
+          ...(p.reason?.trim() ? { recommendedWhy: cleanRecommendedWhy("the CEO asked for this; their reason is above") } : {}),
           context: { type: "model_change", agentId, before, proposed: config, derivedSource: !p.fundingSourceId || p.fundingSourceId !== config.fundingSourceId, runningRunId: running?.id ?? null, byAgentId: ceoId },
         })
         .returning({ id: decisions.id });
@@ -597,7 +600,8 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
             tier: "owner",
             question: [`The CEO wants to change ${a.name}'s instructions.`, reason ? `Why: ${reason}` : null, `New instructions:\n${instructions.slice(0, 3000)}`].filter(Boolean).join("\n\n"),
             options: [APPLY, KEEP],
-            recommendedOption: APPLY,
+            recommendedOption: reason?.trim() ? APPLY : NO_RECOMMENDATION,
+            ...(reason?.trim() ? { recommendedWhy: cleanRecommendedWhy("the CEO asked for this; their reason is above") } : {}),
             context: { type: "instructions", agentId, instructions, byAgentId: ceoId },
           })
           .returning({ id: decisions.id });
@@ -629,7 +633,8 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
             tier: "owner",
             question: [rules ? "The CEO wants to change the company's standing rules." : "The CEO wants to clear the company's standing rules.", reason ? `Why: ${reason}` : null].filter(Boolean).join("\n\n"),
             options: [APPLY, KEEP],
-            recommendedOption: APPLY,
+            recommendedOption: reason?.trim() ? APPLY : NO_RECOMMENDATION,
+            ...(reason?.trim() ? { recommendedWhy: cleanRecommendedWhy("the CEO asked for this; their reason is above") } : {}),
             context: { type: "standing_rules", text: rules, byAgentId: ceoId },
           })
           .returning({ id: decisions.id });
@@ -686,7 +691,8 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
             tier: "owner",
             question: [`The CEO wants to rename ${a.name} to ${name}.`, reason ? `Why: ${reason}` : null, `Only the display name changes: their id, tickets, runs, notes and history stay with them.`].filter(Boolean).join("\n\n"),
             options: [APPLY, KEEP],
-            recommendedOption: APPLY,
+            recommendedOption: reason?.trim() ? APPLY : NO_RECOMMENDATION,
+            ...(reason?.trim() ? { recommendedWhy: cleanRecommendedWhy("the CEO asked for this; their reason is above") } : {}),
             context: { type: "rename", agentId, newName: name, before: a.name, byAgentId: ceoId },
           })
           .returning({ id: decisions.id });
@@ -820,7 +826,10 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
           tier: "owner",
           question: [`Hire ${hires.length === 1 ? "1 agent" : `${hires.length} agents`} for ${project ? project.name : "the company"}?`, plan.covered ? `Already covered: ${plan.covered}` : null, cost, ...rows].filter(Boolean).join("\n\n"),
           options: [TEAM_HIRE, TEAM_NOT_NOW],
-          recommendedOption: TEAM_HIRE,
+          recommendedOption: hires.some((h) => h.reason?.trim()) ? TEAM_HIRE : NO_RECOMMENDATION,
+          ...(hires.some((h) => h.reason?.trim())
+            ? { recommendedWhy: cleanRecommendedWhy("the CEO asked for this; their reason is above") }
+            : {}),
           context: { type: "team_plan", projectId: project?.id ?? null, covered: plan.covered, costLine: cost, hires, byAgentId: ceoId },
         })
         .returning({ id: decisions.id });
@@ -1190,7 +1199,7 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       } else {
         const col = FIELD_COLUMN[c.field];
         if (!col) throw new AgentError(409, `A "${c.field}" change can't be undone.`);
-        if (JSON.stringify(a[col] ?? null) !== JSON.stringify(c.after ?? null)) throw new AgentError(409, `${a.name}'s ${c.field} has changed again since; edit it instead.`);
+        if (JSON.stringify(a[col] ?? null) !== JSON.stringify(c.after ?? null)) throw new AgentError(409, `${a.name}'s ${c.field === "funding_linked" ? "funding" : c.field} has changed again since; edit it instead.`);
         // Undo is the owner's own act on a change they can see in history, so it carries its own confirmation of a
         // move back onto pay-as-you-go; otherwise the update's confirm check turns it into a dead end (BOS-3335).
         await this.update(a.id, { [col]: c.before ?? null } as AgentPatch, null, { confirmFunding: true });

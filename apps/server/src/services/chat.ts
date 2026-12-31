@@ -597,18 +597,23 @@ export function chatService(
       if (r?.purpose !== "chat" || r.duty === "assistant") return;
       // Earlier text first, each its own message, so it is never joined onto the reply's first sentence.
       for (const line of split.progress) await db.insert(ownerChatMessages).values({ companyId: r.companyId, agentId: r.agentId, role: "assistant", text: line, runId });
-      // A chat reply has no tool result to come back in, so a link to a page that isn't there is
-      // named in a line under the saved reply (BOS-359); the agent's words are left as written.
-      const links = await missingPageNote(db, r.companyId, text);
-      // What the run actually changed is checked against its claims, in code (BOS-758).
-      const done = await doneInThisReply(db, runId, text, changesAtReply.get(runId));
-      // BOS-2741 (R2): a chat reply is the run's closing message, so it can't be held; the receipt check's rewrite is named under it.
-      const receipt = ownerTextReceiptRefusal(text)?.replace(/^Not sent\. /, "Boss Man check: ") ?? null;
-      // BOS-3550: a CEO's promise of later work, with no ticket made in this run or named in the reply, is noted under it (not held, same reason). BOS-4524 keeps this note for the CEO's chat only.
-      const unbacked = r.agentId && (await isCeo(r.agentId)) ? await unbackedPromise(db, { companyId: r.companyId, agentId: r.agentId, runId }, text) : null;
-      // BOS-3565: and the CEO is woken, once per run, with the promise sentence, so the ticket gets filed. The note says so only when the wake was made.
-      const woken = unbacked && r.agentId ? await wakeForUnbackedPromise(r.agentId, runId, unbacked) : false;
-      const notes = [links, done, receipt, unbacked ? (woken ? UNBACKED_PROMISE_CHAT_NOTE_WOKEN : UNBACKED_PROMISE_CHAT_NOTE) : null].filter(Boolean);
+      let notes: string[] = [];
+      try {
+        // A chat reply has no tool result to come back in, so a link to a page that isn't there is
+        // named in a line under the saved reply (BOS-359); the agent's words are left as written.
+        const links = await missingPageNote(db, r.companyId, text);
+        // What the run actually changed is checked against its claims, in code (BOS-758).
+        const done = await doneInThisReply(db, runId, text, changesAtReply.get(runId));
+        // BOS-2741 (R2): a chat reply is the run's closing message, so it can't be held; the receipt check's rewrite is named under it.
+        const receipt = ownerTextReceiptRefusal(text)?.replace(/^Not sent\. /, "Boss Man check: ") ?? null;
+        // BOS-3550: a CEO's promise of later work, with no ticket made in this run or named in the reply, is noted under it (not held, same reason). BOS-4524 keeps this note for the CEO's chat only.
+        const unbacked = r.agentId && (await isCeo(r.agentId)) ? await unbackedPromise(db, { companyId: r.companyId, agentId: r.agentId, runId }, text) : null;
+        // BOS-3565: and the CEO is woken, once per run, with the promise sentence, so the ticket gets filed. The note says so only when the wake was made.
+        const woken = unbacked && r.agentId ? await wakeForUnbackedPromise(r.agentId, runId, unbacked) : false;
+        notes = [links, done, receipt, unbacked ? (woken ? UNBACKED_PROMISE_CHAT_NOTE_WOKEN : UNBACKED_PROMISE_CHAT_NOTE) : null].filter((n): n is string => !!n);
+      } catch {
+        notes = [];
+      }
       const saved = notes.length ? `${text}\n\n${notes.join("\n\n")}` : text;
       // The Thinking trace so far is saved with the reply (BOS-1368), so a reload shows it; a reply
       // with no steps saves nothing, so it shows no trace. Taken before the insert can fail, so its
