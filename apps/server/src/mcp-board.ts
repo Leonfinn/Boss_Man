@@ -43,7 +43,8 @@ export function registerRoadmap(server: McpServer, db: Db, work: Services["work"
       if (action === "list") {
         const tree = await work.objectivesTree(scope.companyId);
         // BOS-2627: the same status and plan the owner's Roadmap shows, so the CEO can see which managed milestones need a plan.
-        const road = await planning.roadmap(dateIn(new Date(), "UTC"));
+        // Match objectivesTree so closing an objective keeps its milestones' history visible.
+        const road = await planning.roadmap(dateIn(new Date(), "UTC"), { includeClosed: true });
         const read = new Map(road.flatMap((c) => c.objectives.flatMap((o) => o.milestones.map((m) => [m.id, m] as const))));
         return text(
           JSON.stringify(

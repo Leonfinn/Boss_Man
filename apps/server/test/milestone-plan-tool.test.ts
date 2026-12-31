@@ -78,6 +78,48 @@ describe("the CEO's plan for a milestone (BOS-2627)", () => {
     await c.close();
   });
 
+  it.each(["done", "dropped"])("keeps completed milestone history when the objective is %s", async (status) => {
+    const [left] = await ctx.db.select().from(ticketsTable).where(eq(ticketsTable.systemState, "in_progress"));
+    expect((await ctx.req("POST", `/api/tickets/${left!.id}/state`, { state: "done" })).statusCode).toBe(200);
+    expect((await ctx.req("PATCH", `/api/objectives/${ctx.objective.id}`, { status })).statusCode).toBe(200);
+    const page = (await ctx.req("GET", "/api/roadmap?closed=1")).json()[0].objectives[0].milestones[0];
+    expect(page).toMatchObject({ id: ctx.milestone.id, status: "done", history: { firstTargetDate: ctx.targetDate, doneAt: expect.any(String) } });
+    const c = await agent();
+    try {
+      const list = JSON.parse(textOf(await c.callTool({ name: "roadmap", arguments: { action: "list" } })));
+      expect(list[0].milestones[0]).toMatchObject({ id: page.id, status: "done", history: { ...page.history, addedSince: null } });
+    } finally {
+      await c.close();
+    }
+  });
+
+  it("counts a ticket under its feature only after clearing its direct link to a hidden milestone", async () => {
+    const o = (await ctx.req("POST", `/api/companies/${ctx.company.id}/objectives`, { title: "Next release", priority: 2 })).json();
+    const m = (await ctx.req("POST", `/api/objectives/${o.id}/milestones`, { title: "Search" })).json();
+    const feature = (await ctx.req("POST", `/api/companies/${ctx.company.id}/features`, { title: "Search box", milestoneId: m.id })).json();
+    const ticket = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, {
+      title: "Search ranking", featureId: feature.id, milestoneId: ctx.milestone.id, size: 3,
+    })).json();
+    expect((await ctx.req("PATCH", `/api/milestones/${m.id}`, { targetDate: daysFromToday(30) })).statusCode).toBe(200);
+    expect((await ctx.req("PATCH", `/api/objectives/${ctx.objective.id}`, { status: "done" })).statusCode).toBe(200);
+    const c = await agent();
+    const check = async (addedSince: object) => {
+      const list = JSON.parse(textOf(await c.callTool({ name: "roadmap", arguments: { action: "list" } })));
+      const page = async (query: string) => (await ctx.req("GET", "/api/roadmap" + query)).json()[0].objectives;
+      for (const rows of [await page(""), await page("?closed=1"), list]) {
+        const row = rows.find((r: { id: string }) => r.id === o.id).milestones[0];
+        expect(row).toMatchObject({ id: m.id, history: { scope: { ticketCount: 0, points: 0 }, addedSince } });
+      }
+    };
+    try {
+      await check({ count: 0, points: 0, tickets: [] });
+      expect((await ctx.req("PATCH", `/api/tickets/${ticket.id}`, { milestoneId: null })).statusCode).toBe(200);
+      await check({ count: 1, points: 3, tickets: [{ id: ticket.id, points: 3 }] });
+    } finally {
+      await c.close();
+    }
+  });
+
   it.each(["PATCH", "approval"])("keeps both changes when replacing a cleared legacy target via %s", async (via) => {
     const oldDate = daysFromToday(10);
     const targetDate = daysFromToday(20);

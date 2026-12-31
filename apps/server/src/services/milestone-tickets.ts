@@ -2,7 +2,7 @@
 // ticket of its features. The roadmap's counts, status, forecast and burn-up, the milestone's ticket list and the
 // CSV (built from those counts in the browser) all read through this, so one milestone never shows two answers.
 // A ticket that names a milestone itself counts there, even when its feature sits under another one.
-import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { agents, companies, features, tickets } from "../db/schema.js";
 
@@ -62,11 +62,17 @@ export async function ticketsOfMilestones(db: Db, milestoneIds: string[], opts: 
     .from(tickets)
     .innerJoin(companies, eq(companies.id, tickets.companyId))
     .leftJoin(agents, eq(agents.id, tickets.assigneeAgentId))
-    .where(and(opts.includeCancelled ? undefined : sql`${tickets.outcome} is distinct from 'cancelled'`, or(inArray(tickets.milestoneId, milestoneIds), feats.length ? inArray(tickets.featureId, feats.map((f) => f.id)) : undefined)))
+    .where(and(
+      opts.includeCancelled ? undefined : sql`${tickets.outcome} is distinct from 'cancelled'`,
+      or(
+        inArray(tickets.milestoneId, milestoneIds),
+        and(isNull(tickets.milestoneId), inArray(tickets.featureId, feats.map((f) => f.id))),
+      ),
+    ))
     .orderBy(asc(tickets.createdAt));
   const out: MilestoneTicket[] = [];
   for (const r of rows) {
-    const msId = r.milestoneId && milestoneIds.includes(r.milestoneId) ? r.milestoneId : r.featureId ? msOfFeature.get(r.featureId) : undefined;
+    const msId = r.milestoneId ?? (r.featureId ? msOfFeature.get(r.featureId) : undefined);
     if (msId) out.push({ id: r.id, title: r.title, milestoneId: msId, state: r.state, outcome: r.outcome, assignee: r.assignee, size: r.size, createdAt: r.createdAt, changedAt: r.changedAt, ref: `${r.prefix}-${r.number}`, mergeCommit: r.mergeCommit, goLiveWait: r.goLiveWait, watchUntil: r.watchUntil, branch: r.branch, projectId: r.projectId, fixesMergeCheck: r.fixesMergeCheck, pullRequestUrl: r.pullRequestUrl, checkHoldAt: r.checkHoldAt });
   }
   return out;
