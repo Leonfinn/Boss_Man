@@ -166,7 +166,8 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
       </p>
       {grants.data?.length ? (
         <div className="table-wrap">
-          <table>
+          {/* stack-table: on a phone each row stacks as label/value lines instead of squeezing the cells (styles.css, BOS-3137/BOS-5171). */}
+          <table className="table stack-table credentials-table">
             <thead>
               <tr>
                 <th scope="col">Variable</th>
@@ -182,14 +183,14 @@ export function Credentials({ company, onChanged, title = "Credentials" }: { com
             <tbody>
               {grants.data.map((g) => (
                 <tr key={g.id}>
-                  <td className="mono">{g.envName}</td>
-                  <td>{g.secretName}</td>
-                  <td className="mono muted">{g.expiresAt ? endsOnDay(g.expiresAt) : "No end date"}</td>
-                  <td>{g.deployTargetId ? (targets.data?.find((t) => t.id === g.deployTargetId)?.name ?? "One deploy target") : "Every run"}</td>
-                  <td>
+                  <td data-label="Variable" className="mono">{g.envName}</td>
+                  <td data-label="Secret">{g.secretName}</td>
+                  <td data-label="Ends in" className="mono muted">{g.expiresAt ? endsOnDay(g.expiresAt) : "No end date"}</td>
+                  <td data-label="Used for">{g.deployTargetId ? (targets.data?.find((t) => t.id === g.deployTargetId)?.name ?? "One deploy target") : "Every run"}</td>
+                  <td data-label="Agents">
                     <GrantAgents key={g.agentIds.join()} grant={g} agents={company.agents} busy={act.busy} onSave={(ids) => setAgents(g, ids)} />
                   </td>
-                  <td>
+                  <td data-label="Actions">
                     <button type="button" className="btn small" disabled={act.busy} onClick={() => checkSaved(g)} style={{ whiteSpace: "nowrap" }} title={g.envName === CLAUDE_TOKEN_ENV ? "Runs one tiny prompt on the company's runner, using a little of the subscription allowance" : undefined}>
                       {g.envName === CLAUDE_TOKEN_ENV ? "Check with Claude" : "Check"}
                     </button>{" "}

@@ -69,6 +69,16 @@ describe("Funding: the funding-source picker (BOS-3536)", () => {
     expect(table.getByTestId("work-kinds-outside-kind-stuck_watch").textContent).toContain("220");
   });
 
+  it("links to Settings → Work outside tickets, with the always-on note", async () => {
+    stubFetchByUrl({ "/api/companies/c1/work-kinds?*": data });
+    const { render } = await import("@testing-library/react");
+    const r = render(<WorkOutsideTickets company={company} />);
+    await r.findByText("Checks and chasers on tickets");
+    const link = r.getByRole("link", { name: "Turn any of these down in Settings → Work outside tickets" });
+    expect(link.getAttribute("href")).toBe("#/settings/c1/work-outside");
+    expect(r.getByTestId("work-kinds-settings-link").textContent).toContain("(chat with you is always on)");
+  });
+
   // Rod's review of b81c79b5: the line said "Nothing spent" for re-checks and old cards, right above the table with their cost.
   it("the nothing-spent line leaves out a kind that spent on tickets, for the picked source only", async () => {
     stubFetchByUrl({ "/api/companies/c1/work-kinds?*": data });
@@ -258,6 +268,7 @@ const devices = [
   { name: "safari-1550", viewport: { width: 1550, height: 1611 }, deviceScaleFactor: 2 },
   { name: "brave-foldable-1667x724", viewport: { width: 1667, height: 724 }, deviceScaleFactor: 3, hasTouch: true },
   { name: "phone-390", viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
+  { name: "phone-380", viewport: { width: 380, height: 800 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true },
 ];
 
 describe.skipIf(!browser)("Funding: work outside tickets, by kind (BOS-3536)", () => {

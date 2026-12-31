@@ -44,7 +44,7 @@ afterAll(async () => {
 
 const textOf = (r: unknown) => ((r as { content: Array<{ text: string }> }).content[0]?.text ?? "");
 const ask = (args: Record<string, unknown>) =>
-  s.client.callTool({ name: "raise_decision", arguments: { options: ["Publish it", "Not yet"], recommended: "Publish it", triedFirst: "Checked the preview myself; only the owner can press publish", ...args } });
+  s.client.callTool({ name: "raise_decision", arguments: { options: ["Publish it", "Not yet"], recommended: "Publish it", recommendedWhy: "the preview is ready for the owner to publish", triedFirst: "Checked the preview myself; only the owner can press publish", ...args } });
 const ROLLBACK = "tested: 17 Nov, redeployed the previous build from the host's dashboard and loaded the page";
 
 describe("go-live card (R38)", () => {

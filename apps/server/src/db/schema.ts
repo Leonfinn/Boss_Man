@@ -242,7 +242,7 @@ export const agentChanges = pgTable(
     agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
     /** Who made it: null for the owner, else the agent (the CEO). */
     byAgentId: uuid("by_agent_id").references(() => agents.id, { onDelete: "set null" }),
-    /** hired, retired, rehired, name, title, instructions, model, funding, paused, or undo. */
+    /** hired, retired, rehired, name, title, instructions, model, funding, funding_linked (an account Boss Man chose itself, BOS-4727), paused, or undo. */
     field: text("field").notNull(),
     before: jsonb("before"),
     after: jsonb("after"),
@@ -2536,8 +2536,8 @@ export const wikiPages = pgTable(
     body: text("body").notNull(),
     /** The ticket the page was first written for, if any. */
     ticketId: uuid("ticket_id").references(() => tickets.id, { onDelete: "set null" }),
-    /** Owner-approved lessons for every project in the company (BOS-3462). Owner-set only, like a brief's Lessons. */
-    companyLessons: jsonb("company_lessons").$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+    /** Owner-approved lessons for every project in the company (BOS-3462), with the date each was approved (BOS-3517). Owner-set only, like a brief's Lessons. */
+    companyLessons: jsonb("company_lessons").$type<Array<string | { text: string; approvedAt: string }>>().notNull().default(sql`'[]'::jsonb`),
     /** Who last changed it: an agent, or the owner when null. */
     updatedByAgentId: uuid("updated_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
     createdAt: createdAt(),

@@ -15,7 +15,88 @@ import { addTicketDependency, WorkError } from "./ticket-links.js";
 import { overlapHold } from "./overlap-hold.js";
 import { TRIAL_STEP_BUDGET_MS, trialWithin, type TrialRunners } from "./trial-clash.js";
 import { record } from "./activity.js";
+import { openChangeRequestsOnHead } from "./review-change-requests.js";
 import { isPlanApprovalError, moveTicket, notePlanMoveRefused, planMoveRefusedIds, type PlanMoveWake } from "./ticket-moves.js";
+import { signoffFacts, type SignoffFacts } from "./signoff-facts.js";
+
+/** BOS-3855: the sign-off Why line, built from the ticket's own reviews and last quick check. */
+export function signoffWhy(f: Pick<SignoffFacts, "reviews" | "quickCheck">, opts?: { noRepo?: boolean; noReviewer?: boolean }): string {
+  const passed = f.reviews.filter((r) => r.verdict === "passed");
+  const overruled = f.reviews.filter((r) => r.verdict === "overruled");
+  const waiting = f.reviews.filter((r) => r.verdict === "waiting");
+  const kindsOf = (rows: typeof passed) => [...new Set(rows.map((r) => r.kind))];
+  const phrases: string[] = [];
+  if (passed.length) {
+    const kinds = kindsOf(passed);
+    phrases.push(`${passed.length} review${passed.length === 1 ? "" : "s"} passed${kinds.length ? ` (${kinds.join(", ")})` : ""}`);
+  }
+  if (overruled.length) {
+    const kinds = kindsOf(overruled);
+    phrases.push(`${overruled.length}${passed.length ? "" : ` review${overruled.length === 1 ? "" : "s"}`} ${overruled.length === 1 ? "was" : "were"} overruled${kinds.length ? ` (${kinds.join(", ")})` : ""}`);
+  }
+  const reviewText = phrases.join(" and ");
+  if (!opts?.noReviewer) {
+    const reviews = reviewText || "the reviewer approved it";
+    if (opts?.noRepo) return reviews;
+    if (f.quickCheck?.result === "passed") return `${reviews}${overruled.length ? "," : ""} and the quick check passed`;
+    if (f.quickCheck?.result === "failed") return `${reviews}. The last quick check failed, but the work is checked again before it merges`;
+    return `${reviews}, and the work is checked before it merges`;
+  }
+  // The "No agent can review it" card: the owner's approval settles the reviews nobody took, and an agent's open
+  // review still holds up the merge. Its question says no agent can review it, so never talk of waiting for one.
+  const ownerKinds = kindsOf(waiting.filter((r) => r.heldByOwner !== false));
+  const agentKinds = kindsOf(waiting.filter((r) => r.heldByOwner === false));
+  const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+  const join = (parts: string[]) => parts.map((p, i) => (i ? cap(p) : p)).join(". ");
+  const kindList = (kinds: string[], noun: "review" | "reviews") => `the ${kinds.join(" and ")} ${noun}`;
+  const build = (withReviews: boolean): string => {
+    const parts: string[] = [];
+    if (withReviews && reviewText) parts.push(reviewText);
+    if (ownerKinds.length) {
+      parts.push(`your approval is the only ${ownerKinds.join(" and ")} review${ownerKinds.length === 1 ? "" : "s"} it gets`);
+    } else if (!reviewText) {
+      parts.push("your approval is the only review it gets");
+    }
+    if (agentKinds.length) {
+      const single = agentKinds.length === 1;
+      parts.push(`the ${agentKinds.join(" and ")} review${single ? "" : "s"} ${single ? "isn't" : "aren't"} finished${opts.noRepo ? " yet" : ", so nothing merges yet"}`);
+      return join(parts);
+    }
+    const base = join(parts);
+    if (opts.noRepo) return base;
+    if (f.quickCheck?.result === "passed") return `${base}${base.endsWith("gets") ? "," : ""} and the quick check passed`;
+    if (f.quickCheck?.result === "failed") return `${base}. The last quick check failed, but the work is checked again before it merges`;
+    return `${base}, and the work is checked before it merges`;
+  };
+  const full = build(true);
+  if (full.length <= 160 || !reviewText) return full;
+  return build(false);
+}
+
+/**
+ * BOS-3855: rebuilds the saved Why line on a ticket's open sign-off cards when its reviews change, so a card
+ * that stays open (for example the "No agent can review it" card while an agent's review is still pending)
+ * never keeps saying a review is unfinished after it passed, or that an overruled review still waits.
+ */
+export async function refreshSignoffWhy(db: Db, ticketId: string): Promise<void> {
+  const cards = await db
+    .select({ id: decisions.id, question: decisions.question, context: decisions.context })
+    .from(decisions)
+    .where(and(eq(decisions.status, "open"), sql`${decisions.context}->>'type' = 'risk_review'`, sql`${decisions.context}->>'ticketId' = ${ticketId}`));
+  if (!cards.length) return;
+  const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
+  if (!t) return;
+  const repo = await noRepoSignoff(db, t);
+  for (const card of cards) {
+    const c = card.context as { files?: unknown; head?: unknown; noReviewer?: boolean };
+    const noReviewer = c.noReviewer === true || card.question.includes("No agent can review it");
+    const why = signoffWhy(
+      await signoffFacts(db, ticketId, typeof c.files === "number" ? c.files : null, typeof c.head === "string" ? c.head : null),
+      { noRepo: repo.noRepo, noReviewer },
+    );
+    await db.update(decisions).set({ recommendedWhy: why }).where(and(eq(decisions.id, card.id), eq(decisions.status, "open")));
+  }
+}
 
 type Ticket = typeof tickets.$inferSelect;
 export type SignedOff = { head: string; risk: string | null; at: string };
@@ -176,7 +257,7 @@ export async function signoffHistory(db: Db, ticketId: string, limit = 5): Promi
  * transaction, so a crash can't leave a card without its hold or a hold without its card. The card closes
  * itself once the ticket stops waiting on the sign-off (`signoffNotWaiting`, DR-021).
  */
-export async function raiseSignoffCard(db: Db, t: Ticket, o: { reviewer: string; reviewerAgentId: string | null; head?: string | null; /** How many files the branch changes at that head (BOS-1236); kept on the card so listing it needs no runner call. */ files?: number; earlier?: SignedOff | null; /** Why this replaces an earlier card for older code (BOS-734). */ changed?: string; /** Why the owner has to approve this one whatever its risk (BOS-1094), e.g. it changes scripts/check-all.sh. */ because?: string; /** A real conflict with a branch ahead in the merge queue (BOS-1411): one line on the card, never a hold. */ conflictsBecause?: string; /** BOS-2582: the whole question, for a ticket no agent can review (the default says a reviewer approved it). */ question?: string; /** BOS-2582: what closes the card, when it isn't "the ticket stops waiting on a sign-off". */ clearWhen?: Array<{ kind: string; [k: string]: unknown }>; /** BOS-4017: the approve/send-back words; the default promises a merge. */ options?: string[] }): Promise<string> {
+export async function raiseSignoffCard(db: Db, t: Ticket, o: { reviewer: string; reviewerAgentId: string | null; head?: string | null; /** How many files the branch changes at that head (BOS-1236); kept on the card so listing it needs no runner call. */ files?: number; earlier?: SignedOff | null; /** Why this replaces an earlier card for older code (BOS-734). */ changed?: string; /** Why the owner has to approve this one whatever its risk (BOS-1094), e.g. it changes scripts/check-all.sh. */ because?: string; /** A real conflict with a branch ahead in the merge queue (BOS-1411): one line on the card, never a hold. */ conflictsBecause?: string; /** BOS-2582: the whole question, for a ticket no agent can review (the default says a reviewer approved it). */ question?: string; /** BOS-2582: what closes the card, when it isn't "the ticket stops waiting on a sign-off". */ clearWhen?: Array<{ kind: string; [k: string]: unknown }>; /** BOS-4017: the approve/send-back words; the default promises a merge. */ options?: string[]; /** BOS-3855: the "No agent can review it" card, whose Why line must not claim a reviewer approved it. */ noReviewer?: boolean }): Promise<string> {
   const earlier = o.earlier ? `\n\nYou approved an earlier version (${o.earlier.head.slice(0, 8)}) on ${hhmm(new Date(o.earlier.at))}; the code has changed since.` : o.changed ? `\n\nThis replaces an earlier card: since then the branch changed (${o.changed}).` : "";
   const conflict = o.conflictsBecause ? `\n\n${o.conflictsBecause}` : "";
   const deferred: Array<{ id: string; companyId: string; note: string }> = [];
@@ -184,11 +265,13 @@ export async function raiseSignoffCard(db: Db, t: Ticket, o: { reviewer: string;
   // default "Merge ..." question and "Approve and merge" option become "Approve this work? ..." and "Approve". Every
   // caller that raises the card by default path (a reviewer's approval under the owner-signoff policy, a lost card the
   // sweep raises again) follows suit; one that passes its own question/options keeps them.
-  const words = o.question && o.options ? null : await noRepoSignoff(db, t);
+  const repo = await noRepoSignoff(db, t);
+  const words = o.question && o.options ? null : repo;
   const options = o.options ?? words?.options ?? [APPROVE_MERGE, "Send it back"];
   const question = o.question ?? (words && words.noRepo
     ? `${words.question(t.title)} ${o.reviewer} approved it, and it is rated ${riskOf(t.risk)} risk.${o.because ? `\n\n${o.because}` : ""}${earlier}${conflict}`
     : `Merge "${t.title}"? ${o.reviewer} approved it, and it is rated ${riskOf(t.risk)} risk.${o.because ? `\n\n${o.because}` : ""}${earlier}${conflict}`);
+  const why = signoffWhy(await signoffFacts(db, t.id, o.files ?? null, o.head ?? null), { noRepo: repo.noRepo, noReviewer: o.noReviewer });
   const id = await db.transaction(async (txn) => {
     const tx = txn as unknown as Db;
     await supersedeSignoffs(tx, t.id, { by: "system", note: "Replaced by a newer sign-off card after a new review round.", at: new Date().toISOString() }, deferred);
@@ -200,10 +283,11 @@ export async function raiseSignoffCard(db: Db, t: Ticket, o: { reviewer: string;
         question,
         options,
         recommendedOption: options[0]!,
+        recommendedWhy: why,
         raisedByAgentId: o.reviewerAgentId,
         tier: "owner",
         dedupeKey: `risk-review:${t.id}:${Date.now()}`,
-        context: { type: "risk_review", ticketId: t.id, reviewer: o.reviewer, ...(o.head ? { head: o.head, risk: riskOf(t.risk) } : {}), ...(o.files !== undefined ? { files: o.files } : {}), ...(o.conflictsBecause ? { conflictsBecause: o.conflictsBecause } : {}), clearWhen: o.clearWhen ?? [{ kind: "signoffNotWaiting", ticketId: t.id }] },
+        context: { type: "risk_review", ticketId: t.id, reviewer: o.reviewer, ...(o.head ? { head: o.head, risk: riskOf(t.risk) } : {}), ...(o.files !== undefined ? { files: o.files } : {}), ...(o.conflictsBecause ? { conflictsBecause: o.conflictsBecause } : {}), ...(o.noReviewer ? { noReviewer: true } : {}), clearWhen: o.clearWhen ?? [{ kind: "signoffNotWaiting", ticketId: t.id }] },
       })
       .returning({ id: decisions.id });
     await addTicketDependency(tx, { companyId: t.companyId, blockedTicketId: t.id, blockerDecisionId: d!.id, actor: { type: "system" } });
@@ -471,6 +555,7 @@ export async function restoreNoReviewerCard(db: Db, t: Ticket, now: Date = new D
     question: `${words.question(t.title)} No agent can review it, so it is yours to approve.${which}${why.replace(/\.\.$/, ".")} It is rated ${riskOf(t.risk)} risk. Choose "${words.approve}" to ${words.noRepo ? "finish it" : "land it"}, or "${SIGNOFF_SEND_BACK}".`,
     options: words.options,
     clearWhen: [{ kind: "noReviewerGone", ticketId: t.id }],
+    noReviewer: true,
   });
   await record(db, { companyId: t.companyId, ticketId: t.id, kind: "signoff_restored", summary: `No agent can review this ticket, so Boss Man raised a card for the owner to approve it or send it back.${settles ? ` ${settles}.` : ""}` });
   return id;
@@ -553,7 +638,13 @@ export async function findSignedOffStuck(db: Db, deps: { headOf: (ticketId: stri
   const out: Ticket[] = [];
   for (const { t } of rows) {
     if (t.planFirst && !t.planApprovedAt && refused.has(t.id)) continue;
-    if (await signedOffHeadOutsideReview(db, t, deps.headOf)) out.push(t);
+    // Read the head once and share it with the BOS-4580 check below.
+    let head: string | null | undefined;
+    const readHead = async (id: string) => (head === undefined ? (head = await deps.headOf(id).catch(() => null)) : head);
+    if (!(await signedOffHeadOutsideReview(db, t, readHead))) continue;
+    // BOS-4580: do not send an unchanged head back to review while a reviewer's request for changes on it is unanswered.
+    if (head && (await openChangeRequestsOnHead(db, t.id, head).catch(() => [])).length) continue;
+    out.push(t);
   }
   return out;
 }

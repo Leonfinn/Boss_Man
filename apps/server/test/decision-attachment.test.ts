@@ -108,7 +108,7 @@ describe("an option that promises a screenshot (BOS-2742)", () => {
   it("raise_decision refuses an option promising a screenshot that isn't flagged needsAttachment (DR-078)", async () => {
     const c = (ctx = await setup());
     const m = await c.mcp(c.worker.id);
-    const r = await m.callTool({ name: "raise_decision", arguments: { question: "Run Google's live test on the sitemap.", options: [DONE_SHOT, "It failed"], recommended: DONE_SHOT, blocksTicketId: c.ticket.id, triedFirst: "Only the owner can sign in to Search Console." } });
+    const r = await m.callTool({ name: "raise_decision", arguments: { question: "Run Google's live test on the sitemap.", options: [DONE_SHOT, "It failed"], recommended: DONE_SHOT, recommendedWhy: "the screenshot shows the live test result", blocksTicketId: c.ticket.id, triedFirst: "Only the owner can sign in to Search Console." } });
     expect(textOf(r)).toMatch(/flag this option needsAttachment/);
     expect(await c.db.select().from(decisions).where(eq(decisions.companyId, c.company.id))).toEqual([]);
   });
@@ -116,7 +116,7 @@ describe("an option that promises a screenshot (BOS-2742)", () => {
   it("raise_decision needsAttachment flags an option whatever its words, and refuses one that isn't an option", async () => {
     const c = (ctx = await setup());
     const m = await c.mcp(c.worker.id);
-    const base = { question: "Send me the error page from your phone.", options: ["Sent", "Not now"], recommended: "Sent", blocksTicketId: c.ticket.id, triedFirst: "I can't see the owner's phone; only they can." };
+    const base = { question: "Send me the error page from your phone.", options: ["Sent", "Not now"], recommended: "Sent", recommendedWhy: "the screenshot shows the error the ticket reports", blocksTicketId: c.ticket.id, triedFirst: "I can't see the owner's phone; only they can." };
     const bad = await m.callTool({ name: "raise_decision", arguments: { ...base, needsAttachment: ["Sent it"] } });
     expect(textOf(bad)).toMatch(/needsAttachment names "Sent it"/);
     await m.callTool({ name: "raise_decision", arguments: { ...base, needsAttachment: ["Sent"] } });

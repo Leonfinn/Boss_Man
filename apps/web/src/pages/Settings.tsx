@@ -16,6 +16,7 @@ import { Funding, ProjectBudgets } from "./settings/Funding";
 import { BudgetLimits, FundingCards, WorkOutsideTickets } from "./Funding";
 import { ProjectsPage, ProjectRow, ProjectBrief, ArchiveProject } from "./settings/Projects";
 import { Watchdog } from "./settings/Watchdog";
+import { WorkOutsideTicketsSettings } from "./settings/WorkOutside";
 import { CeoApprovals, CompanyPause, GoalCheck,StandingRules, Chapters, AdviceTimeout, WorkflowRetros, TicketPrefix, PermissionJudgeSetting, AutoTempCleanupSetting } from "./settings/Team";
 import { FenceSetting, SecondOpinionSetting, NudgeCap, RunTimeLimit } from "./settings/Permissions";
 import { WakeModels } from "./settings/WakeModels";
@@ -35,6 +36,7 @@ export { ToolServers, DeployTargets } from "./settings/Tools";
 export { Funding, ProjectBudgets } from "./settings/Funding";
 export { ProjectsPage, ProjectRow, ProjectBrief, ArchiveProject } from "./settings/Projects";
 export { Watchdog } from "./settings/Watchdog";
+export { WorkOutsideTicketsSettings } from "./settings/WorkOutside";
 export { GoalCheck, StandingRules, Chapters, AdviceTimeout, WorkflowRetros, TicketPrefix, PermissionJudgeSetting, AutoTempCleanupSetting } from "./settings/Team";
 export { FenceSetting, SecondOpinionSetting, NudgeCap, RunTimeLimit } from "./settings/Permissions";
 export { WorkspaceDisk, RunLimits, WipLimits, CheckQueueSetting, EmailSetting, PrivateDetails, StopAllWork, SelfDeploy, TrialLines, useNow, UpdateImpact } from "./settings/System";
@@ -82,6 +84,7 @@ export const SETTINGS_GROUPS: ReadonlyArray<{ label: string; items: readonly Set
         ],
       },
       { id: "watchdog", label: "Watchdog", hint: "When the Scrum Master steps in", help: "The Scrum Master's watchdog: who it wakes, its limits and its safety cap." },
+      { id: "work-outside", label: "Work outside tickets", hint: "Turn routine work down, and what you lose", help: "Each kind of work outside tickets (alerts, upkeep, reports) with what it cost, and whether an agent does it, Boss Man does a simpler version, or it is off." },
       {
         id: "permissions",
         label: "Permissions",
@@ -406,6 +409,7 @@ export function Settings({ companies, companyId, tab, go, onChanged, children }:
       line
     ),
     watchdog: company ? <Watchdog key={company.id} company={company} /> : line,
+    "work-outside": company ? <WorkOutsideTicketsSettings key={company.id} company={company} /> : line,
     permissions: company ? (
       <div key={company.id} style={{ display: "contents" }}>
         <div className="embedded-page">{children}</div>

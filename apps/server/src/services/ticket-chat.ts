@@ -2,7 +2,7 @@
 // hears: straight into its live run if there is one, otherwise as a new run on the ticket.
 // Agents answer with the ticket_reply tool, and each run's last message lands here too.
 import { and, desc, eq, isNull, lt, ne, or, type SQL } from "drizzle-orm";
-import { systemAuthor, untrusted } from "@boss-man/shared";
+import { isRunnerNotice, systemAuthor, untrusted } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, ownerReplies, runs, skillProposals, ticketMessages, tickets } from "../db/schema.js";
 import { RunError, type runsService } from "./runs.js";
@@ -202,6 +202,7 @@ export function ticketChatService(db: Db, deps: { runs: ReturnType<typeof runsSe
     /** A ticket run's closing message joins the conversation, so the owner sees what it said. */
     async onAgentMessage(runId: string, text: string) {
       if (!text.trim()) return;
+      if (isRunnerNotice(text)) return;
       const [r] = await db.select({ companyId: runs.companyId, ticketId: runs.ticketId, agentId: runs.agentId, purpose: runs.purpose }).from(runs).where(eq(runs.id, runId));
       if (!r?.ticketId || r.purpose === "chat") return;
       await db.insert(ticketMessages).values({ companyId: r.companyId, ticketId: r.ticketId, author: "agent", agentId: r.agentId, runId, text: text.slice(0, MAX_TEXT), delivery: "end_of_run" });

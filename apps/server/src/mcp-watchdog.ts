@@ -1,7 +1,7 @@
 // The workflow retro agent's tools and the Scrum Master's watchdog tools, moved out of mcp.ts unchanged
 // (BOS-298 step 15). Registered in the same places and order as before, so each run sees the same tools.
 import { z } from "zod";
-import { actsNext } from "@boss-man/shared";
+import { actsNext, cleanRecommendedWhy } from "@boss-man/shared";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WatchdogError } from "./services/watchdog.js";
 import { FindingsShape, ProposeShape, RetroError } from "./services/retro.js";
@@ -70,6 +70,7 @@ export function registerWatchdog(server: McpServer, watchdog: Services["watchdog
         question: z.string().min(1).max(1000).optional(),
         options: z.array(z.string().min(1).max(200)).min(2).max(6).optional(),
         recommended: z.string().optional(),
+        recommendedWhy: z.string().max(300).optional().describe("One line (at most 160 characters) saying why you recommend your answer; required with two or more options."),
         triedFirst: z.string().max(1000).optional(),
         ownerMustDo: z.boolean().optional(),
         steps: z.array(z.string().min(1).max(500)).max(12).optional(),
@@ -114,9 +115,11 @@ export function registerWatchdog(server: McpServer, watchdog: Services["watchdog
           case "escalate":
             need("ticketId");
             return done(await watchdog.escalate(companyId, agentId, runId, { ticketId: input.ticketId!, reason }));
-          case "raise_decision":
+          case "raise_decision": {
             need("ticketId", "question", "options", "recommended", "triedFirst");
-            return done(await watchdog.raiseDecision(companyId, agentId, runId, { ticketId: input.ticketId!, question: input.question!, options: input.options!, recommended: input.recommended!, triedFirst: input.triedFirst!, ownerMustDo: input.ownerMustDo, steps: input.steps, why: input.why, minutes: input.minutes, reason, stillNeeded: input.stillNeeded, proof: input.proof }));
+            if (input.options!.length >= 2 && !cleanRecommendedWhy(input.recommendedWhy)) return fail(`raise_decision: give recommendedWhy, one line saying why you recommend "${input.recommended}".`);
+            return done(await watchdog.raiseDecision(companyId, agentId, runId, { ticketId: input.ticketId!, question: input.question!, options: input.options!, recommended: input.recommended!, recommendedWhy: input.recommendedWhy, triedFirst: input.triedFirst!, ownerMustDo: input.ownerMustDo, steps: input.steps, why: input.why, minutes: input.minutes, reason, stillNeeded: input.stillNeeded, proof: input.proof }));
+          }
           case "alerts": {
             const mine = await alerts.mine(companyId, agentId);
             return text(mine.length ? JSON.stringify(mine) : "No alerts are waiting for you.");

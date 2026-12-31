@@ -68,6 +68,7 @@ export function busyText(state: string, name: string) {
   // BOS-3656: "answering: your new message has been passed to it" (the server's words for a message handed to the run that is already replying).
   if (state.startsWith("answering: ")) return `${name} is replying. ${state.slice("answering: ".length).replace(/^./, (c) => c.toUpperCase())}.`;
   if (state === "queued") return "Waiting for the runner…";
+  if (state.startsWith("waiting: waiting for ")) return `Waiting for ${state.slice("waiting: waiting for ".length)}`;
   return state.replace(/^waiting: /, "Waiting: ");
 }
 

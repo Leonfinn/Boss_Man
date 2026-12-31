@@ -4,7 +4,7 @@
 // and holds low-priority work while a subscription window is nearly used up (R33).
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
-import { isShareHeldReason, SHARE_HELD_LIKE } from "@boss-man/shared";
+import { isShareHeldReason, SHARE_HELD_LIKE, shortWhyTitle } from "@boss-man/shared";
 import { CARRY_ON_MINUTES, CHATGPT_PLAN_AUTH_FEATURE, CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT, CHATGPT_PLAN_FORBIDDEN_PORTAL, CHATGPT_PLAN_OLD_RUNNER, CHATGPT_RENEWAL_WAIT, CHATGPT_SIGNIN_NEEDED, chatgptPlanForbidsWork, countsOnMeter, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, SINGLE_DESIGN_LABEL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, CEO_SKILLS_GUIDANCE, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, SCRATCH_TICKET_CEILING_BYTES, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours, type StepDown } from "@boss-man/shared";
 import { chatgptWords } from "./chatgpt-signin.js";
 import type { ChapterLaunch } from "./chapters.js";
@@ -54,7 +54,8 @@ import { ceoNotesLines } from "./agent-notes.js";
 import { skillsForRun } from "./skills.js";
 import { readPurpose, togglesOf } from "./purpose.js";
 import { fairOrder, HELD_AGENT, HELD_ALL_COMPANIES, HELD_BACKGROUND, HELD_CHAT, HELD_COMPANY, HELD_REPLY } from "./fair-share.js";
-import { ASKED_ONCE, CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "./wake-reasons.js";
+import { ASKED_ONCE, CHECK_RESULT_REASON, HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT, NO_PLAN_REASON } from "./wake-reasons.js";
+import { RUN_CREDENTIALS, workingAccount } from "./agent-account.js";
 import { holdAtStart, mergeHeldDrop, WAITING_TO_MERGE_DROP } from "./merge-held-wakes.js";
 import { conversationLines } from "./ticket-chat.js";
 import { openReviewProposal, reviewTicketWriteRefusal } from "./skill-proposals.js";
@@ -199,6 +200,7 @@ import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
 import { serverIsGoLive } from "./go-live-wait.js";
 import { endHoldIfSame, heldBeforeReviewBy, holdStamp, isHeldBeforeReview, noteOverlapBlockerMerged, overlapHold, type HoldStamp } from "./overlap-hold.js";
+import type { ReturnHeldOutcome } from "./overlap-return.js";
 import { clearClashesOf } from "./branch-clashes.js";
 import { serverCompany } from "./server-company.js";
 import { previousRunNote } from "./run-trace.js";
@@ -431,7 +433,7 @@ export function schedulerService(
     /** The owner chat: its runs' folder and prompt. */
     chat?: { cwd(companyId: string, agentId: string): string; prompt(companyId: string, agentId: string): Promise<string>; claim(companyId: string, agentId: string, runId: string): Promise<unknown> };
     chapters?: { forLaunch(agent: typeof agents.$inferSelect, runId: string, wake: string): Promise<ChapterLaunch>; onLaunchFailed(runId: string): Promise<unknown> };
-    /** The head commit of a ticket's branch, read at launch for a stepped-down run so a commit is counted only if it moves (BOS-3726). */
+    /** The head commit of a ticket's branch: read at launch for a stepped-down run so a commit is counted only if it moves (BOS-3726), and for an unblocked wake note so it only names a change request still on that head (BOS-4580). */
     branchHead?: (ticketId: string) => Promise<string | null>;
     workspaceRoot?: string;
     /** A task of this feature started, so its status may need to follow. */
@@ -442,7 +444,7 @@ export function schedulerService(
     /** BOS-2968: records the files a ticket's branch changes (the runner diff), read by the overlap hold before reviews open. */
     recordFiles?: (ticketId: string) => Promise<unknown>;
     /** BOS-3143: a ticket whose same-file hold lifted goes back to review by itself when its branch is unchanged and merges cleanly (true: done, no wake). */
-    returnHeldToReview?: (ticketId: string, under?: HoldStamp) => Promise<boolean>;
+    returnHeldToReview?: (ticketId: string, under?: HoldStamp) => Promise<boolean | ReturnHeldOutcome>;
     now?: () => Date;
     /** The owner's quiet hours; agent wakes below high priority wait for them to end (R86). */
     quietHours?: () => Promise<QuietHours | null>;
@@ -455,6 +457,8 @@ export function schedulerService(
      * BOS-938). The server's main.ts turns this on; tests that connect a stand-in runner with no report leave it off.
      */
     requireRunnerProof?: boolean;
+    /** BOS-5187: hold wakes for an agent with no account connected until an AI plan is connected. main.ts turns it on; tests that build without an account leave it off. */
+    holdNoPlan?: boolean;
     /** Server errors; a company id files the line under that company's recent errors in server_status. */
     log?: (msg: string, companyId?: string) => void;
     /** BOS-5077: the launcher's short reason and retry state for a failed Claude Code install, if any. */
@@ -482,6 +486,8 @@ export function schedulerService(
   };
   const now = deps.now ?? (() => new Date());
   const workspaceRoot = deps.workspaceRoot ?? "/home/node/workspaces";
+  const noteHead = async (ticketId: string, known?: string | null): Promise<string | null | undefined> =>
+    typeof known === "string" ? known : deps.branchHead ? await deps.branchHead(ticketId).catch(() => null) : undefined;
   const sharesPass = shareHolds(db, limits.quotaHoldAt, (m) => deps.log?.(m));
   const workKindGate = createWorkKindGate(db, { now, log: deps.log, quietHours: deps.quietHours });
 
@@ -1858,6 +1864,8 @@ export function schedulerService(
       cwd: chat ? chat.cwd(w.companyId, w.agentId) : runFolder(workspaceRoot, agent.id, { ticketId: workTicketId, reply }),
       // A PA never gets Claude's own shell, file or web tools, however it was woken (R87).
       ...(caps.boardToolsOnly ? { boardToolsOnly: true } : {}),
+      // BOS-4870: an owner chat run whose closing text is the reply; a PA answers through pa_reply instead.
+      ...(chat && agent.duty !== "assistant" ? { ownerChat: true } : {}),
       ...(!projectInstructions ? { projectInstructions: false } : {}),
       // A ticket in a project with a repo works in its own worktree and branch (R38).
       // A plan-first ticket starts in plan mode until its plan is approved (R40). Plan mode is the assignee's: a reviewer is never put in it (BOS-371),
@@ -1922,7 +1930,8 @@ export function schedulerService(
         kind: "budget",
         question: `${named} used ${usd(status.usedMicros)} of a ${usd(status.limitMicros)} budget ${window}. Work carries on, because this limit only asks. Raise it by half, make it a hard stop, or leave it as it is?`,
         options: [RAISE_BUDGET, HARD_STOP, LEAVE_BUDGET],
-        recommendedOption: RAISE_BUDGET,
+        recommendedOption: LEAVE_BUDGET,
+        recommendedWhy: `the safe choice. The budget stays at ${usd(status.limitMicros)} and still only asks, so work and spending carry on`,
         dedupeKey: `budget-ask:${policy.id}:${status.bounds.start?.toISOString() ?? "all"}:${policy.limitMicros}`,
         context: { type: "budget_limit", policyId: policy.id },
       })
@@ -2066,7 +2075,7 @@ export function schedulerService(
         .where(
           and(
             or(eq(wakes.status, "queued"), and(eq(wakes.status, "deferred"), or(isNull(wakes.notBefore), lte(wakes.notBefore, t)), sql`not ${quotaHeldSql()}`)),
-            sql`coalesce(${wakes.statusReason}, '') <> 'agent paused'`,
+            sql`coalesce(${wakes.statusReason}, '') not in ('agent paused', ${NO_PLAN_REASON})`,
             ne(wakes.reason, CHAT_REASON),
             notInArray(wakes.reason, [...REPLY_LANE_REASONS]),
           ),
@@ -3192,6 +3201,31 @@ export function schedulerService(
         const snap = await deps.packFault?.(r.companyId).catch(() => null);
         claudePackHeld.set(r.companyId, claudePackHoldReason(snap?.fault ?? null));
       }
+      // BOS-5187: hold wakes for any agent with no account connected at all (no "Paid from" source and no usable granted
+      // credential), whatever company it belongs to and however the company was created, so a fresh install starts no
+      // run (and none fails "Authentication required") until an AI plan is connected. An agent with a linked funding
+      // source is left to chooseFunding()'s own holds (Google/ChatGPT sign-in, quota, serving-source fallback), so these
+      // never shadow them. The wake stays queued and starts by itself next pass once a plan is saved.
+      const noAccountAgents = new Set<string>();
+      if (deps.holdNoPlan) {
+        const needCompanyIds = [...new Set([...passAgents.values()].filter((a) => !a.fundingSourceId).map((a) => a.companyId))];
+        if (needCompanyIds.length) {
+          const grantRows = await db
+            .select({ companyId: secretGrants.companyId, secretId: secretGrants.secretId, envName: secretGrants.envName })
+            .from(secretGrants)
+            .where(and(inArray(secretGrants.companyId, needCompanyIds), inArray(secretGrants.envName, RUN_CREDENTIALS), isNull(secretGrants.deployTargetId)));
+          const grantsByCompany = new Map<string, { secretId: string; envName: string }[]>();
+          for (const g of grantRows) {
+            const list = grantsByCompany.get(g.companyId) ?? [];
+            list.push({ secretId: g.secretId, envName: g.envName });
+            grantsByCompany.set(g.companyId, list);
+          }
+          for (const a of passAgents.values()) {
+            if (a.fundingSourceId) continue;
+            if (!(await workingAccount(db, a.companyId, a, grantsByCompany.get(a.companyId) ?? [], { usable: [], runner: null })).ok) noAccountAgents.add(a.id);
+          }
+        }
+      }
       const changedAgents = new Set<string>();
       const changedTickets = new Set<string>();
       const ticketOf = async (id: string): Promise<PassTicket | null> => (changedTickets.has(id) ? await readPassTickets([id]) : passTickets).get(id) ?? null;
@@ -3510,6 +3544,12 @@ export function schedulerService(
           await wait(fenceWhy);
           continue;
         }
+        // BOS-5187: hold every wake (alerts, chats and work) for an agent with no account connected, until an AI plan
+        // is connected; it then starts by itself. A wake with its own step model account is left to that path.
+        if (noAccountAgents.has(w.agentId) && !stepByWake.has(w.id)) {
+          await wait(NO_PLAN_REASON);
+          continue;
+        }
         // BOS-5077: Claude Code missing holds a Claude agent's work (it would fail at the runner) with a visible reason;
         // the wake stays queued and starts by itself as soon as the runner reports a ready pack. Codex and OpenCode
         // agents are untouched. Chat and reply lanes keep their own path and still say directly that Claude is missing.
@@ -3691,6 +3731,7 @@ export function schedulerService(
                 question: `${wt.projectName} reached its monthly cap of $${(wt.monthlyCap / 1e6).toFixed(2)} ($${(spent / 1e6).toFixed(2)} spent this month). Raise the cap by half, or keep it paused until next month?`,
                 options: ["Raise the cap by half", "Keep it paused"],
                 recommendedOption: "Keep it paused",
+                recommendedWhy: `the safe choice. ${wt.projectName} stays paused until next month and spends no more`,
                 dedupeKey: `project-cap:${wt.projectId}:${month.toISOString().slice(0, 7)}:${wt.monthlyCap}`,
                 context: { type: "project_cap", projectId: wt.projectId },
               })
@@ -3720,6 +3761,7 @@ export function schedulerService(
                 question: `"${wt!.title}" has used $${(total / 1e6).toFixed(2)} of its $${(ticketCap / 1e6).toFixed(2)} cap across all its runs. Raise the cap by half, or stop work on it?`,
                 options: ["Raise the cap by half", "Stop work on it"],
                 recommendedOption: "Stop work on it",
+                recommendedWhy: `the safe choice. "${shortWhyTitle(wt!.title)}" stops here and spends no more; other work carries on`,
                 dedupeKey: `ticket-cap:${w.ticketId}:${ticketCap}`,
                 context: { type: "ticket_cap", ticketId: w.ticketId },
               })
@@ -3755,6 +3797,12 @@ export function schedulerService(
           else chosenStep = null;
         }
         if (canStart && agent && !chosenStep) {
+          // BOS-5187: a step-model wake whose step account is held falls back to the agent's own account, so apply the same
+          // no-account hold here instead of letting it start with no working account.
+          if (noAccountAgents.has(w.agentId)) {
+            await wait(NO_PLAN_REASON);
+            continue;
+          }
           const attempt = await chooseFunding(w, agent, agent.model ?? "", { kind: "own" }, holdApplies, !!urgentTicket?.urgent, ownerBypass, isChat);
           if (attempt.kind === "defer") {
             await defer(attempt.reason, attempt.notBefore);
@@ -3891,7 +3939,7 @@ export function schedulerService(
         const key = `unblocked-parked:${ticketId}:${newest?.at ? newest.at.toISOString() : "none"}`;
         const [told] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.companyId, cur.companyId), eq(activity.kind, "watchdog"), sql`${activity.detail}->>'key' = ${key}`)).limit(1);
         if (told) return false;
-        const note = await unblockedNote(db, cur.id);
+        const note = await unblockedNote(db, cur.id, undefined, () => noteHead(cur.id));
         await this.notify(cur.assigneeAgentId, {
           ticketId: cur.id,
           reason: "unblocked",
@@ -3902,7 +3950,12 @@ export function schedulerService(
         return true;
       }
       // BOS-3143: the same-file hold lifted: an unchanged, cleanly merging branch goes back to review with no author run.
-      if (deps.returnHeldToReview && cur.assigneeAgentId && (await deps.returnHeldToReview(ticketId).catch(() => false))) return true;
+      let releaseHead: string | null | undefined;
+      if (deps.returnHeldToReview && cur.assigneeAgentId) {
+        const outcome = await deps.returnHeldToReview(ticketId).catch(() => false);
+        if (typeof outcome === "boolean" ? outcome : outcome.returned) return true;
+        if (typeof outcome !== "boolean") releaseHead = outcome.head;
+      }
       if (!cur.assigneeAgentId) {
         const [anyLink] = await db.select({ id: ticketDependencies.id }).from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, ticketId)).limit(1);
         if (!anyLink) return false;
@@ -3937,7 +3990,7 @@ export function schedulerService(
       }
       const t = await systemMoveTicket(db, { ticketId, from: ["backlog", "blocked"], to: "ready", reason: freedReason, now: now() });
       if (!t?.assigneeAgentId) return false;
-      await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id) });
+      await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id, undefined, () => noteHead(t.id, releaseHead)) });
       return true;
     },
 
@@ -3963,10 +4016,17 @@ export function schedulerService(
     async releaseHeldReview(cur: typeof tickets.$inferSelect, causedByRunId?: string | null): Promise<boolean> {
       const began = await holdStamp(db, cur.id);
       if (!began || (await heldBeforeReviewBy(db, cur.id)).length) return false;
-      if (deps.returnHeldToReview && cur.assigneeAgentId && (await deps.returnHeldToReview(cur.id, began).catch(() => false))) return true;
+      let releaseHead: string | null | undefined;
+      if (deps.returnHeldToReview && cur.assigneeAgentId) {
+        const outcome = await deps.returnHeldToReview(cur.id, began).catch(() => false);
+        if (typeof outcome === "boolean" ? outcome : outcome.returned) return true;
+        if (typeof outcome !== "boolean") releaseHead = outcome.head;
+      }
+      // BOS-4580: returnHeldToReview declined because an unanswered request for changes is on this head. Fall through
+      // to end the hold and send the ticket to Ready with a wake whose note opens with that request; reviews stay shut.
       const t = await endHoldIfSame(db, cur.id, began, (tx) => systemMoveTicket(tx, { ticketId: cur.id, from: ["review"], to: "ready", reason: "Boss Man: the same-files hold it was held behind lifted", now: now() }));
       if (!t?.assigneeAgentId) return !!t;
-      await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id) });
+      await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id, undefined, () => noteHead(t.id, releaseHead)) });
       return true;
     },
 

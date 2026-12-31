@@ -71,6 +71,7 @@ describe("stuck-ticket card counts real progress (BOS-612)", () => {
     const [card] = await ctx.cards();
     expect(card).toMatchObject({ recommendedOption: "Reassign", options: ["Reassign", "Got it"] });
     expect(card!.question).toContain("run on it 4 times with no new commit, state change or review");
+    expect(card!.recommendedWhy).toContain("has run on it 4 times with no new commit or move, so reassigning gives it to someone else");
     expect(card!.dedupeKey).toContain(id);
   });
 

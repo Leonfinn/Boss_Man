@@ -104,7 +104,7 @@ test("a file that is not a video fails with one line, not a stack", () => {
 });
 
 test("the committed promo video is silent, 1920x1080 (the fact behind BOS-1569)", () => {
-  const f = mediaFacts(join(here, "..", "docs", "promo", "boss-man-promo.mp4"), { useFfprobe: false });
+  const f = mediaFacts(fileURLToPath(new URL("../docs/promo/boss-man-promo.mp4", import.meta.url)), { useFfprobe: false });
   assert.equal(f.hasAudio, false);
   assert.equal(`${f.width}x${f.height}`, "1920x1080");
 });

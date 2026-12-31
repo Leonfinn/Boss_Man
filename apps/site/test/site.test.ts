@@ -371,7 +371,7 @@ describe("Known issues page", () => {
     const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
     expect(html).toContain(`Checked against Boss Man's code on ${Number(m![3])} ${months[Number(m![2]) - 1]} ${m![1]}.`);
     expect(html).toContain('id="only-one-person-can-log-in"');
-    expect(html).toContain('id="the-server-and-the-database-have-no-memory-limit-unless-you-set-one"');
+    expect(html).toContain('id="older-installs-may-have-no-memory-limit-on-the-server-and-database"');
     expect(html).toContain('id="build-from-source-installs-runner-changes-wait-for-a-runner-update"');
     expect(html).toContain('id="agents-cannot-reach-other-machines-on-your-home-network-until-you-open-them"');
     // Entries dropped as fixed or unconfirmed stay off the public page.

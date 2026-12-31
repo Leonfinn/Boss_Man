@@ -42,6 +42,7 @@ const card = (over: Partial<Decision> = {}): Decision => ({
 function stub() {
   const answers: Array<Record<string, unknown>> = [];
   stubFetchByUrl({
+    "/api/companies/c1/company-lessons": { lessons: [] },
     "/api/decisions/tally*": { open: 1, waiting: 0 },
     "/api/decisions/d1/answer": (_: string, init?: RequestInit) => {
       answers.push(JSON.parse(String(init?.body)));

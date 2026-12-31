@@ -82,7 +82,10 @@ services:
       - db-secret:/run/db:ro
       # The updater's pg_dump before each update goes here (the last 3 are kept). The updater runs it inside this container.
       - backups:/backups
-    mem_limit: ${BOSSMAN_DB_MEMORY:-0}
+    # BOS-4103: 2g by default, twice the most the database has been read using (about 1.0 GB while agents work). The same value as
+    # memswap_limit means no swap on top. 0 = no cap. The launcher leaves it out of the runners' room (the host reserve covers it).
+    mem_limit: ${BOSSMAN_DB_MEMORY:-2g}
+    memswap_limit: ${BOSSMAN_DB_MEMORY:-2g}
     mem_reservation: ${BOSSMAN_DB_MEMORY_RESERVED:-256m}
     oom_score_adj: -500
     healthcheck:
@@ -170,6 +173,11 @@ services:
         		health_timeout 5s
         		health_fails 3
         		lb_try_duration 15s
+        		# BOS-4808: open a fresh upstream connection per request so moving the server-live alias
+        		# during an update or rollback cannot keep sending traffic over the old standby's pool.
+        		transport http {
+        			keepalive off
+        		}
         	}
         }
         :3101 {
@@ -181,6 +189,10 @@ services:
         		health_timeout 5s
         		health_fails 3
         		lb_try_duration 15s
+        		# BOS-4808: same as :3100 so portal requests switch immediately when server-live moves.
+        		transport http {
+        			keepalive off
+        		}
         	}
         }
         CADDY
@@ -266,6 +278,9 @@ services:
       UPDATER_WEBHOOK_URL: ${WEBHOOK_URL:-}
       UPDATER_HEARTBEAT_URL: ${HEARTBEAT_URL:-}
       UPDATER_DOCKER_SOCK_HOST: ${BOSSMAN_DOCKER_SOCK:-/var/run/docker.sock}
+      # BOS-4103: the limit on each server colour the updater makes: 3 GiB in bytes by default (the server uses 0.15 to 0.55 GB, its heap
+      # is capped at 1536 MiB), with no swap on top. BOSSMAN_SERVER_MEMORY_BYTES changes it; 0 = no cap.
+      UPDATER_SERVER_MEMORY: ${BOSSMAN_SERVER_MEMORY_BYTES:-3221225472}
       UPDATER_SERVER_MEMORY_RESERVED: "536870912"
       # The release this install file pins: the updater makes the server and the launcher from these digests at first start (no backup,
       # no soak: nothing is serving yet) and only ever moves forward from there, by a signed release.

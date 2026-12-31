@@ -314,7 +314,7 @@ p { margin: 0; }
 .decision .advice-row .field { flex: 1 1 240px; min-width: 0; }
 .decision .advice-row .actions { flex: none; }
 @media (max-width: 640px) { .decision .advice-row .field { flex-basis: 100%; } }
-@media (max-width: 520px) { .decision .rec-wrap { align-items: stretch; } .decision .actions { flex-direction: column; } .decision .actions .btn { width: 100%; min-height: 44px; } .decision .pills { margin-left: 0; width: 100%; } .decision .actions.stacked .answer { grid-template-columns: minmax(0, 1fr); } .decision .actions.stacked .answer .rec-why, .decision .actions.stacked .answer .rec-again { order: 1; } .decision .actions.stacked .answer .effect { order: 2; } .decision .body { padding: 14px 16px 16px; } }
+@media (max-width: 520px) { .decision .rec-wrap { align-items: stretch; } .decision .actions { flex-direction: column; } .decision .actions .btn { width: 100%; min-height: 44px; } .decision .pills { margin-left: 0; width: 100%; } .decision .actions.stacked .answer { grid-template-columns: minmax(0, 1fr); } .decision .actions.stacked .answer .rec-why, .decision .actions.stacked .answer .rec-again { order: 1; } .decision .actions.stacked .answer .effect { order: 2; } .decision .body { padding: 14px 16px 16px; } .decision .rec-why { font-size: 10px; } }
 
 /* (BOS-809) Closed cards fold to one clipped line each inside the "Closed (N)" group, so the full-size
    card (and its narrow "A newer update card covers this one" column that wrapped one word per line) is
@@ -640,6 +640,13 @@ details.funding-roll-up > .body { display: flex; flex-direction: column; gap: 8p
 .share-detail { flex: 1 1 12ch; min-width: 0; overflow-wrap: anywhere; }
 .share-own { flex: none; }
 .shares-outside, .shares-note { margin: 0; font-size: 12px; }
+/* Agents the shares don't hold (BOS-4727): names are links in a sentence, with room between lines to press one. */
+.share-uncovered { display: flex; flex-direction: column; gap: 6px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; border-top: 1px solid var(--line); padding-top: 10px; }
+.share-uncovered h4, .share-uncovered p { margin: 0; }
+.share-uncovered h4 { font-size: 13px; font-weight: 600; color: var(--head); }
+.share-uncovered ul { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.share-uncovered li a { display: inline-block; padding: 2px 0; }
+.share-uncovered-first { display: block; }
 .share-other { display: flex; flex-direction: column; gap: 6px; }
 .share-other-title { font-size: 13px; font-weight: 600; }
 @media (max-width: 640px) {
@@ -656,6 +663,8 @@ details.funding-roll-up > .body { display: flex; flex-direction: column; gap: 8p
 table { width: 100%; border-collapse: collapse; font-size: 14px; min-width: 600px; }
 th, td { padding: 12px 16px; text-align: left; }
 thead th { font-family: var(--mono); font-size: 11px; letter-spacing: 0.06em; font-weight: 500; color: var(--muted); text-transform: uppercase; }
+/* BOS-5213: the updates and held starts table keeps all five headings to two lines on a phone, even with the wider fallback font. */
+@media (max-width: 520px) { .update-impact thead th { font-size: 10px; letter-spacing: 0; overflow-wrap: normal; } }
 tbody tr { border-top: 1px solid var(--line); }
 /* A table that, on a phone, stacks each row as label/value lines instead of scrolling sideways past the screen
    edge with nothing to say so (BOS-3137: the ticket page's Checks and State history). Each td carries data-label;
@@ -682,6 +691,15 @@ table.wake-models-table { min-width: 0; }
   table.stack-table.wake-models-table td.wake-model-cell { display: block; }
   table.stack-table.wake-models-table td.wake-kind-cell::before,
   table.stack-table.wake-models-table td.wake-model-cell::before { display: block; margin-bottom: 4px; }
+}
+
+/* BOS-5171: Settings → Secrets variables table. On a phone each cell takes the whole row, so a label sits above
+   its value and long variable names, "(limit to some)" and the row's buttons are not squeezed into a narrow column. */
+@media (max-width: 640px) {
+  table.stack-table.credentials-table td { display: block; }
+  table.stack-table.credentials-table td::before { display: block; margin-bottom: 4px; }
+  table.stack-table.credentials-table summary { display: block; padding: 12px 0; }
+  table.stack-table.credentials-table tbody tr { padding: 8px 10px; }
 }
 
 /* On a phone the sidebar becomes a compact bar above the page. */
@@ -2552,4 +2570,73 @@ html:has(.shortcuts-tip) { scroll-padding-bottom: 200px; }
   .app > main:has(> .chat-page) { gap: 6px; padding-top: 12px; }
   .chat-find-toggle { display: inline-block; min-height: 44px; min-width: 44px; padding: 0 8px; }
   .messenger .chat-find[data-open="no"] { display: none; }
+}
+
+/* ---------- Settings → Work outside tickets (BOS-5041) ---------- */
+.work-outside { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.work-outside-lead { font-size: 14px; margin: 0; max-width: 78ch; }
+.work-outside-note { font-size: 13px; margin: 0; }
+.work-outside-guide { margin: 0; }
+.work-outside-keep { display: flex; flex-direction: column; gap: 10px; }
+.work-outside-keep h2 { font-size: 15px; font-weight: 600; margin: 0; }
+.work-outside-keep ul { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
+.work-outside-keep p { font-size: 13px; margin: 0; }
+.work-outside-group { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.work-outside-group-title { font-family: var(--sans); font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin: 0; padding: 0 2px; }
+.work-outside-rows { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.work-outside-row { display: flex; flex-direction: column; gap: 10px; padding: 16px 18px; min-width: 0; }
+.work-outside-row-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 16px; min-width: 0; }
+.work-outside-name { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.work-outside-name h3 { font-size: 16px; font-weight: 600; margin: 0; }
+.work-outside-boss { font-size: 11px; }
+.work-outside-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; margin-left: auto; min-width: 0; }
+.work-outside-figures { font-size: 13px; color: var(--muted); }
+.work-outside-saved { font-size: 13px; font-weight: 600; color: var(--green-ink); }
+.work-outside-kind-note { margin: 0; font-size: 13px; color: var(--muted); }
+.work-outside-kind-note.is-amber { color: var(--amber-ink); }
+.work-outside-always { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 14px; }
+.work-outside-choice { border: 0; margin: 0; padding: 0; min-width: 0; }
+.work-outside-options { display: flex; flex-wrap: wrap; gap: 8px 10px; min-width: 0; }
+.work-outside-option { display: flex; align-items: flex-start; gap: 8px; min-height: 44px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--lane); cursor: pointer; font-size: 14px; min-width: 0; }
+.work-outside-option.is-checked { border-color: var(--accent); background: var(--accent-soft); }
+.work-outside-option > input[type="radio"] { margin: 3px 0 0; flex: none; accent-color: var(--accent); }
+.work-outside-option-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.work-outside-option-label { overflow-wrap: anywhere; }
+.work-outside-option.is-checked .work-outside-option-label { font-weight: 600; }
+.work-outside-straight-warning { display: block; font-size: 12px; color: var(--amber-ink); }
+.work-outside-dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px 20px; margin: 0; padding: 10px 0 0; border-top: 1px solid var(--line); font-size: 14px; }
+.work-outside-dl > div { min-width: 0; }
+.work-outside-dl dt { font-weight: 600; color: var(--head); }
+.work-outside-dl dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; }
+.work-outside-nooff { margin: 0; font-size: 13px; }
+.work-outside-warning { display: flex; flex-direction: column; gap: 8px; margin-top: 2px; padding: 12px 14px; border: 1px solid var(--amber-line); border-radius: 8px; background: var(--amber-soft); min-width: 0; }
+.work-outside-warning h4 { margin: 0; font-size: 15px; color: var(--amber-ink); }
+.work-outside-warning p { margin: 0; font-size: 14px; }
+.work-outside-warning .muted { color: var(--amber-ink); opacity: 0.9; }
+.work-outside-warning-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.work-outside-warning-actions .btn { min-height: 44px; }
+.work-outside-error { margin: 0; }
+@media (max-width: 640px) {
+  .work-outside-row { padding: 14px; }
+  .work-outside-row-head { flex-direction: column; align-items: stretch; }
+  .work-outside-meta { margin-left: 0; }
+  .work-outside-options { flex-direction: column; }
+  .work-outside-option { width: 100%; }
+  .work-outside-dl { grid-template-columns: minmax(0, 1fr); }
+  .work-outside-warning-actions { flex-direction: column; }
+  .work-outside-warning-actions .btn { width: 100%; }
+}
+
+/* BOS-3517: the owner's company-wide lessons list, on Decisions and the reserved wiki screen. */
+.company-lessons-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.company-lessons-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+.company-lessons-row:first-child { border-top: 0; padding-top: 0; }
+.company-lessons-row:last-child { padding-bottom: 0; }
+.company-lessons-text { min-width: 0; flex: 1 1 auto; }
+.company-lessons-line { display: block; overflow-wrap: anywhere; }
+.company-lessons-meta { margin-top: 4px; font-size: 13px; }
+.company-lessons-row .btn { flex: none; }
+@media (max-width: 640px) {
+  .company-lessons-row { flex-direction: column; align-items: stretch; gap: 8px; }
+  .company-lessons-row .btn { min-height: 44px; }
 }

@@ -233,7 +233,7 @@ describe("plan-first hand-in refusal (BOS-4900)", () => {
         question: "Should the limiter apply to internal health routes too?",
         options: ["Skip health routes", "Limit all routes"],
         recommended: "Skip health routes",
-        why: "Health checks must stay fast even under load.",
+        recommendedWhy: "Health checks must stay fast even under load.",
         triedFirst: "Checked docs and existing middleware; neither states whether health checks are exempt.",
       },
     });

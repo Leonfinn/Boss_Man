@@ -72,6 +72,34 @@ const states = [
 ] as const;
 
 describe.skipIf(!can)("ticket wait chain states (BOS-3715)", () => {
+  it("waits for reviews before showing a held ticket's wait chain (BOS-5241)", async () => {
+    const page = (await browser!.newPage({ viewport: { width: 1550, height: 1611 } })) as any;
+    let releaseReviews!: () => void;
+    const reviewsGate = new Promise<void>((r) => (releaseReviews = r));
+    try {
+      await stubApi(page, approved);
+      // Hold the reviews response until the ticket and its links have loaded: the card must not appear before it.
+      await page.route("**/api/tickets/t1/reviews", async (route: any) => {
+        await reviewsGate;
+        await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(approvedReview) }).catch((e: unknown) => {
+          if (!/has been closed|closed/i.test(String((e as Error)?.message ?? e))) throw e;
+        });
+      });
+      await page.goto(`${server!.resolvedUrls.local[0]}#tickets/t1`, { waitUntil: "domcontentloaded" });
+      // Links loaded shows as the "Roadmap and dependencies" count "none" (the fixture has no waitsOn).
+      const roadmap = page.locator("details.detail-row", { hasText: "Roadmap and dependencies" });
+      await roadmap.locator(".detail-count", { hasText: "none" }).waitFor({ timeout: 15_000 });
+      const card = page.locator('[data-ticket-wait-chain="true"]');
+      expect(await card.count()).toBe(0);
+      releaseReviews();
+      await card.waitFor({ timeout: 15_000 });
+      expect(await card.innerText()).toContain("This approval did not put the work live");
+    } finally {
+      releaseReviews();
+      await page.close();
+    }
+  });
+
   for (const d of devices) {
     it(`${d.name}: held, approved-on-held and Blocked each show their whole chain with no overflow`, async () => {
       for (const s of states) {

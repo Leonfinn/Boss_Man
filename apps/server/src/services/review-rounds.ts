@@ -4,7 +4,7 @@
 // moved out whole: it takes the service as `this` (so calls to other methods go through the assembled object, where tests
 // spy on them) and the shared context as `ctx`. review.ts keeps one delegate line per method.
 import { and, desc, eq, inArray, isNotNull } from "drizzle-orm";
-import { NEW_WORDS_REFUSAL, newWordsLine, newWordsProblem, touchesOwnerScreen } from "@boss-man/shared";
+import { NEW_WORDS_REFUSAL, cleanRecommendedWhy, newWordsLine, newWordsProblem, touchesOwnerScreen } from "@boss-man/shared";
 import { OWNER_STEPS_MISSING, OWNER_STEPS_OK, OWNER_STEPS_WRONG, realUseWalkthrough, type OwnerStepFlag, REAL_USE_REFUSAL, NO_CODE_REAL_USE_REFUSAL, touchesInstallSurface, usabilityGated } from "@boss-man/shared";
 import { formatReviewComments, REVIEW_KINDS, riskOf, ruleFor, slotRef, type MigrationsResult, type ReviewComment, type ReviewSlot, type WorkspaceDiff } from "@boss-man/shared";
 import { activity, agents, companies, decisions, reviewDiffPins, reviewRequests, runners, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
@@ -13,8 +13,9 @@ import { serverIsGoLive } from "./go-live-wait.js";
 import { RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS, RunnerGone } from "./runners.js";
 import { effectivePolicy, otherReviewers } from "./review-policy.js";
 import { activeRows, decide, dropAnsweredReviewWakes, evaluate, hasInconsistentApprovedHeads, latestRows, recordReviewWait, reviveSkipped, setReviewOrder, skipPending, wakeReviewers, type ReviewRow } from "./review-kinds.js";
+import { dropQueuedUnblockedWakes } from "./review-change-requests.js";
 import { REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, supersedeSignoffs, TAKE_REVIEW, WAIT_ANOTHER_HOUR, type DecisionContext } from "./decisions.js";
-import { derivedSignoff, openSignoffCard, priorSignoff, raiseSignoffCard, restoreNoReviewerCard, restoreSignoffCard, type SignoffCover } from "./signoff.js";
+import { derivedSignoff, openSignoffCard, priorSignoff, raiseSignoffCard, refreshSignoffWhy, restoreNoReviewerCard, restoreSignoffCard, type SignoffCover } from "./signoff.js";
 import { LESSON_ADD, LESSON_DROP, LESSON_EDIT, LESSON_MAX, lessonTooLongMessage, lessonsForCeo, normalizeLesson } from "./project-brief.js";
 import { record } from "./activity.js";
 import { lineEvent } from "./merge-line.js";
@@ -299,6 +300,7 @@ export async function submit(
         question,
         options: [LESSON_ADD, LESSON_EDIT, LESSON_DROP],
         recommendedOption: LESSON_ADD,
+        recommendedWhy: cleanRecommendedWhy(`the reviewer suggested it after asking for changes on this ticket; adding it writes it into ${projectName}'s brief`),
         tier: "ceo",
         raisedByAgentId: input.reviewerAgentId ?? null,
         dedupeKey: `lesson:${ticketId}:${lesson}`,
@@ -401,7 +403,13 @@ export async function submit(
     // BOS-1958: keep the head this verdict was given on, so a later move to review can tell whether the code changed since.
     const askedHead = (await readNowHead()) ?? row.readHead;
     await decide(db, row.id, { status: "changes_requested", notes: formatReviewComments(who, input.comments ?? [], diffText, input.summary), comments: input.comments ?? [], head: askedHead });
+    // BOS-4580: an older queued "unblocked" wake would start the author on the old "you need to do nothing" note; drop
+    // stale ones now. Wakes carrying a card answer wait for send-back, which carries the answer into the review wake.
+    await dropQueuedUnblockedWakes(db, t.assigneeAgentId, t.id).catch(() => ({ dropped: 0, carried: [] }));
   }
+  // BOS-3855: an open sign-off card still waiting on the owner (such as "No agent can review it" while another
+  // review was pending) gets its Why line rebuilt from the reviews as they stand now.
+  await refreshSignoffWhy(db, t.id);
   // BOS-3943 (companion to reversing R85's mover-skip): if this reviewer already had a queued review wake for this ticket (e.g. they moved it to review and answered in the same run), drop or trim it now.
   await dropAnsweredReviewWakes(db, row.reviewerAgentId, t.id).catch(() => undefined);
   return this.settle(t, { verdict: input.verdict, reviewer: input.reviewer, reviewerAgentId: input.reviewerAgentId!, background: input.background, causedByRunId: input.causedByRunId, before: active });
@@ -681,6 +689,7 @@ export async function overrule(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
   if (t.systemState !== "review" && needsPlanApproval(t, "review", { by: input.byAgentId })) throw new ReviewError(409, PLAN_APPROVAL_REFUSAL);
   const before = activeRows(rows);
   await decide(db, row.id, { status: "overruled", overruledByAgentId: input.byAgentId, overruleReason: input.reason.trim() });
+  await refreshSignoffWhy(db, t.id);
   await record(db, { companyId: t.companyId, agentId: input.byAgentId, ticketId, kind: "review_overruled", summary: `The CEO overruled the ${input.kind} review's changes requested: ${input.reason.trim()}` });
   await reviveSkipped(db, rows);
   const after = await latestRows(db, ticketId);
@@ -748,9 +757,14 @@ export async function sendBack(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     internal: true,
     ...(bossMan ? { moveReason: "Boss Man sent this back: a new review round is needed", moveDetail: sendBackDetail("new review round needed") } : {}),
   });
+  // BOS-4580: an older queued "unblocked" wake would start the author on the old "you need to do nothing" note and
+  // could overtake this review wake. Drop it so the next run opens with the changes asked for; a card answer it was
+  // carrying is kept and joined into the review wake's note, uncut, so nothing the author was told is lost.
+  const carried = (await dropQueuedUnblockedWakes(db, t.assigneeAgentId, ticketId, { carryAnswers: true }).catch(() => ({ dropped: 0, carried: [] as string[] }))).carried;
   // BOS-4575: a card for this ticket (owner sign-off or "no agent can review") is stale the moment it leaves review.
   await supersedeSignoffs(db, ticketId, { by: "system", note: "The ticket went back to its assignee for changes.", at: new Date().toISOString() });
-  return tellAgent({ ...t, systemState: "in_progress" }, text, "review", causedByRunId);
+  const fullText = carried.length ? `${text}\n\n${carried.join("\n\n")}` : text;
+  return tellAgent({ ...t, systemState: "in_progress" }, fullText, "review", causedByRunId);
 }
 
 /**
