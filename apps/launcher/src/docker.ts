@@ -84,6 +84,18 @@ export function dockerClient(socketPath = "/var/run/docker.sock", wait: { pollMs
       const r = await call<ContainerSummary[]>("GET", `/containers/json?filters=${encodeURIComponent(JSON.stringify({ status: ["running", "paused", "restarting"] }))}`);
       return r.status === 200 && r.json ? r.json : fail(r, "Listing containers failed");
     },
+    /**
+     * BOS-4103: what a container uses now: the cgroup's memory less its file cache, active and inactive (the total_ names on cgroup v1).
+     * The kernel hands both back before it kills anything, so a database that has just read a big table is not near its limit.
+     * (`docker stats` takes off only the inactive part.) One reading, no stream. Null when Docker gives no figure.
+     */
+    async memoryUse(nameOrId: string): Promise<{ usedBytes: number; limitBytes: number } | null> {
+      const r = await call<{ memory_stats?: { usage?: number; limit?: number; stats?: Record<string, number> } }>("GET", `/containers/${encodeURIComponent(nameOrId)}/stats?stream=false&one-shot=true`);
+      const m = r.status === 200 ? r.json?.memory_stats : undefined;
+      if (!m || typeof m.usage !== "number") return null;
+      const cache = (m.stats?.inactive_file ?? m.stats?.total_inactive_file ?? 0) + (m.stats?.active_file ?? m.stats?.total_active_file ?? 0);
+      return { usedBytes: Math.max(0, m.usage - cache), limitBytes: m.limit ?? 0 };
+    },
     async inspect(nameOrId: string): Promise<ContainerInfo | null> {
       const r = await call<ContainerInfo>("GET", `/containers/${encodeURIComponent(nameOrId)}/json`);
       if (r.status === 404) return null;
@@ -313,5 +325,5 @@ export function demuxDockerLogs(buf: Buffer): string {
 }
 
 type Client = ReturnType<typeof dockerClient>;
-/** listRunning (BOS-4032) and logs (BOS-5077) are optional so a stand-in Docker without them still fits: the launcher then sizes runners without other containers' limits and classifies a failed install without its log. */
-export type Docker = Omit<Client, "listRunning" | "logs"> & Partial<Pick<Client, "listRunning" | "logs">>;
+/** listRunning (BOS-4032), memoryUse (BOS-4103) and logs (BOS-5077) are optional so a stand-in Docker without them still fits: the launcher then sizes runners without other containers' limits, skips live server/database readings and classifies a failed install without its log. */
+export type Docker = Omit<Client, "listRunning" | "memoryUse" | "logs"> & Partial<Pick<Client, "listRunning" | "memoryUse" | "logs">>;

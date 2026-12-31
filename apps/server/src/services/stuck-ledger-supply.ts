@@ -24,7 +24,7 @@ import { alias } from "drizzle-orm/pg-core";
 import { inWorkingHours, parkedOnPurpose } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, expectations, reviewRequests, runs, tickets } from "../db/schema.js";
-import { nothingToDoFor } from "./agent-wip.js";
+import { fullInHandAgentIds, nothingToDoFor, readInHandLimits, workInHandCount } from "./agent-wip.js";
 import { openBlockers } from "./ticket-links.js";
 import { faultHasKey } from "./fault-match.js";
 import { productManager } from "./stuck-ledger-readback.js";
@@ -45,12 +45,18 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? o
 
 /** BOS-3957: one idle builder as a card records them: when their wait actually began, and how many of their own tickets sat in Review. */
 export type IdleBuilder = { name: string; idleSince: string; ownInReview: number };
-export type SupplyReading = { demand: string[]; supply: number; inReview: number };
+export type SupplyReading = { demand: string[]; supply: number; inReview: number; /** BOS-4468: true when ordinary starts are paused at the company's work-in-hand limit. */ companyAtInHandLimit?: boolean };
 
 /** The company's gap right now: the names of the builders with nothing to do, and the Ready tickets that could start for them. */
 export async function readSupply(db: Db, companyId: string, at: Date): Promise<SupplyReading> {
   const [c] = await db.select({ paused: companies.paused }).from(companies).where(eq(companies.id, companyId));
   if (!c || c.paused) return { demand: [], supply: 0, inReview: 0 };
+  // BOS-4468: when the company is at its ordinary work-in-hand limit, ordinary new starts are paused, so asking the
+  // product manager or CEO to refill Ready would hand out work that cannot start.
+  const hand = await readInHandLimits(db);
+  if ((await workInHandCount(db, { companyId })) >= hand.company - hand.kept) {
+    return { demand: [], supply: 0, inReview: 0, companyAtInHandLimit: true };
+  }
   // Any model, any hour (the owner's ruling, 3 Dec: no difference between day and night): a background builder takes the same Ready
   // pile, so it counts. Only an agent outside the working hours the owner set on it is left out, since Boss Man will not start it;
   // with no hours set it counts at every hour.
@@ -76,7 +82,9 @@ export async function readSupply(db: Db, companyId: string, at: Date): Promise<S
     .from(reviewRequests)
     .innerJoin(tickets, eq(tickets.id, reviewRequests.ticketId))
     .where(and(eq(reviewRequests.status, "pending"), eq(tickets.systemState, "review"), inArray(reviewRequests.reviewerAgentId, ids)));
+  const fullInHand = await fullInHandAgentIds(db, ids, hand.agent);
   const busy = new Set<string | null>([...working, ...live, ...owing].map((r) => r.id));
+  for (const id of fullInHand) busy.add(id);
   const demand = builders.filter((b) => !busy.has(b.id)).map((b) => b.name);
   if (!demand.length) return { demand, supply: 0, inReview: 0 };
   const ready = await db.select().from(tickets).where(and(eq(tickets.companyId, companyId), eq(tickets.systemState, "ready"), isNull(tickets.assigneeAgentId))).limit(200);
@@ -141,6 +149,7 @@ export const SUPPLY_RULES: Record<SupplyKind, ExpectRule> = {
     closesWhen: "Ready holds at least as many tickets that could start now as there are builders with nothing to start",
     async met(db, row, { now }) {
       const r = await readSupply(db, row.companyId, now);
+      if (r.companyAtInHandLimit) return "the company is at its work-in-hand limit, so ordinary new starts are paused";
       if (!r.demand.length) return "no builder is waiting for work";
       return r.supply >= r.demand.length ? "Ready holds enough tickets that could start" : null;
     },

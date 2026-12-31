@@ -110,14 +110,51 @@ export const SandboxReport =z.object({
 });
 export type SandboxReport = z.infer<typeof SandboxReport>;
 
+/**
+ * What fence one run actually got and the folders it really had (DR-095 section 6, BOS-4407). Sent by the runner process
+ * on run.started; nothing the agent can write (its environment, a file, its output) reaches it. "none": the run is not
+ * fenced (the owner chose Off, or a chat run on a host that cannot fence). "partial": files are fenced but `missing` lists
+ * what the kernel cannot do (the run's runner's own words from its start-up test). The folders are the runner's real ones:
+ * the run's working folder, the ticket's kept scratch (null on a run with no ticket) and the run's own temporary folder
+ * (null when the run has none of its own).
+ */
+export const RunFence = z.object({
+  level: z.enum(["full", "partial", "none"]),
+  missing: z.array(z.string().max(100)).max(10),
+  runDir: z.string().max(1000).nullable(),
+  scratchDir: z.string().max(1000).nullable(),
+  tmpDir: z.string().max(1000).nullable(),
+});
+export type RunFence = z.infer<typeof RunFence>;
+
+const RUN_FENCE_RANK: Record<RunFence["level"], number> = { none: 0, partial: 1, full: 2 };
+
+/** A runner's own start-up level as a run level: "unavailable" is "none". */
+export function runFenceLevelOf(level: SandboxReport["level"] | null | undefined): RunFence["level"] {
+  return level === "full" || level === "partial" ? level : "none";
+}
+
+/**
+ * The level the server keeps for a run (Jane's C4, BOS-4407): what the runner reported for the run, never higher than what the
+ * same runner measured in its own start-up test, and "none" when the runner sent no level (an older runner) or has no
+ * test on record. Only a missing list can narrow: a run capped to the runner's level takes that level's own list.
+ */
+export function capRunFence(reported: RunFence | null | undefined, sandbox: Pick<SandboxReport, "level" | "missing"> | null | undefined): RunFence {
+  const ceiling = runFenceLevelOf(sandbox?.level);
+  if (!reported) return { level: "none", missing: [], runDir: null, scratchDir: null, tmpDir: null };
+  if (RUN_FENCE_RANK[reported.level] <= RUN_FENCE_RANK[ceiling]) return reported;
+  return { ...reported, level: ceiling, missing: ceiling === "partial" ? (sandbox?.missing ?? []).slice(0, 10) : [] };
+}
+
 export const RunnerEvent = z.discriminatedUnion("type", [
   /**
    * resumed: the run reopened the session it was asked to (resumeSessionId), rather than starting fresh.
    * fenced: the agent runs inside the fence (run.start's fence, on a runner that can fence).
+   * fence (BOS-4407): the level this run got and its real folders; an older runner sends none, which the server keeps as "none".
    * steering (BOS-3731): the agent advertises ACP steering (`_meta.steering.supported`), so a message can go into its running turn.
    * False for OpenCode: its messages wait for the turn to end unless the server sends them with atNextStep.
    */
-  z.object({ type: z.literal("run.started"), runId: Uuid, agentId: Uuid.nullable(), acpSessionId: z.string(), model: z.string().nullable(), resumed: z.boolean().optional(), fenced: z.boolean().optional(), steering: z.boolean().optional() }),
+  z.object({ type: z.literal("run.started"), runId: Uuid, agentId: Uuid.nullable(), acpSessionId: z.string(), model: z.string().nullable(), resumed: z.boolean().optional(), fenced: z.boolean().optional(), fence: RunFence.optional(), steering: z.boolean().optional() }),
   /** How full the session's context is, in tokens (from ACP usage_update). */
   z.object({ type: z.literal("run.context"), runId: Uuid, used: z.number().int().nonnegative(), size: z.number().int().positive() }),
   z.object({ type: z.literal("run.update"), runId: Uuid, update: z.unknown() }),
@@ -385,6 +422,8 @@ export const RunnerCommand = z.discriminatedUnion("type", [
     freshPrompt: z.string().optional(),
     /** No built-in tools (files, shell, web): only the Boss Man MCP tools. For the owner chat. */
     boardToolsOnly: z.boolean().optional(),
+    /** BOS-4870: an owner chat run whose closing text is its reply, so a silent normal end gets one more prompt. Not set for the PA, which answers through pa_reply. */
+    ownerChat: z.boolean().optional(),
     /**
      * BOS-4253 (trim 2 from BOS-3708): whether this run loads the repository's developer hand-in / project
      * instruction files (CLAUDE.md, AGENTS.md, CONTEXT.md). False for non-code roles and review wakes; omitted
@@ -446,7 +485,7 @@ export const RunnerCommand = z.discriminatedUnion("type", [
    */
   // BOS-4656: a later page of a long review diff sends the base and head page 1 used. The runner then diffs exactly
   // that pair, without fetching or recomputing the merge-base, and refuses if the branch moved or the base is gone.
-  z.object({ type: z.literal("workspace.diff"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, repoUrl: z.string().min(1).optional(), range: z.enum(["base", "last_turn"]).optional(), baseRef: z.string().min(1).max(200).optional(), pinnedBase: CommitId.optional(), pinnedHead: CommitId.optional() }),
+  z.object({ type: z.literal("workspace.diff"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, repoUrl: z.string().min(1).optional(), range: z.enum(["base", "last_turn"]).optional(), baseRef: z.string().min(1).max(200).optional(), pinnedBase: CommitId.optional(), pinnedHead: CommitId.optional(), /** BOS-4661: ask for one file's diff only (sent only to runners with the "diff-path" feature). */ path: z.string().min(1).max(500).optional() }),
   /** BOS-3150: the ticket's branch head only (the `head` workspace.diff reports), with no fetch, lock or diff; answered with { head }. Sent only to runners with the "branch-head" feature. */
   z.object({ type: z.literal("workspace.head"), requestId: z.string(), projectId: Uuid, ticketId: Uuid }),
   /**
@@ -766,8 +805,8 @@ export type RunSetupStep = Extract<RunnerMessage, { type: "run.setup" }>["step"]
 /** BOS-4404: how often a run still setting up repeats its step. */
 export const RUN_SETUP_REPEAT_MS = 30_000;
 
-/** Runner features (hello.features). "review-copy": run.start's workspace.review gives a reviewer its own copy. "addons": answers addons.check (docs/12). "carried-check": answers workspace.carried (BOS-130). "fence": honours run.start's fence and sends runner.sandbox (BOS-321). "check-jobs": runs server-queued checks (DR-003). "clash-check": answers workspace.clash (BOS-426). "signoff-covers": answers the sign-off covers check. "deploy-tag": answers workspace.resolve and workspace.tag (DR-033). "ci-publish": workspace.merge's "publish" and "unpublish" phases and its expectTree (BOS-1070); an older runner would read an unknown phase as a plain merge, so the server only sends them to a runner that says this. "merge-base": honours workspace.merge's base and expectBase (BOS-1366; an older runner's zod would silently drop them). "merge-conflicts": answers workspace.mergeLine (BOS-1411). "merge-pin": honours workspace.merge's and workspace.push's pin and names the branch commit (branchSha) in its prepared answer (BOS-1413); the server sends no pin to a runner without it. A check worker (BOS-1435) announces WORKER_FEATURES instead. "check-bundle" (BOS-1436): on a runner, answers check.bundle (packs a job's code for a worker); on a worker, fetches it. A worker gets jobs only when both have it. "ci-publish-scan" (BOS-1664): runs the secrets scan, with the owner's private-details list from workspace.merge's scanList, before a "publish" push; the early GitHub run (pre-flight) is offered only to a runner that says this. "main-log": answers workspace.mainLog (BOS-1645). "merge-carry" (BOS-1762): honours workspace.merge's carry on finish; the server sends it only to a runner that says this. "merge-refresh" (BOS-1820): honours prepare's carryFrom and answers prepared.carry; without it the gate never refreshes a queued merge while GitHub CI gates. "secret-scan" (BOS-1932): answers workspace.secretScan. "branch-head" (BOS-3150): answers workspace.head; without it the server reads a head from the full workspace.diff. "branch-state" (BOS-3681): answers workspace.branchState (the branch head against the fetched default branch, without reopening or diffing a copy); without it the server reads "can't tell" (null). "instruction-files" (BOS-3670): lists and holds a project's own instruction files. "migration-adopt" (BOS-3327): answers workspace.adoptMerge, renumbering a held branch's clashing update before review; without it the release leaves the branch for the author to fix, as before. "trial-merge" (BOS-4470): answers workspace.trialMerge; without it the same-files hold falls back to workspace.mergeLine's pair test. "opencode-store-usage" (BOS-4508): counts an OpenCode run's tokens from OpenCode's own session store, so the server records since when this runner's OpenCode 1.x runs read low only by the title call. "chatgpt-signin" (BOS-4885): signs in with ChatGPT and keeps the login on the runner. "verify-commit" (BOS-4700): runs workspace.verify in a fresh clone of its commit, fenced where it can; an older runner would run it unfenced in the ticket's own copy, so the server sends it none and says the runner needs updating. */
-export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "branch-state", "migration-adopt", "instruction-files", "antigravity", "trial-merge", "opencode-store-usage", "opencode-store-per-run", "chatgpt-signin", "chatgpt-plan-auth", "verify-commit", "claude-pack-watch"] as const;
+/** Runner features (hello.features). "review-copy": run.start's workspace.review gives a reviewer its own copy. "addons": answers addons.check (docs/12). "carried-check": answers workspace.carried (BOS-130). "fence": honours run.start's fence and sends runner.sandbox (BOS-321). "check-jobs": runs server-queued checks (DR-003). "clash-check": answers workspace.clash (BOS-426). "signoff-covers": answers the sign-off covers check. "deploy-tag": answers workspace.resolve and workspace.tag (DR-033). "ci-publish": workspace.merge's "publish" and "unpublish" phases and its expectTree (BOS-1070); an older runner would read an unknown phase as a plain merge, so the server only sends them to a runner that says this. "merge-base": honours workspace.merge's base and expectBase (BOS-1366; an older runner's zod would silently drop them). "merge-conflicts": answers workspace.mergeLine (BOS-1411). "merge-pin": honours workspace.merge's and workspace.push's pin and names the branch commit (branchSha) in its prepared answer (BOS-1413); the server sends no pin to a runner without it. A check worker (BOS-1435) announces WORKER_FEATURES instead. "check-bundle" (BOS-1436): on a runner, answers check.bundle (packs a job's code for a worker); on a worker, fetches it. A worker gets jobs only when both have it. "ci-publish-scan" (BOS-1664): runs the secrets scan, with the owner's private-details list from workspace.merge's scanList, before a "publish" push; the early GitHub run (pre-flight) is offered only to a runner that says this. "main-log": answers workspace.mainLog (BOS-1645). "merge-carry" (BOS-1762): honours workspace.merge's carry on finish; the server sends it only to a runner that says this. "merge-refresh" (BOS-1820): honours prepare's carryFrom and answers prepared.carry; without it the gate never refreshes a queued merge while GitHub CI gates. "secret-scan" (BOS-1932): answers workspace.secretScan. "branch-head" (BOS-3150): answers workspace.head; without it the server reads a head from the full workspace.diff. "branch-state" (BOS-3681): answers workspace.branchState (the branch head against the fetched default branch, without reopening or diffing a copy); without it the server reads "can't tell" (null). "instruction-files" (BOS-3670): lists and holds a project’s own instruction files. "migration-adopt" (BOS-3327): answers workspace.adoptMerge, renumbering a held branch's clashing update before review; without it the release leaves the branch for the author to fix, as before. "diff-path" (BOS-4661): honours workspace.diff's path (and returns a diff with generated files last and capped per file, naming cut files); without it the server names files the runner cut and asks the reviewer to read them another way. "trial-merge" (BOS-4470): answers workspace.trialMerge; without it the same-files hold falls back to workspace.mergeLine's pair test. "opencode-store-usage" (BOS-4508): counts an OpenCode run's tokens from OpenCode's own session store, so the server records since when this runner's OpenCode 1.x runs read low only by the title call. "chatgpt-signin" (BOS-4885): signs in with ChatGPT and keeps the login on the runner. "verify-commit" (BOS-4700): runs workspace.verify in a fresh clone of its commit, fenced where it can; an older runner would run it unfenced in the ticket's own copy, so the server sends it none and says the runner needs updating. */
+export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "branch-state", "migration-adopt", "instruction-files", "diff-path", "antigravity", "trial-merge", "opencode-store-usage", "opencode-store-per-run", "chatgpt-signin", "chatgpt-plan-auth", "verify-commit", "claude-pack-watch"] as const;
 /** BOS-5077 (review): the runner re-reads the Claude pack while running, so an install made after it started is used without a restart. */
 export const CLAUDE_PACK_WATCH_FEATURE = "claude-pack-watch";
 /** BOS-4885: the server sends ChatGPT sign-ins and checks only to a runner whose hello lists this. */
@@ -872,6 +911,8 @@ export type WorkspaceDiff = {
   files: Array<{ path: string; added: number; removed: number }>;
   diff: string;
   truncated: boolean;
+  /** BOS-4661: files the runner cut or left out of `diff` (generated files capped per file, or files past the size limit). */
+  cutFiles?: Array<{ path: string; reason: "generated" | "size" }>;
   /** For a last-turn diff: which checkpoint it ends at, and when that was taken. */
   turn?: { number: number; at: string };
   /**

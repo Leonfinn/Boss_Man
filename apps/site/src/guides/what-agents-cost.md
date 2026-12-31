@@ -67,6 +67,8 @@ To change the shares later, press **Change shares**. Companies without a share, 
 
 **What shares don't cover.** Shares divide the weekly allowance below the plan's **Hold routine work at** level, less anything used outside Boss Man. They don't divide the 5-hour allowance, so a busy company can still fill that, and the others then wait for it to clear.
 
+**Agents with no account saved.** An agent with no account saved runs on its company's own Claude login or API key, so shares don't count or hold its work. If Boss Man can be certain that login is the shared plan's own, it usually chooses the plan for the agent. You can see and undo that in the agent's **History**. If Boss Man can no longer be certain, for example because the company's login changed, it takes the plan off again. The card lists the agents still left out, by company, under **Not covered by a share**. To bring one in, open the agent, choose the plan under **Paid from** (it may already be showing), then press **Save**.
+
 **To stop sharing,** press **Change shares**, then **Remove all shares**.
 
 Shares are on Claude plans only for now, and the block appears once you have two or more companies.

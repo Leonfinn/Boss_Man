@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { recommendedWhyLine, ageWords, changedWorkflowFiles, workflowWarningLine, isAfterMerge, readCriteria, RUNNER_BLIND_FROM, RUNNER_BLIND_REVIEW_LINE, runnerBlindRefusal, OWNER_STEPS_OK, REAL_USE_ASK, REAL_USE_LABEL, recurringDutyHits, recurringDutyInDiff, REVIEW_KINDS, touchesInstallSurface, untrusted, usabilityGated, type Criterion } from "@boss-man/shared";
+import { recommendedAnswerText, recommendedWhyLine, ageWords, changedWorkflowFiles, workflowWarningLine, isAfterMerge, readCriteria, RUNNER_BLIND_FROM, RUNNER_BLIND_REVIEW_LINE, runnerBlindRefusal, OWNER_STEPS_OK, REAL_USE_ASK, REAL_USE_LABEL, recurringDutyHits, recurringDutyInDiff, REVIEW_KINDS, touchesInstallSurface, untrusted, usabilityGated, type Criterion } from "@boss-man/shared";
 import type { Db } from "./db/client.js";
 import { agents, decisions as decisionsTable, tickets, tickets as ticketsTable } from "./db/schema.js";
 import { record } from "./services/activity.js";
@@ -19,7 +19,7 @@ import { stoppedChecksNote } from "./services/merge-land.js";
 import { checkQueue } from "./services/check-queue.js";
 import { bookCeoCheckWatch, setLiveFixTrusted } from "./services/ceo-check-watch.js";
 import { otherMergeControls } from "./services/merge-control-log.js";
-import { diffFilesHeading, pageDiff, staleBaseWarning, uncommittedWarning } from "./services/review-diff-page.js";
+import { diffFilesHeading, omittedHandWrittenFiles, pageDiff, staleBaseWarning, uncommittedWarning } from "./services/review-diff-page.js";
 import { producedBlock, ticketHasRepo } from "./services/no-repo-wording.js";
 import { resolveReviewer } from "./services/review-policy.js";
 import { activeRows, latestRows } from "./services/review-kinds.js";
@@ -34,7 +34,7 @@ import { screenMismatchSites } from "./services/outside-site-mismatch.js";
 import { projectNames } from "./services/go-live-wait.js";
 import { openWorkflowReds } from "./services/ci-red-cards.js";
 import { criterionLines, fail, FIXES_LIVE_HELP, REF, text, type Scope } from "./mcp-common.js";
-import type { Services } from "./mcp.js";
+import type { McpHooks, Services } from "./mcp.js";
 
 /** BOS-5038: the "may be out of date" line the owner sees on an open card (card-facts.ts). It quotes ticket titles, so it is untrusted here. */
 const staleLines = (reason: string | null) => (reason ? [`May be out of date: ${untrusted("decision card facts", reason)}`] : []);
@@ -45,6 +45,7 @@ export function registerDecisionTools(
   { decisions, review, notes, retro, alerts, hostFacts, addons, selfDeployCards }: Pick<Services, "decisions" | "review" | "notes" | "retro" | "alerts" | "hostFacts" | "addons" | "selfDeployCards">,
   scope: Scope,
   noteRunTicket: (ticketId: string) => Promise<unknown> | undefined,
+  hooks: McpHooks = {},
 ) {
   server.registerTool(
     "decisions",
@@ -64,6 +65,7 @@ export function registerDecisionTools(
         question: z.string().min(1).max(1000).optional(),
         options: z.array(z.string().min(1).max(200)).min(2).max(6).optional(),
         recommended: z.string().max(200).optional(),
+        recommendedWhy: z.string().max(300).optional().describe("With outcome reissue: one line saying why the recommended answer is recommended (at most 160 characters)."),
         summary: z.string().max(1000).optional(),
         id: cardIdInput().optional(),
         answer: z.string().max(200).optional(),
@@ -154,7 +156,7 @@ export function registerDecisionTools(
             ...staleLines(card.staleReason),
             `Options: ${card.options.join(" | ") || "none"} (recommended: ${card.recommended || "none"})`,
             // BOS-3849: the card's one-line reason for the recommended answer, when it saved one.
-            ...(recommendedWhyLine({ options: card.options, recommendedOption: card.recommended, recommendedWhy: card.recommendedWhy }) ? [untrusted("decision card why", recommendedWhyLine({ options: card.options, recommendedOption: card.recommended, recommendedWhy: card.recommendedWhy })!)] : []),
+            ...(recommendedWhyLine({ options: card.options, recommendedOption: card.recommended, recommendedWhy: card.recommendedWhy, context: card.context }) ? [untrusted("decision card why", recommendedWhyLine({ options: card.options, recommendedOption: card.recommended, recommendedWhy: card.recommendedWhy, context: card.context })!)] : []),
             // The same steps lines as the list (BOS-2211), so reading one card by id doesn't hide them.
             ...cardStepLines((card.context ?? {}) as { triedFirst?: string; steps?: string[]; handSteps?: string[] }),
             card.answer ? `Answer: ${untrusted("decision card answer", card.answer)}${note}` : "Answer: not answered yet.",
@@ -236,8 +238,8 @@ export function registerDecisionTools(
                     ...(merge ? [`Merge state: ${merge}`] : []),
                     ...(signoff ? [signoff] : []),
                     ...(r.reasons?.length ? [`Why it ranks here: ${r.reasons.join("; ")}`] : []),
-                    `Options: ${(r.options as string[]).join(" | ") || "none"} (recommended: ${r.recommendedOption ?? "none"})`,
-                    ...(recommendedWhyLine({ options: r.options as string[], recommendedOption: r.recommendedOption, recommendedWhy: r.recommendedWhy }) ? [untrusted("decision card why", recommendedWhyLine({ options: r.options as string[], recommendedOption: r.recommendedOption, recommendedWhy: r.recommendedWhy })!)] : []),
+                    `Options: ${(r.options as string[]).join(" | ") || "none"} (recommended: ${recommendedAnswerText(r.recommendedOption)})`,
+                    ...(recommendedWhyLine({ options: r.options as string[], recommendedOption: r.recommendedOption, recommendedWhy: r.recommendedWhy, context: r.context }) ? [untrusted("decision card why", recommendedWhyLine({ options: r.options as string[], recommendedOption: r.recommendedOption, recommendedWhy: r.recommendedWhy, context: r.context })!)] : []),
                     ...(ctx.explain?.command ? [`Command: ${untrusted("decision card command", ctx.explain.command)}`] : []),
                     ...(ctx.planText ? ["Plan:", untrusted("decision card plan", ctx.planText.slice(0, 1500))] : []),
                     ...(ctx.output ? ["Last output:", untrusted("decision card check output", ctx.output.slice(0, 1500))] : []),
@@ -276,8 +278,8 @@ export function registerDecisionTools(
           open
             .map((d) => {
               const { planText: plan, explain, tempCleanup, workingCopy } = d.context as { planText?: string | null; explain?: { command?: string }; tempCleanup?: boolean; workingCopy?: unknown };
-              const why = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy });
-              return [`${d.id}: ${tempCleanup ? "TEMP-FILE CLEANUP: " : workingCopy ? "WORKING-COPY CLEANUP: " : ""}${d.question}`, ...staleLines(d.staleReason), ...(explain?.command ? [`Command: ${explain.command}`] : []), `Options: ${(d.options as string[]).filter((o) => o !== "Let the CEO decide").join(" | ")} (recommended: ${d.recommendedOption ?? "none"})`, ...(why ? [untrusted("decision card why", why)] : []), ...(plan ? ["Plan:", plan.slice(0, 8000)] : [])].join("\n");
+              const why = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy, context: d.context });
+              return [`${d.id}: ${tempCleanup ? "TEMP-FILE CLEANUP: " : workingCopy ? "WORKING-COPY CLEANUP: " : ""}${d.question}`, ...staleLines(d.staleReason), ...(explain?.command ? [`Command: ${explain.command}`] : []), `Options: ${(d.options as string[]).filter((o) => o !== "Let the CEO decide").join(" | ")} (recommended: ${recommendedAnswerText(d.recommendedOption)})`, ...(why ? [untrusted("decision card why", why)] : []), ...(plan ? ["Plan:", plan.slice(0, 8000)] : [])].join("\n");
             })
             .join("\n\n"),
         );
@@ -309,7 +311,7 @@ export function registerDecisionTools(
             // BOS-1660: the owner reads the question, options and triedFirst with host tokens filled; a recommendation or verdict names its option's new text.
             const filledAs = new Map(input.options.map((o, i) => [o, ask.options?.[i] ?? o]));
             const verdicts = input.optionVerdicts ? Object.fromEntries(Object.entries(input.optionVerdicts).map(([k, v]) => [filledAs.get(k) ?? k, v])) : undefined;
-            r = await decisions.advise({ id: input.id, companyId: scope.companyId, agentId: scope.agentId, outcome: "reissue", runId: scope.runId, question: ask.question ?? input.question, options: ask.options ?? input.options, recommended: filledAs.get(input.recommended) ?? input.recommended, triedFirst: (ask.triedFirst ?? input.triedFirst ?? "").trim(), steps: reissueSteps, ...(reissueSteps?.length && ask.stepSources ? { stepSources: ask.stepSources } : {}), ...(reissueSteps?.length && ask.opening ? { opening: ask.opening } : {}), lint: ask.lint, ...(verdicts ? { optionVerdicts: verdicts } : {}), ...(input.urgent ? { urgentWhy: input.urgentWhy!.trim() } : {}), ...(input.needsAttachment?.length ? { attachOptions: input.needsAttachment.map((o) => filledAs.get(o) ?? o) } : {}), ...(input.needsNote?.length ? { noteOptions: input.needsNote.map((o) => filledAs.get(o) ?? o) } : {}) });
+            r = await decisions.advise({ id: input.id, companyId: scope.companyId, agentId: scope.agentId, outcome: "reissue", runId: scope.runId, question: ask.question ?? input.question, options: ask.options ?? input.options, recommended: filledAs.get(input.recommended) ?? input.recommended, triedFirst: (ask.triedFirst ?? input.triedFirst ?? "").trim(), ...(input.recommendedWhy ? { recommendedWhy: input.recommendedWhy } : {}), steps: reissueSteps, ...(reissueSteps?.length && ask.stepSources ? { stepSources: ask.stepSources } : {}), ...(reissueSteps?.length && ask.opening ? { opening: ask.opening } : {}), lint: ask.lint, ...(verdicts ? { optionVerdicts: verdicts } : {}), ...(input.urgent ? { urgentWhy: input.urgentWhy!.trim() } : {}), ...(input.needsAttachment?.length ? { attachOptions: input.needsAttachment.map((o) => filledAs.get(o) ?? o) } : {}), ...(input.needsNote?.length ? { noteOptions: input.needsNote.map((o) => filledAs.get(o) ?? o) } : {}) });
           } else if (input.outcome === "advice") {
             const [card] = await db.select({ kind: decisionsTable.kind, context: decisionsTable.context }).from(decisionsTable).where(and(eq(decisionsTable.id, input.id), eq(decisionsTable.companyId, scope.companyId)));
             const permission = !!card && card.kind === "permission" && (card.context as { type?: string }).type === "permission";
@@ -486,12 +488,32 @@ export function registerDecisionTools(
             return fail(`This page came from a different diff (base ${d.baseCommit.slice(0, 12)}, head ${d.head.slice(0, 12)}; page 1 used base ${pin.baseCommit.slice(0, 12)}, head ${pin.head.slice(0, 12)}). Call review action diff again with no offset and no path to start again from the first page.`);
           }
           if (!pin) await review.saveDiffPin(rt.id, scope.agentId, { runId: scope.runId, baseCommit: d.baseCommit, head: d.head, diffHash, staleBase: d.staleBase ?? null });
+          const effectivePin = pin ?? { baseCommit: d.baseCommit, head: d.head };
           // BOS-1567: remember the head this diff showed, so submit can refuse an approval if the branch moved since.
-          await review.noteRead(input.ticketId, scope.agentId, d.head);
+          // BOS-4661: also remember which hand-written files it left out, for submit when the runner can't re-read the diff.
+          await review.noteRead(input.ticketId, scope.agentId, d.head, omittedHandWrittenFiles(d));
           const staleBase = pin ? (pin.staleBase ?? undefined) : d.staleBase;
           // Keep the agent's context in check: the file list always, the patch up to 60 KB.
           const files = d.files.map((f) => `${f.path} (+${f.added} -${f.removed})`).join("\n");
-          const paged = pageDiff({ diff: d.diff, path: input.path, offset: input.offset });
+          let paged: { text: string; error?: string };
+          if (input.path) {
+            // BOS-4661: ask for one changed file's diff (the runner can fetch it even when the full diff was cut).
+            const one = await review.diffPath(input.ticketId, input.path, scope.companyId, effectivePin, d);
+            const changed = one.files.length ? one.files : d.files.map((f) => f.path);
+            if (!changed.includes(input.path)) return fail(`${input.path} is not one of this branch's changed files, so there are no changes to show for it. Changed files:\n${changed.join("\n") || "(none)"}`);
+            if (one.cut && one.diff) {
+              // BOS-4661: when the runner returned only part of a file (its size cut), show that part with a plain cut note.
+              paged = pageDiff({ diff: one.diff, path: input.path, offset: input.offset, files: changed, truncated: one.truncated, cut: true });
+            } else if (one.cut || !one.diff) {
+              paged = {
+                text: `The runner cut the diff before ${input.path}'s changes, so the review tool could not show them (${one.truncated ? "the runner truncated the diff at its size limit" : "the runner returned no section for it"}).\nRead it with tickets file "${input.path}" at the branch head, or with git in the review copy: git diff ${d.baseCommit.slice(0, 12)}...HEAD -- "${input.path}".`,
+              };
+            } else {
+              paged = pageDiff({ diff: one.diff, path: input.path, offset: input.offset, files: changed, truncated: one.truncated, cut: one.cut });
+            }
+          } else {
+            paged = pageDiff({ diff: d.diff, offset: input.offset, files: d.files.map((f) => f.path), truncated: d.truncated, cutFiles: d.cutFiles });
+          }
           if (paged.error) return fail(paged.error);
           const patch = paged.text;
           // The "fixes live" marker is judged the same way (BOS-639): it heads the deploy card and pages the owner.
@@ -511,7 +533,13 @@ export function registerDecisionTools(
           // BOS-2986: a diff the runner couldn't measure from main says so first, and its file list isn't called the branch's.
           // BOS-3123: a branch that changes GitHub workflows says its new CI steps haven't run yet.
           const wfLine = workflowWarningLine(changedWorkflowFiles(d.files.map((f) => f.path)));
-          return text(`${uncommittedWarning(d.uncommitted)}${staleBaseWarning(staleBase)}${wfLine ? `WARNING: ${wfLine}\n\n` : ""}${checklist}${setup}${live}${squeeze}${gate}${siteShots}${EDGE_CASE_REVIEW_LINE}\n${TEST_SHAPES_REVIEW_LINE}\n${RUNNER_BLIND_REVIEW_LINE}\n\nBase ${d.baseCommit.slice(0, 12)}${staleBase ? " (the ticket's recorded start, not the merge-base with main)" : ""}, ${d.commits.length} commit(s).\n${diffFilesHeading(staleBase)}\n${files || "(none)"}\n\n${patch}${d.truncated ? "\n[diff truncated by the runner]" : ""}`);
+          const onlyGeneratedCapped = !!d.cutFiles?.length && d.cutFiles.every((c) => c.reason === "generated") && omittedHandWrittenFiles(d).length === 0;
+          const truncNote = d.truncated
+            ? onlyGeneratedCapped
+              ? "\n[diff truncated by the runner: only generated files were capped; every hand-written file is shown above.]"
+              : "\n[diff truncated by the runner]"
+            : "";
+          return text(`${uncommittedWarning(d.uncommitted)}${staleBaseWarning(staleBase)}${wfLine ? `WARNING: ${wfLine}\n\n` : ""}${checklist}${setup}${live}${squeeze}${gate}${siteShots}${EDGE_CASE_REVIEW_LINE}\n${TEST_SHAPES_REVIEW_LINE}\n${RUNNER_BLIND_REVIEW_LINE}\n\nBase ${d.baseCommit.slice(0, 12)}${staleBase ? " (the ticket's recorded start, not the merge-base with main)" : ""}, ${d.commits.length} commit(s).\n${diffFilesHeading(staleBase)}\n${files || "(none)"}\n\n${patch}${truncNote}`);
         }
         if (!input.verdict) return fail("Give the verdict.");
         // BOS-2864: a ticket made after the rule can't be approved holding a criterion no agent can observe from the runner.
@@ -531,6 +559,8 @@ export function registerDecisionTools(
             if (!rt.noCode) await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId: rt.id, trigger: "fixesLive" });
           }
           await record(db, { companyId: scope.companyId, agentId: scope.agentId, ticketId: rt.id, kind: "reorganised", summary: `${me.name} marked it as fixing a live problem: ${input.fixesLive.trim()}` });
+          // BOS-4743: marking a held ticket as a live fix re-checks its same-files hold at once.
+          if (rt.systemState === "review" && rt.reviewHeldAt) await hooks.reconsiderPriorityHold?.(rt.id).catch(() => undefined);
         }
         // "Passed, hold merge" (BOS-808): the pass stands and the merge waits for the tickets, decisions or date named.
         let hold: HoldInput | undefined;

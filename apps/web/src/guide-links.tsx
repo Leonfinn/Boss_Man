@@ -15,6 +15,7 @@ export const GUIDE_SLUGS = [
   "connect-a-claude-account",
   "what-agents-cost",
   "the-watchdog",
+  "work-outside-tickets",
   "board-and-decisions",
   "tasks-and-the-board",
   "review-and-risk",

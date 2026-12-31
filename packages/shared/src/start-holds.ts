@@ -3,6 +3,8 @@
 // short form for the Board card, a full form for the task page and the red bar, and a button where one makes sense.
 // The table is total, so a hold added without words fails the typecheck.
 
+import { inHandStartsWhenFull, inHandStartsWhenShort, type InHandHoldDetail } from "./work-in-hand.js";
+
 export const START_HOLD_CODES = [
   // The owner must act (red).
   "account",
@@ -78,6 +80,8 @@ export type StartHold = {
   attempt?: number | null;
   nextTryAt?: string | null;
   installing?: boolean | null;
+  /** BOS-4468: live work-in-hand detail for `hand_agent` and `hand_company`, so cards and task pages show "Starts when…". */
+  inHand?: InHandHoldDetail | null;
   /** BOS-5077: true when some agents in the company run on another program, for the red bar's second form. */
   otherPrograms?: boolean | null;
 };
@@ -493,7 +497,7 @@ function resolved(hold: ResolvedInput): Words {
   return v ? { ...base, ...v } : base;
 }
 
-type HoldFields = Pick<StartHold, "agentName" | "agentId" | "companyName" | "projectName" | "cardId" | "reason" | "until" | "ceoBlocked" | "workerOnly" | "kind" | "attempt" | "nextTryAt" | "installing" | "otherPrograms">;
+type HoldFields = Pick<StartHold, "agentName" | "agentId" | "companyName" | "projectName" | "cardId" | "reason" | "until" | "ceoBlocked" | "workerOnly" | "kind" | "attempt" | "nextTryAt" | "installing" | "otherPrograms" | "inHand">;
 type HoldSourced = Pick<StartHold, "code" | "variant"> & HoldFields;
 
 /** Soo's plain one-sentence reason per kind of failed Claude Code install (section H of the BOS-5074 words page). */
@@ -559,10 +563,30 @@ function fill(template: string, hold: HoldFields & { code?: StartHoldCode; varia
 }
 
 export function startHoldShort(hold: Pick<HoldSourced, "code" | "variant"> & HoldFields, nowMs?: number): string {
+  if ((hold.code === "hand_agent" || hold.code === "hand_company") && hold.inHand) {
+    const agent = holdWho(hold.agentName ?? (hold.inHand.full === "agent" ? hold.inHand.who : hold.inHand.alsoAgent?.who));
+    const company = hold.companyName?.trim() || (hold.inHand.full === "company" ? hold.inHand.who : hold.inHand.alsoCompany?.who) || null;
+    return inHandStartsWhenShort({
+      ...hold.inHand,
+      who: hold.inHand.full === "agent" ? agent : company,
+      ...(hold.inHand.alsoAgent ? { alsoAgent: { ...hold.inHand.alsoAgent, who: agent } } : {}),
+      ...(hold.inHand.alsoCompany ? { alsoCompany: { ...hold.inHand.alsoCompany, who: company } } : {}),
+    });
+  }
   return fill(resolved(hold).short, hold, undefined, nowMs);
 }
 
 export function startHoldFull(hold: Pick<HoldSourced, "code" | "variant"> & HoldFields, who?: string, nowMs?: number): string {
+  if ((hold.code === "hand_agent" || hold.code === "hand_company") && hold.inHand) {
+    const agent = who ?? holdWho(hold.agentName ?? (hold.inHand.full === "agent" ? hold.inHand.who : hold.inHand.alsoAgent?.who));
+    const company = hold.companyName?.trim() || (hold.inHand.full === "company" ? hold.inHand.who : hold.inHand.alsoCompany?.who) || null;
+    return inHandStartsWhenFull({
+      ...hold.inHand,
+      who: hold.inHand.full === "agent" ? agent : company,
+      ...(hold.inHand.alsoAgent ? { alsoAgent: { ...hold.inHand.alsoAgent, who: agent } } : {}),
+      ...(hold.inHand.alsoCompany ? { alsoCompany: { ...hold.inHand.alsoCompany, who: company } } : {}),
+    });
+  }
   return fill(resolved(hold).full, hold, who, nowMs);
 }
 

@@ -4,7 +4,7 @@
 // and holds low-priority work while a subscription window is nearly used up (R33).
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
-import { isShareHeldReason, SHARE_HELD_LIKE } from "@boss-man/shared";
+import { isShareHeldReason, SHARE_HELD_LIKE, shortWhyTitle } from "@boss-man/shared";
 import { CARRY_ON_MINUTES, CHATGPT_PLAN_AUTH_FEATURE, CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT, CHATGPT_PLAN_FORBIDDEN_PORTAL, CHATGPT_PLAN_OLD_RUNNER, CHATGPT_RENEWAL_WAIT, CHATGPT_SIGNIN_NEEDED, chatgptPlanForbidsWork, countsOnMeter, INSTRUCTION_HOLD_KINDS, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, SINGLE_DESIGN_LABEL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, SCRATCH_TICKET_CEILING_BYTES, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours, type StepDown } from "@boss-man/shared";
 import { chatgptWords } from "./chatgpt-signin.js";
 import type { ChapterLaunch } from "./chapters.js";
@@ -200,7 +200,9 @@ import { SITE_SHOTS_REVIEW_GUIDANCE } from "./site-shots-gate.js";
 import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
 import { serverIsGoLive } from "./go-live-wait.js";
-import { endHoldIfSame, heldBeforeReviewBy, holdStamp, isHeldBeforeReview, noteOverlapBlockerMerged, overlapHold, type HoldStamp } from "./overlap-hold.js";
+import { endHoldIfSame, heldBeforeReviewBy, holdStamp, isHeldBeforeReview, noteOverlapBlockerMerged, OVERLAP_PRIORITY_RELEASED_KIND, overlapHold, reconsiderOverlapHold, type HoldStamp, type ReconsiderResult } from "./overlap-hold.js";
+import { TRIAL_STEP_BUDGET_MS, trialWithin, type TrialRunners } from "./trial-clash.js";
+import type { ReturnHeldOutcome } from "./overlap-return.js";
 import { clearClashesOf } from "./branch-clashes.js";
 import { serverCompany } from "./server-company.js";
 import { previousRunNote } from "./run-trace.js";
@@ -455,7 +457,7 @@ export function schedulerService(
     /** The owner chat: its runs' folder and prompt. */
     chat?: { cwd(companyId: string, agentId: string): string; prompt(companyId: string, agentId: string): Promise<string>; claim(companyId: string, agentId: string, runId: string): Promise<unknown> };
     chapters?: { forLaunch(agent: typeof agents.$inferSelect, runId: string, wake: string): Promise<ChapterLaunch>; onLaunchFailed(runId: string): Promise<unknown> };
-    /** The head commit of a ticket's branch, read at launch for a stepped-down run so a commit is counted only if it moves (BOS-3726). */
+    /** The head commit of a ticket's branch: read at launch for a stepped-down run so a commit is counted only if it moves (BOS-3726), and for an unblocked wake note so it only names a change request still on that head (BOS-4580). */
     branchHead?: (ticketId: string) => Promise<string | null>;
     workspaceRoot?: string;
     /** A task of this feature started, so its status may need to follow. */
@@ -466,7 +468,7 @@ export function schedulerService(
     /** BOS-2968: records the files a ticket's branch changes (the runner diff), read by the overlap hold before reviews open. */
     recordFiles?: (ticketId: string) => Promise<unknown>;
     /** BOS-3143: a ticket whose same-file hold lifted goes back to review by itself when its branch is unchanged and merges cleanly (true: done, no wake). */
-    returnHeldToReview?: (ticketId: string, under?: HoldStamp) => Promise<boolean>;
+    returnHeldToReview?: (ticketId: string, under?: HoldStamp) => Promise<boolean | ReturnHeldOutcome>;
     now?: () => Date;
     /** The owner's quiet hours; agent wakes below high priority wait for them to end (R86). */
     quietHours?: () => Promise<QuietHours | null>;
@@ -508,6 +510,8 @@ export function schedulerService(
   };
   const now = deps.now ?? (() => new Date());
   const workspaceRoot = deps.workspaceRoot ?? "/home/node/workspaces";
+  const noteHead = async (ticketId: string, known?: string | null): Promise<string | null | undefined> =>
+    typeof known === "string" ? known : deps.branchHead ? await deps.branchHead(ticketId).catch(() => null) : undefined;
   const sharesPass = shareHolds(db, limits.quotaHoldAt, (m) => deps.log?.(m));
   const workKindGate = createWorkKindGate(db, { now, log: deps.log, quietHours: deps.quietHours });
 
@@ -1917,6 +1921,8 @@ export function schedulerService(
       cwd: chat ? chat.cwd(w.companyId, w.agentId) : runFolder(workspaceRoot, agent.id, { ticketId: workTicketId, reply }),
       // A PA never gets Claude's own shell, file or web tools, however it was woken (R87).
       ...(caps.boardToolsOnly ? { boardToolsOnly: true } : {}),
+      // BOS-4870: an owner chat run whose closing text is the reply; a PA answers through pa_reply instead.
+      ...(chat && agent.duty !== "assistant" ? { ownerChat: true } : {}),
       ...(!projectInstructions ? { projectInstructions: false } : {}),
       // A ticket in a project with a repo works in its own worktree and branch (R38).
       // A plan-first ticket starts in plan mode until its plan is approved (R40). Plan mode is the assignee's: a reviewer is never put in it (BOS-371),
@@ -1982,7 +1988,8 @@ export function schedulerService(
         kind: "budget",
         question: `${named} used ${usd(status.usedMicros)} of a ${usd(status.limitMicros)} budget ${window}. Work carries on, because this limit only asks. Raise it by half, make it a hard stop, or leave it as it is?`,
         options: [RAISE_BUDGET, HARD_STOP, LEAVE_BUDGET],
-        recommendedOption: RAISE_BUDGET,
+        recommendedOption: LEAVE_BUDGET,
+        recommendedWhy: `the safe choice. The budget stays at ${usd(status.limitMicros)} and still only asks, so work and spending carry on`,
         dedupeKey: `budget-ask:${policy.id}:${status.bounds.start?.toISOString() ?? "all"}:${policy.limitMicros}`,
         context: { type: "budget_limit", policyId: policy.id },
       })
@@ -3782,6 +3789,7 @@ export function schedulerService(
                 question: `${wt.projectName} reached its monthly cap of $${(wt.monthlyCap / 1e6).toFixed(2)} ($${(spent / 1e6).toFixed(2)} spent this month). Raise the cap by half, or keep it paused until next month?`,
                 options: ["Raise the cap by half", "Keep it paused"],
                 recommendedOption: "Keep it paused",
+                recommendedWhy: `the safe choice. ${wt.projectName} stays paused until next month and spends no more`,
                 dedupeKey: `project-cap:${wt.projectId}:${month.toISOString().slice(0, 7)}:${wt.monthlyCap}`,
                 context: { type: "project_cap", projectId: wt.projectId },
               })
@@ -3811,6 +3819,7 @@ export function schedulerService(
                 question: `"${wt!.title}" has used $${(total / 1e6).toFixed(2)} of its $${(ticketCap / 1e6).toFixed(2)} cap across all its runs. Raise the cap by half, or stop work on it?`,
                 options: ["Raise the cap by half", "Stop work on it"],
                 recommendedOption: "Stop work on it",
+                recommendedWhy: `the safe choice. "${shortWhyTitle(wt!.title)}" stops here and spends no more; other work carries on`,
                 dedupeKey: `ticket-cap:${w.ticketId}:${ticketCap}`,
                 context: { type: "ticket_cap", ticketId: w.ticketId },
               })
@@ -3932,6 +3941,36 @@ export function schedulerService(
       return runner ? deps.runners.send(runner.id, { type: "workspace.release", projectId: t.projectId, ticketId }) : false;
     },
 
+    /**
+     * BOS-4743: a ticket held before review that is marked urgent or as a live fix is re-checked at once, using the
+     * same overlapHold with a fresh trial merge. When that lifts the hold, its reviews open now; when it still holds
+     * (the ticket ahead is urgent too) or the runner gave no answer (the hold stays for the sweep to try again),
+     * nothing changes. Never throws.
+     */
+    async reconsiderPriorityHold(ticketId: string, trial?: TrialRunners): Promise<ReconsiderResult> {
+      // BOS-4573: remember the hold before the trial waits on the runner. A newer hold landing meanwhile must stand.
+      const began = await holdStamp(db, ticketId);
+      if (!began) return { outcome: "not_held" };
+      const r = await reconsiderOverlapHold(db, ticketId, { trial: trial ?? trialWithin(deps.runners, TRIAL_STEP_BUDGET_MS), now });
+      if (r.outcome !== "lifted" || !r.release) return r;
+      const at = now();
+      const t = await endHoldIfSame(db, ticketId, began, async (tx) => {
+        const [u] = await tx
+          .update(tickets)
+          .set({ reviewHeldAt: null, stateNote: r.release!.stateNote, stateNoteAt: at, stateNoteStaleAt: null, lastActivityAt: at })
+          .where(and(eq(tickets.id, ticketId), eq(tickets.systemState, "review"), isNotNull(tickets.reviewHeldAt)))
+          .returning();
+        if (!u) return null;
+        if (r.release!.note) await tx.insert(ticketMessages).values({ companyId: u.companyId, ticketId, author: "system", text: r.release!.note });
+        await record(tx, { companyId: u.companyId, ticketId, kind: OVERLAP_PRIORITY_RELEASED_KIND, summary: r.release!.stateNote, at });
+        return u;
+      });
+      if (!t) return { ...r, outcome: "not_held" };
+      const rows = await requestReviews(db, t);
+      await wakeReviewers(db, t, rows, (id, i) => this.notify(id, i), [t.assigneeAgentId]);
+      return r;
+    },
+
     /** BOS-4305: a run ended: if its ticket is done and no other run is on it, that ticket's working copy is freed now. */
     async releaseAfterRun(runId: string) {
       const [run] = await db.select({ ticketId: runs.ticketId }).from(runs).where(eq(runs.id, runId));
@@ -3988,7 +4027,7 @@ export function schedulerService(
         const key = `unblocked-parked:${ticketId}:${newest?.at ? newest.at.toISOString() : "none"}`;
         const [told] = await db.select({ id: activity.id }).from(activity).where(and(eq(activity.companyId, cur.companyId), eq(activity.kind, "watchdog"), sql`${activity.detail}->>'key' = ${key}`)).limit(1);
         if (told) return false;
-        const note = await unblockedNote(db, cur.id);
+        const note = await unblockedNote(db, cur.id, undefined, () => noteHead(cur.id));
         await this.notify(cur.assigneeAgentId, {
           ticketId: cur.id,
           reason: "unblocked",
@@ -3999,7 +4038,12 @@ export function schedulerService(
         return true;
       }
       // BOS-3143: the same-file hold lifted: an unchanged, cleanly merging branch goes back to review with no author run.
-      if (deps.returnHeldToReview && cur.assigneeAgentId && (await deps.returnHeldToReview(ticketId).catch(() => false))) return true;
+      let releaseHead: string | null | undefined;
+      if (deps.returnHeldToReview && cur.assigneeAgentId) {
+        const outcome = await deps.returnHeldToReview(ticketId).catch(() => false);
+        if (typeof outcome === "boolean" ? outcome : outcome.returned) return true;
+        if (typeof outcome !== "boolean") releaseHead = outcome.head;
+      }
       if (!cur.assigneeAgentId) {
         const [anyLink] = await db.select({ id: ticketDependencies.id }).from(ticketDependencies).where(eq(ticketDependencies.blockedTicketId, ticketId)).limit(1);
         if (!anyLink) return false;
@@ -4034,7 +4078,7 @@ export function schedulerService(
       }
       const t = await systemMoveTicket(db, { ticketId, from: ["backlog", "blocked"], to: "ready", reason: freedReason, now: now() });
       if (!t?.assigneeAgentId) return false;
-      await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id) });
+      await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id, undefined, () => noteHead(t.id, releaseHead)) });
       return true;
     },
 
@@ -4060,10 +4104,17 @@ export function schedulerService(
     async releaseHeldReview(cur: typeof tickets.$inferSelect, causedByRunId?: string | null): Promise<boolean> {
       const began = await holdStamp(db, cur.id);
       if (!began || (await heldBeforeReviewBy(db, cur.id)).length) return false;
-      if (deps.returnHeldToReview && cur.assigneeAgentId && (await deps.returnHeldToReview(cur.id, began).catch(() => false))) return true;
+      let releaseHead: string | null | undefined;
+      if (deps.returnHeldToReview && cur.assigneeAgentId) {
+        const outcome = await deps.returnHeldToReview(cur.id, began).catch(() => false);
+        if (typeof outcome === "boolean" ? outcome : outcome.returned) return true;
+        if (typeof outcome !== "boolean") releaseHead = outcome.head;
+      }
+      // BOS-4580: returnHeldToReview declined because an unanswered request for changes is on this head. Fall through
+      // to end the hold and send the ticket to Ready with a wake whose note opens with that request; reviews stay shut.
       const t = await endHoldIfSame(db, cur.id, began, (tx) => systemMoveTicket(tx, { ticketId: cur.id, from: ["review"], to: "ready", reason: "Boss Man: the same-files hold it was held behind lifted", now: now() }));
       if (!t?.assigneeAgentId) return !!t;
-      await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id) });
+      await this.notify(t.assigneeAgentId, { ticketId: t.id, reason: "unblocked", causedByRunId, note: await unblockedNote(db, t.id, undefined, () => noteHead(t.id, releaseHead)) });
       return true;
     },
 

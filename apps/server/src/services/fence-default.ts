@@ -266,6 +266,7 @@ export async function fenceDefaultSweep(db: Db, now: Date): Promise<{ raised: nu
           question,
           options: [FENCE_KEEP_STOPPED, FENCE_RUN_UNFENCED],
           recommendedOption: FENCE_KEEP_STOPPED,
+          recommendedWhy: "the safe choice. Chat with the CEO still works and agent work waits until the host can fence",
           dedupeKey: key,
           context: { type: "fence_unavailable" },
           createdAt: now,
@@ -291,10 +292,11 @@ export async function fenceDefaultSweep(db: Db, now: Date): Promise<{ raised: nu
           tier: "owner",
           question:
             `${c.name}'s agent fence is Off, but nobody chose that: Off was Boss Man's old default. ${FENCE_OFF_CONSEQUENCE}` +
-            ` This company's runner can fence agents. Switch it to Watch (recommended): agents run inside the fence, every refusal is written to the permission log, and nothing new is asked of you. Or keep it Off.` +
+            ` This company's runner can fence agents. Switch it to Watch: agents run inside the fence, every refusal is written to the permission log, and nothing new is asked of you. Or keep it Off.` +
             ` Nothing changes until you answer. You can change it later in Settings → Permissions → Agent fence.`,
           options: [FENCE_TO_WATCH, FENCE_KEEP_OFF],
           recommendedOption: FENCE_TO_WATCH,
+          recommendedWhy: "the host can fence agents, so Watch adds the fence and records refusals; nothing new is asked of you",
           dedupeKey: fenceCardKey(c.id),
           context: { type: "fence_default" },
           createdAt: now,
@@ -679,6 +681,7 @@ export async function guardHoldSweep(db: Db, now: Date): Promise<{ raised: numbe
           question,
           options: [GUARD_KEEP_STOPPED, GUARD_RUN_WITHOUT],
           recommendedOption: GUARD_KEEP_STOPPED,
+          recommendedWhy: "the safe choice. Chat with the CEO still works and agent work waits until the guard is fixed",
           dedupeKey: key,
           context: { type: "guard_unavailable" },
           createdAt: now,

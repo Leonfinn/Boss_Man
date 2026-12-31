@@ -43,6 +43,7 @@ const api = urlStub({
   "/api/decisions/with-team": [],
   "/api/decisions/closed-notices": [],
   "/api/decisions/tally": { open: 0, waiting: 0 },
+  "/api/companies/c1/company-lessons": { lessons: [] },
   "/api/health": () => ({ role: "leader", version: "1.2.0", commit: "aaaaaaaaaaaa", colour: null, startedAt: now() }),
   "/api/maintenance": { on: false, last: null },
   "/api/kill-switch": { paused: false },

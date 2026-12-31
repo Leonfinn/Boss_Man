@@ -336,6 +336,48 @@ describe("self-deploy (docs/09-self-deploy.md)", () => {
     expect(await c.open()).toHaveLength(0);
   });
 
+  it("gives the server and runner update cards Why lines that stay true while an approved update waits (BOS-3855)", async () => {
+    const one = (ctx = await setup());
+    await one.available();
+    await one.selfDeploy.sync();
+    expect((await one.open())[0]!.recommendedWhy).toBe("The merge queue is empty, so this is a good time to update.");
+
+    const two = (ctx = await setup());
+    await two.available({ commits: [{ sha: B, subject: "First fix" }, { sha: C, subject: "Second fix" }], paths: ["apps/server/src/a.ts", "apps/server/src/b.ts"] });
+    await two.selfDeploy.sync();
+    expect((await two.open())[0]!.recommendedWhy).toBe("The merge queue is empty, so this is a good time to update.");
+
+    const plain = (ctx = await setup());
+    await plain.available({ commits: [], paths: ["apps/server/src/x.ts"] });
+    await plain.selfDeploy.sync();
+    expect((await plain.open())[0]!.recommendedWhy).toBe("The merge queue is empty, so this is a good time to update.");
+
+    // A runner card works out its state for the Why line on every raise, not only from the Settings button.
+    const runnerCard = async (opts: { image: string | null; deployed: string; merges?: Array<[string, boolean]> }) => {
+      const c = (ctx = await setup());
+      const [co] = await c.db.select().from(companies).limit(1);
+      const [p] = await c.db.insert(projects).values({ companyId: co!.id, name: "Development" }).returning();
+      let number = 3800;
+      for (const [sha, touches] of opts.merges ?? []) {
+        await c.db.insert(tickets).values({ companyId: co!.id, projectId: p!.id, title: `Merge ${number}`, number: number, mergeCommit: sha, mergedAt: new Date(Date.now() + number++ * 60_000), touchesRunner: touches });
+      }
+      await c.db.insert(runners).values({ companyId: co!.id, tokenHash: "x", imageCommit: opts.image });
+      await c.available({ deployed: opts.deployed, tip: opts.deployed });
+      await c.selfDeploy.updateRunners();
+      return (await c.open())[0]!;
+    };
+
+    const needed = await runnerCard({ image: A, deployed: B, merges: [[A, false], [B, true]] });
+    expect(needed).toMatchObject({ context: { target: "runner" }, recommendedOption: "Update runners", recommendedWhy: "the runners are on older code; the new image is checked first" });
+    expect(needed.recommendedWhy).not.toContain("get time to finish");
+
+    const upToDate = await runnerCard({ image: B, deployed: B });
+    expect(upToDate).toMatchObject({ context: { target: "runner" }, recommendedOption: "Not now", recommendedWhy: "the runners are already up to date, so they would come back with the same code" });
+
+    const unknown = await runnerCard({ image: null, deployed: B });
+    expect(unknown).toMatchObject({ context: { target: "runner" }, recommendedOption: "Update runners", recommendedWhy: "Boss Man can't tell if the runners are up to date; updating puts them on the version the server runs" });
+  });
+
   it("lists only the cards a restart would reset on the update card, not every owner to-do (BOS-551)", async () => {
     const c = (ctx = await setup());
     const [co] = await c.db.select().from(companies);
@@ -3256,7 +3298,9 @@ describe("a by-hand update's steps outside the server outlive its live commit (B
     const same = await byId(c, todo!.id);
     expect(same.options).not.toContain("Quiet the machine first");
     expect(same.options).toContain("Done, it's applied");
-    expect(same.recommendedOption).toBe("Done, it's applied");
+    // BOS-3853 (D4): a report of done steps is not advice, so the card tags no button.
+    expect(same.recommendedOption).toBe("");
+    expect(same.recommendedWhy).toBeNull();
     expect(same.context).not.toHaveProperty("quiet");
   });
 

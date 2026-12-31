@@ -12,7 +12,8 @@ import { RUNNER_FEATURES } from "../src/protocol.js";
 // BOS-4886 adds "chatgpt-plan-auth" (28): the runner can run Codex on the ChatGPT plan's 1-hour access token.
 // BOS-4700 adds "verify-commit" (29): the runner runs workspace.verify in a fresh clone of its commit.
 // BOS-5077 adds "claude-pack-watch" (30): the runner notices Claude Code becoming ready and clears the hold.
-// BOS-3670 adds "instruction-files" (31): the runner lists and holds a project's own agent instruction files.
+// BOS-4661 adds "diff-path" (31): workspace.diff can return one file's diff.
+// BOS-3670 adds "instruction-files" (32): the runner lists and holds a project's own agent instruction files.
 const KNOWN_FEATURES = [
   "review-copy",
   "addons",
@@ -37,6 +38,7 @@ const KNOWN_FEATURES = [
   "branch-state",
   "migration-adopt",
   "instruction-files",
+  "diff-path",
   "antigravity",
   "trial-merge",
   "opencode-store-usage",

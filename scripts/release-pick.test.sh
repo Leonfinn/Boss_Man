@@ -478,8 +478,9 @@ fi
 grep -q "could not read the CI runs of $C4" "$S/err" || fail "the outage should be explained: $(cat "$S/err")"
 grep -q "try 1/2" "$S/err" || fail "a 503 on the CI list should be retried: $(cat "$S/err")"
 
-# 16. BOS-5090: QA walked C3 and its record landed after it (C4 here). A real run takes C3, not the newest commit; a
-# rehearsal still takes the newest one, which is what QA walks next.
+# 16. BOS-5090 / BOS-5160: QA walked C3 and its record (or a docs-only commit) landed after it (C4 here). Both a real
+# run and an unpressed rehearsal pick C3 when C3 can be released, even though C4 is covered and has images. When C3
+# cannot be released, a real run refuses and never substitutes another commit, while a rehearsal falls back as usual.
 reset; good "$C3"; good "$C4"
 # shellcheck disable=SC2016 # "$1 $2" is for the fake script to expand
 printf '#!/usr/bin/env bash\n[ "$1 $2" = "commit 0.1.0-beta.11" ] && echo %s\n' "$C3" >"$S/bin/fake-qa"; chmod +x "$S/bin/fake-qa"
@@ -487,15 +488,49 @@ qa_pick() { (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$
   GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme REHEARSAL="$1" PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err"); }
 out="$(qa_pick 0)"
 [ "$(field "$out" sha)" = "$C3" ] || fail "a real run should take the commit QA passed, got: $out"
-[ "$(field "$(qa_pick 1)" sha)" = "$C4" ] || fail "a rehearsal should still take the newest commit"
-# A passed commit that can't be released is never swapped for another.
+out="$(qa_pick 1)"
+[ "$(field "$out" sha)" = "$C3" ] || fail "a rehearsal should take the commit QA passed when it can be released, got: $out"
+# A passed commit that lacks an image: a real run refuses (never swaps), while a rehearsal falls back to C4.
 rm "$S/fake/img/boss-man-server_$(tagof "$C3")"
 out="$(qa_pick 0)"
 [ -z "$(field "$out" sha)" ] || fail "no other commit may stand in for the one QA passed, got: $out"
 case "$out" in refuse=*"QA passed ${C3:0:12}"*"images are not all published"*) ;; *) fail "a passed commit that cannot go fails the run and says why, got: $out" ;; esac
+out="$(qa_pick 1)"
+[ "$(field "$out" sha)" = "$C4" ] || fail "a rehearsal should fall back to C4 when the passed commit lacks images, got: $out"
+# A passed commit whose CI failed: a rehearsal falls back to C4, while a real run still refuses.
+reset; good "$C4"; published "$C3"; echo "$broken" >"$S/fake/ci/$C3"
+out="$(qa_pick 1)"
+[ "$(field "$out" sha)" = "$C4" ] || fail "a rehearsal should fall back to C4 when the passed commit failed CI, got: $out"
+case "$(qa_pick 0)" in refuse=*"QA passed ${C3:0:12}"*"main CI has not passed"*) ;; *) fail "a real run must still refuse a passed commit with failed CI" ;; esac
+# A registry outage while checking the passed commit still stops a rehearsal loudly rather than silently falling back.
+reset; good "$C3"; good "$C4"
+if (cd "$G" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" FAKE_DOCKER_503=1 RETRY_PAUSE=0 RETRY_TRIES=2 \
+  RELEASE_DOCS_GATE_SH="$S/bin/fake-gate" RELEASE_QA_GATE_SH="$S/bin/fake-qa" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
+  REHEARSAL=1 PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick) >"$S/out" 2>"$S/err"; then
+  fail "a registry outage on the passed commit must stop a rehearsal loudly"
+fi
+grep -q "the registry kept failing" "$S/err" || fail "registry outage on passed commit should explain the outage: $(cat "$S/err")"
+# A passed commit with no docs check covering it: a rehearsal falls back to C4 (covered, or uncovered if nothing is).
+reset; good "$C3"; good "$C4"; touch "$S/fake/uncovered/$C3"
+out="$(qa_pick 1)"
+[ "$(field "$out" sha)" = "$C4" ] || fail "a rehearsal should fall back to C4 when no docs check covers the passed commit, got: $out"
+touch "$S/fake/uncovered/$C4"
+out="$(qa_pick 1)"
+[ "$(field "$out" sha)" = "$C4" ] || fail "a rehearsal should still fall back to the newest uncovered commit, got: $out"
+# Nothing can be rehearsed at all: a rehearsal skips as usual rather than emitting a QA-pass refusal.
+reset; touch "$S/fake/uncovered/$C3"
+out="$(qa_pick 1)"
+case "$out" in skip=*) ;; *) fail "a rehearsal with no releasable commit should skip as usual, got: $out" ;; esac
+# No QA pass for this version: both rehearsal and real run pick the newest covered commit as today.
+reset; good "$C3"; good "$C4"
+# shellcheck disable=SC2016 # "$1 $2" is for the fake script to expand
+printf '#!/usr/bin/env bash\n[ "$1 $2" = "commit 0.1.0-beta.10" ] && echo %s\n' "$C3" >"$S/bin/fake-qa"; chmod +x "$S/bin/fake-qa"
+[ "$(field "$(qa_pick 1)" sha)" = "$C4" ] || fail "with no QA pass for this version a rehearsal should pick the newest commit"
+[ "$(field "$(qa_pick 0)" sha)" = "$C4" ] || fail "with no QA pass for this version a real run should pick the newest commit"
 
-# 17. BOS-5090, with the real docs and QA gates: QA walks X17, its pass lands, then a newer docs check is recorded. The
-# weekly run still releases X17. A walked commit no check covers is refused with advice about that commit.
+# 17. BOS-5090 / BOS-5160, with the real docs and QA gates: QA walks X17, its pass lands, then a newer docs check is
+# recorded. Both the weekly run and an unpressed rehearsal still pick X17. When the walked commit cannot be released
+# (uncovered, or behind a workflow change), a real run refuses with advice about it while a rehearsal falls back.
 G17="$S/repo17"; mkdir -p "$G17/apps/server/src" "$G17/docs/qa-passes"
 git -C "$G17" init -q -b main
 git -C "$G17" config user.email t@example.com; git -C "$G17" config user.name t
@@ -503,7 +538,7 @@ c17() { git -C "$G17" add -A; git -C "$G17" commit -qm "$@"; git -C "$G17" rev-p
 log17() { printf "# What's new\n\n<!-- Docs checked up to %s -->\n\n## 8 January 2026\n\n- New line.\n\n## 1 January 2026\n\n- Old line.\n" "$1" >"$G17/CHANGELOG.md"; }
 pass17() { { printf 'Version: 0.1.0-beta.11\nCommit: %s\n\n' "$1"; for step in install first-run add-subscription task update screens; do echo "- [pass] $step"; done; } >"$G17/docs/qa-passes/0.1.0-beta.11.md"; }
 pick17() { (cd "$G17" && env -i PATH="$S/bin:$PATH" HOME="$S" TMPDIR="$S" FAKE="$S/fake" GITHUB_REPOSITORY=acme/boss-man GITHUB_REPOSITORY_OWNER=acme \
-  PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err"); }
+  REHEARSAL="${1:-0}" PUBLISH_IMAGES="boss-man-server boss-man-launcher" "$REPO_ROOT/scripts/release-pick.sh" pick 2>"$S/err"); }
 echo one >"$G17/apps/server/src/a.ts"; printf "# What's new\n\n## 1 January 2026\n\n- Old line.\n" >"$G17/CHANGELOG.md"
 R17="$(c17 "the last release")"
 echo two >"$G17/apps/server/src/a.ts"; C17="$(c17 "code")"
@@ -513,17 +548,30 @@ echo three >"$G17/apps/server/src/a.ts"; D17="$(c17 "code after the walk")"
 log17 "$D17"; L17="$(c17 "a newer docs check")"
 git -C "$G17" update-ref refs/remotes/origin/main "$L17"
 reset; echo "$R17" >"$S/fake/target"; for c in "$X17" "$P17" "$D17" "$L17"; do good "$c"; done
-out="$(pick17)"
+out="$(pick17 0)"
 [ "$(field "$out" sha)" = "$X17" ] || fail "a newer docs check must not take the walked commit away, got: $out ($(cat "$S/err"))"
+out="$(pick17 1)"
+[ "$(field "$out" sha)" = "$X17" ] || fail "a rehearsal must also pick the walked commit over a newer covered commit, got: $out ($(cat "$S/err"))"
 # QA walked the code commit after the walk instead, and the line on main names neither it nor anything it holds after C17.
 log17 "$C17"; pass17 "$D17"; L18="$(c17 "QA's pass for an unchecked commit" --author="Test - QA <t@example.com>")"
 git -C "$G17" update-ref refs/remotes/origin/main "$L18"
-out="$(pick17)"
+out="$(pick17 0)"
 case "$out" in refuse=*"QA passed ${D17:0:12}"*"compare the docs with that commit itself"*) ;; *) fail "an unchecked walked commit needs its own check, got: $out ($(cat "$S/err"))" ;; esac
 [ "$(echo "$out" | wc -l)" = 1 ] || fail "the refusal is exactly one line, got: $out"
+out="$(pick17 1)"
+[ "$(field "$out" sha)" = "$P17" ] || fail "a rehearsal should fall back to the newest covered commit when QA's commit is uncovered, got: $out ($(cat "$S/err"))"
 mkdir -p "$G17/.github/workflows"; echo "on: push" >"$G17/.github/workflows/release.yml"; W17="$(c17 "workflow change")"
 git -C "$G17" update-ref refs/remotes/origin/main "$W17"
-out="$(pick17)"
+good "$W17"
+out="$(pick17 0)"
 case "$out" in refuse=*"workflow files changed after it"*"QA must walk a newer commit"*) ;; *) fail "a walked commit behind a workflow change needs a new walk, got: $out" ;; esac
+out="$(pick17 1)"
+[ "$(field "$out" sha)" = "$W17" ] || fail "a rehearsal should fall back to W17 when QA's commit is behind a workflow change, got: $out ($(cat "$S/err"))"
+# Even when the passed commit IS covered by its earlier docs check (X17), a workflow change after it makes a rehearsal fall back.
+pass17 "$X17"; P18="$(c17 "QA's pass for covered commit behind workflow change" --author="Test - QA <t@example.com>")"
+git -C "$G17" update-ref refs/remotes/origin/main "$P18"
+out="$(pick17 1)"
+[ "$(field "$out" sha)" = "$W17" ] || fail "a rehearsal should fall back to W17 when a covered passed commit is behind a workflow change, got: $out ($(cat "$S/err"))"
+grep -q "workflow files changed after it" "$S/err" || fail "the workflow-change fallback reason should be logged: $(cat "$S/err")"
 
 echo "release-pick.test.sh: ok"

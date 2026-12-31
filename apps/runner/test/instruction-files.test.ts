@@ -253,7 +253,7 @@ describe("a held run on the runner", () => {
     const plain = await run({ skills: [SKILL] });
     expect(plain).toMatchObject({ projectConfigOff: "1", externalSkillsOff: null });
     expect(plain.config.instructions).toEqual([expect.stringMatching(/AGENTS\.md$/)]);
-    expect(plain.config.plugin).toBeUndefined();
+    expect(plain.config.plugin).toEqual([expect.stringContaining("opencode-notes-plugin")]);
   });
 
   it("the plugin of a held OpenCode run cuts a subfolder's AGENTS.md off a read answer and leaves everything else alone", async () => {

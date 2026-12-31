@@ -165,6 +165,7 @@ describe("the fence stops being off by unspoken default (DR-049 point 3, BOS-940
     for (let i = 0; i < 3; i++) expect(await fenceDefaultSweep(c.db, new Date())).toMatchObject({ raised: 0 });
     const [card] = await cards(c);
     expect(card).toMatchObject({ status: "open", tier: "owner", options: [FENCE_TO_WATCH, FENCE_KEEP_OFF], recommendedOption: FENCE_TO_WATCH });
+    expect(card!.recommendedWhy).toBe("the host can fence agents, so Watch adds the fence and records refusals; nothing new is asked of you");
     expect(card!.question).toContain(FENCE_OFF_CONSEQUENCE);
     expect(await mode(c)).toEqual({ m: "off", at: null });
     // The CEO can neither answer nor withdraw it.
@@ -302,6 +303,7 @@ describe("no agent run goes unfenced unless the owner chose Off (BOS-373)", () =
     for (let i = 0; i < 3; i++) expect(await fenceDefaultSweep(c.db, new Date())).toMatchObject({ heldCards: 0 });
     const [card] = await heldCards(c);
     expect(card).toMatchObject({ status: "open", tier: "owner", options: [FENCE_KEEP_STOPPED, FENCE_RUN_UNFENCED], recommendedOption: FENCE_KEEP_STOPPED, dedupeKey: fenceUnavailableKey(c.company.id) });
+    expect(card!.recommendedWhy).toBe("the safe choice. Chat with the CEO still works and agent work waits until the host can fence");
     // Each answer says what happens next, and no host fix is promised (BOS-5076).
     expect(card!.question).toContain(SAFETY_WORDS.fence.keepNext);
     expect(card!.question).toContain(SAFETY_WORDS.fence.couldThen("App Co"));

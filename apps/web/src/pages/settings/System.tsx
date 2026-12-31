@@ -8,7 +8,7 @@ import { setHold, useHold } from "../../hold";
 import { MoreAbout } from "../../components/MoreAbout";
 import { Loader } from "../../components/Loader";
 import { Breakdown } from "../../components/Breakdown";
-import { CHECK_PEAK_GB, SCRATCH_TICKET_CEILING_BYTES, type Breakdown as BreakdownData } from "@boss-man/shared";
+import { CHECK_PEAK_GB, SCRATCH_TICKET_CEILING_BYTES, workInHandSettingsLine, type Breakdown as BreakdownData } from "@boss-man/shared";
 import { LoadError } from "../../components/LoadError";
 import { NumberField } from "../../components/NumberField";
 import { when } from "../Runs";
@@ -181,7 +181,7 @@ export function UpdateImpactTable({ days }: { days: UpdateImpactDay[] }) {
         The price of keeping Boss Man up to date, per day for the last 14 days: how many times the server was updated or restarted and the runners were updated, how long new runs and checks were kept from starting while an update waited, and how many merges a new server had to start again. Over 14 days that is {totalUpdates} update{totalUpdates === 1 ? "" : "s"} and {heldTimeWords(totalHeld)} of held starts. Nothing here changes what Boss Man does; it only makes the cost of frequent updates visible so it can be judged.
       </p>
       <div style={{ overflowX: "auto" }} data-testid="update-impact">
-        <table style={{ borderCollapse: "collapse", fontSize: 13, width: "100%", minWidth: 0 }}>
+        <table className="update-impact" style={{ borderCollapse: "collapse", fontSize: 13, width: "100%", minWidth: 0 }}>
           <thead>
             <tr className="muted" style={{ textAlign: "left" }}>
               <th style={{ ...impactHead, whiteSpace: "nowrap" }}>Day</th>
@@ -1457,7 +1457,7 @@ function HoldStarts({ v, onChange }: { v: { checks: string; owner: string }; onC
   );
 }
 
-type InHandView = { agent: number; company: number; kept: number; defaults: { agent: number; company: number; kept: number } };
+type InHandView = { agent: number; company: number; kept: number; defaults: { agent: number; company: number; kept: number }; byCompany?: Record<string, { count: number; mergedLast7Days: number; mergedPerDay: number }> };
 
 /**
  * Work in hand (BOS-4466) and tickets in progress (BOS-1029). A ticket is work in hand from its first start until it is merged,
@@ -1500,6 +1500,11 @@ export function WipLimits({ company, onChanged }: { company?: Company; onChanged
       <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
         <label htmlFor="hand-company">Work in hand, whole company</label>
         <input id="hand-company" type="number" min={1} max={1000} value={v.handCompany} onChange={(e) => setEdit({ ...v, handCompany: e.target.value })} style={{ width: 100 }} />
+        {company && h.byCompany?.[company.id] ? (
+          <p className="muted" style={{ fontSize: 14 }} data-testid="wih-measured">
+            {workInHandSettingsLine(h.byCompany[company.id]!)}
+          </p>
+        ) : null}
         <p className="muted" style={{ fontSize: 14 }} data-testid="kept-places">
           Default {h.defaults.company}. The last {h.kept} places are kept, so at most {h.kept} tickets hold one at a time. They stay open even when the company is already over its number. A ticket may take one if you or the CEO marked it urgent or as fixing a live fault, or if it is the first ticket of a chain that started work is waiting on. So may an urgent ticket Boss Man opens itself when a check on the main branch fails, a server or runner update fails, or a secret leaks. An agent already at its limit may go one over this way, one ticket at a time. An agent's own urgent or live-fix mark does not take one. Only you can change these limits; each change is written in the company's history.
         </p>

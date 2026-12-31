@@ -62,7 +62,7 @@ const leader = createLeader({
 const trustedProxies = (env.BOSSMAN_TRUSTED_PROXIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 const setupCode = await resolveInitialSetupCode({ db, master, env });
 
-const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, releaseResultWatch, secretScan, launcher, companyDelete, githubWatch, githubCalls, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, chatPush, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
+const { app, webhooks, linkSameLogin, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, releaseResultWatch, secretScan, launcher, companyDelete, githubWatch, githubCalls, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, chatPush, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
   db,
   master,
   setupCode,
@@ -103,6 +103,7 @@ const checkLimit = checkLimitReconciler({
   companies: async () => readCompanyNeeds(db, scheduler.limits),
   // BOS-4032: one card while the runners and other containers are promised more memory than the machine has.
   onBudget: runnerBudgetWatch(db, {
+    imageInstall: env.BOSSMAN_IMAGE_INSTALL === "1",
     homeCompany: () => serverCompany(db, { notify: (n) => notes.notify(n) }),
     raise: async (input) => {
       const r = await alerts.raise(input);
@@ -278,7 +279,11 @@ leader.onPromote(async () => {
   void repairRunSourcesOnce(db, (m) => app.log.info(m), (input) => alerts.raise(input as Parameters<typeof alerts.raise>[0]).then(() => undefined)).catch((err) => app.log.warn({ err }, "run-source repair failed"));
   // BOS-3586: once after this ships, link a default-model agent with no account (the built-in Wiki Maintainer, an
   // older Default hire) to a subscription that can run it, so its row names the plan. Once, guarded; never on a read.
-  void linkUnpaidDefaultAgentsOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "unpaid-agent backfill failed"));
+  // BOS-4727: then, at every start and whether or not that worked, put an agent whose company login is proven to be a shared
+  // plan's own on that plan, and take one off whose login no longer is.
+  void linkUnpaidDefaultAgentsOnce(db, (m) => app.log.info(m))
+    .catch((err) => app.log.warn({ err }, "unpaid-agent backfill failed"))
+    .then(linkSameLogin);
   // BOS-4425: once after this ships, put the planner's plan back on approved plan-first tickets whose stored plan an
   // approver's note replaced. Guarded by a setting so it runs once; a failure leaves the guard unset for the next start.
   void repairOverwrittenPlansOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "plan repair failed"));

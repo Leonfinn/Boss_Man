@@ -23,6 +23,7 @@ import { fittingSubscriptionForCompany, usableFundingSources } from "./services/
 import { planShareAccuracy } from "./services/plan-share.js";
 import { RUN_SOURCE_REPAIR_DONE, findMisBookedRuns, sourceCounts } from "./services/run-source-repair.js";
 import { AGENT_APPROVALS, AgentError, WIKI_MAINTAINER_HARNESS, agentsService, linkUnpaidDefaultAgents } from "./services/agents.js";
+import { isClaudeLoginName, linkSameLoginAgents } from "./services/unshared-agents.js";
 import { notesService } from "./services/agent-notes.js";
 import { modelsService } from "./services/models.js";
 import { modelProbeService } from "./services/model-probe.js";
@@ -92,7 +93,7 @@ import { failureRecorded, joinMainCiFailure, logFailureKey, noteCheckFailure } f
 import { isMainRerun } from "./services/main-rerun.js";
 import { mainFaultFor } from "./services/main-rot.js";
 import { alertClearing } from "./services/alert-clearing.js";
-import { ceoCanAct, googleStoppedText, stuckCeo } from "./services/google-stopped-card.js";
+import { ceoCanAct, googleAgents, googleStoppedText, ownerCardAgain, refreshOwnerCards, releaseStoppedCards, stoppedKey, stoppedOwnerKey, stuckCeo } from "./services/google-stopped-card.js";
 import { ceoStartCauseService, type CeoStartCause } from "./services/ceo-start-cause.js";
 import { closeInvalidCards } from "./services/card-validity.js";
 import { markStaleCards } from "./services/card-facts.js";
@@ -107,13 +108,14 @@ import { CompanyDeleteError, companyDeleteService } from "./services/company-del
 import { recoveryService } from "./services/recovery.js";
 import { holdView, openMergeFixRefs } from "./services/review-holds.js";
 import type { HoldStamp } from "./services/overlap-hold.js";
-import { cleanVerdictOf, oneAtATime, returnHeldToReview, type CleanVerdict } from "./services/overlap-return.js";
+import { cleanVerdictOf, oneAtATime, returnHeldToReviewOutcome, type CleanVerdict, type ReturnHeldOutcome } from "./services/overlap-return.js";
 import { isSignoffPending, MERGE_WAIT_MS, ReviewError, ReviewHeldError, reviewService } from "./services/review.js";
 import { CI_TIMING as CI_PUBLISH_TIMING, type CiTiming } from "./services/ci-publish.js";
 import { activeDeferredFor, ciPreflightService, homeCompanyOnly, type PreflightHoldState } from "./services/ci-preflight.js";
 import { preflightContext } from "./services/ci-preflight-context.js";
 import { checkPolicy as checkPolicyIn, effectivePolicy } from "./services/review-policy.js";
 import { listReviews } from "./services/review-kinds.js";
+import { TRIAL_STEP_BUDGET_MS, trialWithin } from "./services/trial-clash.js";
 import { openSignoffCard, signoffState } from "./services/signoff.js";
 import { loopGuards, type LoopLimits } from "./services/loop-guards.js";
 import { limitRequeue } from "./services/limit-requeue.js";
@@ -125,7 +127,7 @@ import { chooseFence, chooseGuard, computeFenceModePatch, featureStates, SafetyC
 import { workService, WorkError } from "./services/work.js";
 import { ticketLaneFacts } from "./services/ticket-lane.js";
 import { workingHoursNotes } from "./services/working-hours-note.js";
-import { refreshBriefs } from "./services/project-brief.js";
+import { companyLessonEntries, refreshBriefs, removeCompanyLesson } from "./services/project-brief.js";
 import { planningService } from "./services/planning.js";
 import { planShown, setPlanWakeHook } from "./services/plan-refs.js";
 import { chaptersService } from "./services/chapters.js";
@@ -178,7 +180,7 @@ import { meaningBriefLines, ticketMeaningEmbedLoop } from "./services/ticket-mea
 import { SecondOpinionSettings, secondOpinionService } from "./services/second-opinion.js";
 import { wikiService } from "./services/wiki.js";
 import { UPDATE_ALERT_REASON, DEFAULT_LIMITS, OWNER_OVERRIDE_PRIORITY, schedulerService, type Limits } from "./services/scheduler.js";
-import { WorkKindError, workKindSettingsService } from "./services/work-kind-settings.js";
+import { raiseStraightCard, WorkKindError, workKindSettingsService } from "./services/work-kind-settings.js";
 import { checkWakeModel, wakeModelOverview, writeWakeModelKind, WakeModelError } from "./services/wake-models.js";
 import { wizardMemoryLine, readRunnerAgents } from "./services/check-limit.js";
 import { exportCompany } from "./services/company-export.js";
@@ -470,6 +472,14 @@ export async function buildApp(opts: AppOptions) {
   });
   // BOS-2335: the second-account card closes when GIT_CI_TOKEN is granted, not at the next merge.
   watchCiTokenGrant(secretsSvc, db);
+  // BOS-4727: agents with no account whose company login is proven to be a shared plan's own go on that plan, and come off it
+  // when that is no longer so. Run at every start (main.ts) and when a login, a subscription or its shares change. It never
+  // throws. One pass at a time: the last one always reads the logins as the last change left them.
+  let lastLink: Promise<number> = Promise.resolve(0);
+  const linkSameLogin = () => (lastLink = lastLink.then(() => linkSameLoginAgents(db, { reveal: (id) => secretsSvc.reveal(id), log: (m) => app.log.info(m) })));
+  secretsSvc.onGrantChange(({ envName }) => {
+    if (isClaudeLoginName(envName)) void linkSameLogin();
+  });
   const rules = policyRulesService(db);
   const notes = notificationsService(db, { reveal: (id) => secretsSvc.reveal(id), now: opts.now, fetch: opts.fetch, log: (m) => app.log.warn(m) });
   // BOS-3866: unprompted owner-chat messages reach the owner's phone, batched and held in quiet hours.
@@ -749,13 +759,13 @@ export async function buildApp(opts: AppOptions) {
   // state and moving the ticket to Ready after the first already returned it to review.
   // BOS-4573: only releases of the same hold join. One for a newer hold must not take the older one's answer.
   // shortcut: in-process in-flight release dedupe; lost on restart harmlessly because a fresh release re-reads the ticket.
-  const releaseInFlight = new Map<string, Promise<boolean>>();
-  const releaseHeldOnce = (ticketId: string, under: HoldStamp | undefined, run: () => Promise<boolean>): Promise<boolean> => {
+  const releaseInFlight = new Map<string, Promise<ReturnHeldOutcome>>();
+  const releaseHeldOnce = (ticketId: string, under: HoldStamp | undefined, run: () => Promise<ReturnHeldOutcome>): Promise<ReturnHeldOutcome> => {
     const key = under ? `${ticketId}:${under.heldAt}:${under.holds}` : ticketId;
     const existing = releaseInFlight.get(key);
     if (existing) return existing;
     const p = run()
-      .catch(() => false)
+      .catch(() => ({ returned: false }))
       .finally(() => {
         if (releaseInFlight.get(key) === p) releaseInFlight.delete(key);
       });
@@ -782,7 +792,7 @@ export async function buildApp(opts: AppOptions) {
     // BOS-3143: `review`, `runners` and `checkHold` are built further down; this only runs when a same-file hold lifts.
     returnHeldToReview: (ticketId, under) =>
       releaseHeldOnce(ticketId, under, () =>
-        returnHeldToReview(db, ticketId, {
+        returnHeldToReviewOutcome(db, ticketId, {
           head: (id) => review.diff(id).then((d) => (d.unsynced ? null : d.head)).catch(() => null),
           cleanWithMain: async (id) => {
             const [t] = await db.select({ projectId: tickets.projectId, companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, id));
@@ -909,9 +919,24 @@ export async function buildApp(opts: AppOptions) {
     },
     // BOS-1954: the swap waited past its expected finish. Each affected company's CEO is woken once with only that
     // company's own work, through the reply lane (the only wake a drain lets through while work is going); the owner is not asked.
-    wakeCeo: async (companyId, note) => {
+    wakeCeo: async (companyId, note, owner) => {
       const [ceo] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"), isNull(agents.retiredAt)));
-      if (ceo) await scheduler.notify(ceo.id, { reason: UPDATE_ALERT_REASON, ticketId: null, priority: 4, note });
+      if (ceo) {
+        await scheduler.notify(ceo.id, {
+          reason: UPDATE_ALERT_REASON,
+          ticketId: null,
+          priority: 4,
+          note,
+          ownerCard: async () => {
+            const targetCo = owner?.dedupeKey ? ((await serverCompany(db)) ?? companyId) : companyId;
+            return !!(await raiseStraightCard(db, {
+              companyId: targetCo,
+              ...(owner?.dedupeKey ? { dedupeKey: owner.dedupeKey } : {}),
+              question: owner?.question ?? `${note}\n\nNo agent checked this first because “Update and host alerts” is set to “Straight to me”.`,
+            }));
+          },
+        });
+      }
     },
     // `sweeps` is built further down; this only runs when a hold lifts.
     afterHold: (since, toldRunIds) => sweeps.resumeAfterUpdate(since, toldRunIds),
@@ -1153,21 +1178,24 @@ export async function buildApp(opts: AppOptions) {
     // the CEO can't act (google-stopped-card.ts): at once when agy was seen to answer other programs, otherwise at the second reading
     // in a row, since one busy moment passes by itself. None while no agent here is on Google, or after the owner's own Sign out.
     // Every reading asks again who can act: the owner is told once the CEO gets stuck, and the CEO once it is free again.
-    const stoppedKey = `google-agy-stopped:${companyId}`;
-    const stoppedOwnerKey = `google-agy-stopped-owner:${companyId}`;
+    // BOS-4653: the owner has one card per stop, opened again and reworded rather than raised again.
     if (stopped) {
+      // A stop's first reading lets go of the last stop's cards too, in case the server was down when that one ended.
+      if (!wasStopped) await releaseStoppedCards(db, companyId);
       if (ownerSignedOut || !(stopped.sure || wasStopped)) return;
-      const waiting = await db.select({ id: agents.id, name: agents.name }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.fundingSourceId, source.id), isNull(agents.retiredAt)));
+      const waiting = await googleAgents(db, companyId);
       if (!waiting.length) return;
       const stuck = await stuckCeo(db, companyId, (id) => scheduler.ceoCanRun(id));
+      const question = googleStoppedText(stopped.reason, waiting.map((a) => a.name), stuck);
+      if (stuck && (await ownerCardAgain(db, companyId, question))) return;
       const raised = await alerts.raise({
         companyId,
         kind: stuck ? "google_agy_stopped_owner" : "google_agy_stopped",
         from: stuck ? "owner" : "ceo",
         ...(stuck ? { why: "Google agents are stopped and the CEO can't act on it" } : {}),
         about: waiting.map((a) => a.id),
-        question: googleStoppedText(stopped.reason, waiting.map((a) => a.name), stuck),
-        dedupeKey: stuck ? stoppedOwnerKey : stoppedKey,
+        question,
+        dedupeKey: stuck ? stoppedOwnerKey(companyId) : stoppedKey(companyId),
         clearWhen: [{ kind: "googleAgyStarts", companyId }, ...(stuck ? [{ kind: "ceoCanAct" as const, companyId }] : [])],
         context: { type: "question" },
       });
@@ -1176,8 +1204,7 @@ export async function buildApp(opts: AppOptions) {
     }
     if (wasStopped) {
       await clearing.check().then((closed) => (closed ? notes.syncDecisions() : null));
-      // An answered card keeps its key; let it go, so the next stop makes a new card.
-      await db.update(decisions).set({ dedupeKey: null }).where(and(inArray(decisions.dedupeKey, [stoppedKey, stoppedOwnerKey]), ne(decisions.status, "open")));
+      await releaseStoppedCards(db, companyId);
     }
     if (signedIn === true) {
       await clearing.check().then((closed) => (closed ? notes.syncDecisions() : null));
@@ -1377,6 +1404,8 @@ export async function buildApp(opts: AppOptions) {
   const sweeps = sweepService(db, {
     // BOS-4470: the trial merge that decides a same-files hold (no-reviewer cards) and the go-live re-test of today's holds.
     trialRunners: runners,
+    // BOS-4743: held tickets marked urgent or as a live fix are re-checked again each pass when the runner gave no answer.
+    ...{ reconsiderPriorityHold: (...args: Parameters<typeof scheduler.reconsiderPriorityHold>) => scheduler.reconsiderPriorityHold(...args) },
     // BOS-2160: a background step that throws is logged (the error buffer reads app.log.error) and, if it keeps failing, raises one alert (sweep-step-guard.ts).
     log: (message) => app.log.error(message),
     // BOS-2555: the owner's feed flag when a card answer's result never reached them.
@@ -1405,7 +1434,10 @@ export async function buildApp(opts: AppOptions) {
     // BOS-2581: a milestone the owner put in the CEO's hands turning At risk or Late; tells only.
     milestoneRisk: () => milestoneRisk.run(),
     // BOS-3715: an open ticket three or more finished ones wait on is marked urgent and the CEO told once.
-    raiseCrowded: () => raiseCrowdedBlockers(db, { wake: (input) => scheduler.wake(input), log: (message) => app.log.error(message) }),
+    raiseCrowded: () => {
+      const trial = trialWithin(runners, TRIAL_STEP_BUDGET_MS);
+      return raiseCrowdedBlockers(db, { wake: (input) => scheduler.wake(input), log: (message) => app.log.error(message), reconsiderPriorityHold: (ticketId) => scheduler.reconsiderPriorityHold(ticketId, trial) });
+    },
     // BOS-2863: an event check ends 7 days after go-live; it closes as "not observed" and its assignee is warned a day before.
     // BOS-2934: also the old watches, builds watching their own event, and builds left with only their check tickets.
     // BOS-3016: first, the one-time split of builds left Blocked on a watch with no check ticket, so this pass can close them.
@@ -1525,6 +1557,8 @@ export async function buildApp(opts: AppOptions) {
       return (await review.keptRound(t.id).catch(() => false)) ? undefined : scheduler.onTicketReview(t.id, null);
     },
     onFeature: (id) => feedback.syncFeature(id),
+    // BOS-4743: a held ticket marked urgent or as a live fix is re-checked at once with a fresh trial merge.
+    reconsiderPriorityHold: (ticketId, trial) => scheduler.reconsiderPriorityHold(ticketId, trial),
     // BOS-3264: a company's first project gives its starter regular jobs somewhere to live.
     onProject: (companyId) => starterJobs.ensure(companyId),
     // The board's "Approved, merging" cards say where their merge is (BOS-667). `review` is built below; this runs per request.
@@ -1618,6 +1652,8 @@ export async function buildApp(opts: AppOptions) {
     clearExpired: async () => {
       const n = await clearing.check();
       if (n) await notes.syncDecisions();
+      // BOS-4653: a card still open says what is true now, without waiting for the runner's next reading.
+      await refreshOwnerCards(db, (id) => scheduler.ceoCanRun(id)).catch((err) => app.log.error({ err }, "rewording the stopped Google agents' cards failed"));
       return n;
     },
     now: opts.now,
@@ -1764,9 +1800,9 @@ export async function buildApp(opts: AppOptions) {
     facts: () => hostFacts.sync(),
     homeCompany: serverCo,
     isOpen: async (dedupeKey) => (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, dedupeKey), eq(decisions.status, "open"))).limit(1)).length > 0,
-    card: async (dedupeKey) => (await db.select({ id: decisions.id, status: decisions.status, createdAt: decisions.createdAt, answer: decisions.answer }).from(decisions).where(eq(decisions.dedupeKey, dedupeKey)).orderBy(desc(decisions.createdAt)).limit(1))[0] ?? null,
+    card: async (dedupeKey) => (await db.select({ id: decisions.id, status: decisions.status, tier: decisions.tier, createdAt: decisions.createdAt, answer: decisions.answer }).from(decisions).where(eq(decisions.dedupeKey, dedupeKey)).orderBy(desc(decisions.createdAt)).limit(1))[0] ?? null,
     // BOS-3369: the streak's own card by id (answering frees the key), the receipt and the re-wake.
-    cardById: async (id) => (await db.select({ id: decisions.id, status: decisions.status, createdAt: decisions.createdAt, answer: decisions.answer }).from(decisions).where(eq(decisions.id, id)).limit(1))[0] ?? null,
+    cardById: async (id) => (await db.select({ id: decisions.id, status: decisions.status, tier: decisions.tier, createdAt: decisions.createdAt, answer: decisions.answer }).from(decisions).where(eq(decisions.id, id)).limit(1))[0] ?? null,
     ceoRanSince: async (companyId, since) =>
       (await db.select({ id: runsTable.id }).from(runsTable).innerJoin(agents, eq(agents.id, runsTable.agentId)).where(and(eq(runsTable.companyId, companyId), eq(agents.role, "ceo"), eq(runsTable.origin, HOST_WARNING_REASON), gte(runsTable.startedAt, since))).limit(1)).length > 0,
     wakeCeo: async (companyId, note) => {
@@ -1795,6 +1831,9 @@ export async function buildApp(opts: AppOptions) {
   const ceoStartCauses = ceoStartCauseService(db, {
     ceoRunBlock: (companyId) => scheduler.ceoRunBlock(companyId),
     startBlock: (companyId) => setup.startBlock(companyId),
+    launcherOn: () => launch.enabled,
+    launcherStatus: (companyId) => launch.status(companyId),
+    now: opts.now,
   });
   ceoStartCauseOf = (companyId) => ceoStartCauses.forCompany(companyId);
   const startHoldDeps = () => ({ isConnected: (id: string) => runners.isConnected(id), requireProof: !!opts.requireRunnerProof, now: opts.now?.() ?? new Date() });
@@ -1841,6 +1880,8 @@ export async function buildApp(opts: AppOptions) {
   });
   runners.setBranchHead(opts.branchHead ?? ((ticketId) => review.head(ticketId)));
   review.setWakeHook((agentId, w) => scheduler.notify(agentId, w));
+  // BOS-4580: unblocked wakes compare a change request's head with the branch's current head.
+  decisionsSvc.setHeadHook((ticketId) => (opts.branchHead ? opts.branchHead(ticketId) : review.head(ticketId)));
   // BOS-4499: the merge phase words for a running slot's fault (the same holderPhase wording server_status and the Merges tab use).
   liveMergePhases = async () =>
     new Map(
@@ -2057,11 +2098,24 @@ export async function buildApp(opts: AppOptions) {
     runnerCardOpen: () => selfDeploy.runnerCardOpen(),
     drainOn: async () => !!(await getHold(db)),
     notify: (n) => notes.notify(n),
-    tellCeo: (note) => selfDeploy.tellCeo(note),
+    tellCeo: (note, ownerCard) => selfDeploy.tellCeo(note, undefined, ownerCard),
     // BOS-2058: through the CEO's reply lane, which an update's hold never holds and no wait counts (wake-classes.ts PASSES_UPDATE_HOLD).
-    wakeCeo: async (note) => {
+    wakeCeo: async (note, owner) => {
       const ceo = await serverCeo(db, { notify: (n) => notes.notify(n) });
-      if (ceo) await scheduler.notify(ceo.id, { reason: UPDATE_ALERT_REASON, ticketId: null, priority: 4, note });
+      if (ceo) {
+        await scheduler.notify(ceo.id, {
+          reason: UPDATE_ALERT_REASON,
+          ticketId: null,
+          priority: 4,
+          note,
+          ownerCard: async () =>
+            !!(await raiseStraightCard(db, {
+              companyId: ceo.companyId,
+              ...(owner?.dedupeKey ? { dedupeKey: owner.dedupeKey } : {}),
+              question: owner?.question ?? `${note}\n\nNo agent checked this first because “Update and host alerts” is set to “Straight to me”.`,
+            })),
+        });
+      }
     },
     released: async () => {
       await review.gatePump();
@@ -2235,10 +2289,10 @@ export async function buildApp(opts: AppOptions) {
     isLeader: () => leader.isLeader(),
     log: (m) => app.log.warn(m),
     readNtfyRoute,
-    wakeCeo: async (note, reason) => {
+    wakeCeo: async (note, reason, ownerCard) => {
       const ceo = await serverCeo(db, { notify: (n) => notes.notify(n) });
       if (!ceo) return;
-      await scheduler.notify(ceo.id, { reason, note });
+      await scheduler.notify(ceo.id, { reason, note, ...(ownerCard ? { ownerCard } : {}) });
     },
     onContainers: async () => {
       await hostFacts.sync();
@@ -2265,7 +2319,7 @@ export async function buildApp(opts: AppOptions) {
   ciSweepEvery.unref();
   app.addHook("onClose", async () => { clearTimeout(ciSweepFirst); clearInterval(ciSweepEvery); });
   // BOS-2627: the roadmap tool lists each milestone's status and CEO plan as the page shows them, so it gets the roadmap's own service.
-  await mcpRoutes(app, db, { decisions: decisionsSvc, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, review, notes, chapters, work, planning: planningService(db, planningHooks), feedback, ticketChat, wiki, skills: skillsSvc, skillProposals, agents: agentsSvc, pa, images, watchdog, alerts, retro, serverStatus, funding, now: opts.now, hostFacts, deviceProfiles, addons: addonFacts, selfDeployCards: () => selfDeploy.cardFacts(), afterHoldRelease: (h) => selfDeploy.afterHoldRelease(h), checkRequests, githubWatch, ownerAnswerEmbedder: (companyId) => semantic.ownerAnswerEmbedder(companyId), ticketEmbedder: (companyId) => semantic.ticketEmbedder(companyId), gitTokenProbe }, { onTicketDone: (ticketId, runId) => Promise.all([scheduler.onTicketDone(ticketId, runId), decisionsSvc.withdrawMergeCardsForTicket(ticketId)]), onTicketReview: async (ticketId, agentId, runId) => ((await review.keptRound(ticketId).catch(() => false)) ? undefined : scheduler.onTicketReview(ticketId, agentId, runId)), nudge: (i) => scheduler.nudge(i), wake: (agentId, i) => scheduler.notify(agentId, i), onRunTicket: (ticketId, runId) => work.attachRun(ticketId, runId) });
+  await mcpRoutes(app, db, { decisions: decisionsSvc, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, review, notes, chapters, work, planning: planningService(db, planningHooks), feedback, ticketChat, wiki, skills: skillsSvc, skillProposals, agents: agentsSvc, pa, images, watchdog, alerts, retro, serverStatus, funding, now: opts.now, hostFacts, deviceProfiles, addons: addonFacts, selfDeployCards: () => selfDeploy.cardFacts(), afterHoldRelease: (h) => selfDeploy.afterHoldRelease(h), checkRequests, githubWatch, ownerAnswerEmbedder: (companyId) => semantic.ownerAnswerEmbedder(companyId), ticketEmbedder: (companyId) => semantic.ticketEmbedder(companyId), gitTokenProbe }, { onTicketDone: (ticketId, runId) => Promise.all([scheduler.onTicketDone(ticketId, runId), decisionsSvc.withdrawMergeCardsForTicket(ticketId)]), onTicketReview: async (ticketId, agentId, runId) => ((await review.keptRound(ticketId).catch(() => false)) ? undefined : scheduler.onTicketReview(ticketId, agentId, runId)), nudge: (i) => scheduler.nudge(i), wake: (agentId, i) => scheduler.notify(agentId, i), onRunTicket: (ticketId, runId) => work.attachRun(ticketId, runId), reconsiderPriorityHold: (ticketId) => scheduler.reconsiderPriorityHold(ticketId) });
   // The feedback portal's public API, on this listener too, so the owner can try it here.
   await portalRoutes(app, { feedback, secureCookies: opts.secureCookies ?? true, limits: opts.portalLimits, now: opts.now ? () => opts.now!().getTime() : undefined, mailer, portalUrl: opts.portalUrl });
 
@@ -2746,6 +2800,8 @@ export async function buildApp(opts: AppOptions) {
       const { id } = IdParam.parse(req.params);
       const body = SecretInput.pick({ value: true, acceptUnusualFormat: true, verify: true, endsOn: true }).parse(req.body);
       const result = await secretsSvc.rotate(id, body.value, body);
+      // A plan's own login may be given to no company, so no grant change says it was replaced (BOS-4727).
+      await linkSameLogin();
       return result ?? reply.code(404).send({ error: "not_found" });
     });
 
@@ -2761,7 +2817,9 @@ export async function buildApp(opts: AppOptions) {
 
     owner.delete("/api/secrets/:id", async (req, reply) => {
       const { id } = IdParam.parse(req.params);
-      return (await secretsSvc.remove(id)) ? reply.code(204).send() : reply.code(404).send({ error: "not_found" });
+      const removed = await secretsSvc.remove(id);
+      await linkSameLogin();
+      return removed ? reply.code(204).send() : reply.code(404).send({ error: "not_found" });
     });
 
     const GrantInput = z.object({
@@ -3040,6 +3098,7 @@ export async function buildApp(opts: AppOptions) {
         // BOS-3586: a plan connected after a company exists links its unpaid default-model agents (the built-in Wiki
         // Maintainer) straight away, without waiting for a restart. Only a subscription is linked; a key never is.
         if (row.kind === "subscription") await linkUnpaidDefaultAgents(db, undefined, (m) => app.log.info(m));
+        await linkSameLogin();
         return reply.code(201).send(row);
       }
       // Two saves at once: saveGoogle re-checks under one lock, so the second is refused here, not saved.
@@ -3113,6 +3172,7 @@ export async function buildApp(opts: AppOptions) {
         row = saved.row;
       } else row = await funding.update(id, patch);
       models.forget(id);
+      await linkSameLogin();
       return row;
     });
 
@@ -3332,7 +3392,7 @@ export async function buildApp(opts: AppOptions) {
     chatgptSigninRoutes(owner, chatgpt);
 
     // The Spend page's read (BOS-2194): routes/spend-report.ts.
-    spendReportRoutes(owner, db, { now: opts.now });
+    spendReportRoutes(owner, db, { now: opts.now, onSharesSaved: linkSameLogin });
 
     // The permission judge's agreement report (BOS-3001): routes/judge-report.ts, read-only.
     judgeReportRoutes(owner, db, { now: opts.now });
@@ -3640,7 +3700,14 @@ export async function buildApp(opts: AppOptions) {
       return { markdown: await buildBrief(db, { companyId: id, agentId: null, role: "ceo", since: null, now: opts.now?.() ?? new Date(), plain: true }) };
     });
     // The company wiki, semantic search settings and what each ticket produced (R69): routes/wiki.ts.
-    wikiRoutes(owner, { wiki, semantic, ownerAnswersNow: () => ownerAnswerEmbeds.run(), ticketMeaningNow: () => ticketMeaningEmbeds.run() });
+    wikiRoutes(owner, {
+      wiki,
+      semantic,
+      companyLessons: (companyId) => companyLessonEntries(db, companyId),
+      removeCompanyLesson: (companyId, text) => removeCompanyLesson(db, companyId, text),
+      ownerAnswersNow: () => ownerAnswerEmbeds.run(),
+      ticketMeaningNow: () => ticketMeaningEmbeds.run(),
+    });
     // The model second opinion on permission cards (BOS-338). The key is picked from Secrets, never sent back.
     owner.get("/api/companies/:id/second-opinion", async (req) => secondOpinion.settings(IdParam.parse(req.params).id));
     owner.put("/api/companies/:id/second-opinion", async (req, reply) => {
@@ -3715,10 +3782,19 @@ export async function buildApp(opts: AppOptions) {
       if (!f) return reply.code(404).send({ error: "not_found" });
       await db.update(featuresTable).set({ priorityOne: on }).where(eq(featuresTable.id, id));
       const open = and(eq(tickets.featureId, id), ne(tickets.systemState, "done"));
+      const returning = { id: tickets.id, projectId: tickets.projectId, systemState: tickets.systemState, reviewHeldAt: tickets.reviewHeldAt };
       const changed = on
-        ? await db.update(tickets).set({ urgent: true, urgentByOwner: true, keptMarkBy: "owner", keptMarkAt: new Date(), version: sql`${tickets.version} + 1` }).where(and(open, or(eq(tickets.urgent, false), eq(tickets.urgentByOwner, false)))).returning({ id: tickets.id, projectId: tickets.projectId })
-        : await db.update(tickets).set({ urgent: false, urgentByOwner: false, version: sql`${tickets.version} + 1` }).where(and(open, eq(tickets.urgentByOwner, true))).returning({ id: tickets.id, projectId: tickets.projectId });
+        ? await db.update(tickets).set({ urgent: true, urgentByOwner: true, keptMarkBy: "owner", keptMarkAt: new Date(), version: sql`${tickets.version} + 1` }).where(and(open, or(eq(tickets.urgent, false), eq(tickets.urgentByOwner, false)))).returning(returning)
+        : await db.update(tickets).set({ urgent: false, urgentByOwner: false, version: sql`${tickets.version} + 1` }).where(and(open, eq(tickets.urgentByOwner, true))).returning(returning);
       if (on) for (const c of changed) retierWaiting(c.projectId, c.id, 0);
+      // BOS-4743: a held ticket the switch just marked urgent is re-checked at once (this route writes the mark directly).
+      // Only held tickets are tried, sharing one bounded trial budget so a slow runner can't stall the owner's request N times.
+      if (on) {
+        const trial = trialWithin(runners, TRIAL_STEP_BUDGET_MS);
+        for (const c of changed) {
+          if (c.systemState === "review" && c.reviewHeldAt) await scheduler.reconsiderPriorityHold(c.id, trial).catch(() => undefined);
+        }
+      }
       // BOS-2090: urgent tasks get past the usage hold, so each task the switch changed leaves a line saying when and why.
       const at = new Date();
       const summary = on ? `Owner turned on Priority 1 for feature "${f.title}": this task now goes first` : `Owner turned off Priority 1 for feature "${f.title}"`;
@@ -3768,6 +3844,7 @@ export async function buildApp(opts: AppOptions) {
       }).parse(req.body);
       const done: { id: string; ref: string | null }[] = [];
       const refused: { id: string; ref: string | null; reason: string }[] = [];
+      const priorityTrial = body.action.type === "priority" && body.action.on ? trialWithin(runners, TRIAL_STEP_BUDGET_MS) : undefined;
       for (const id of [...new Set(body.ids)]) {
         const [row] = await db.select({ number: tickets.number, prefix: companies.ticketPrefix }).from(tickets).innerJoin(companies, eq(companies.id, tickets.companyId)).where(eq(tickets.id, id));
         const ref = row ? ticketRef(row.prefix, row.number) : null;
@@ -3783,7 +3860,7 @@ export async function buildApp(opts: AppOptions) {
           } else if (a.type === "assign") {
             await work.updateTicket(id, { assigneeAgentId: a.assigneeAgentId });
           } else {
-            const updated = await work.updateTicket(id, { urgent: a.on, urgentByOwner: a.on, markedByOwner: true });
+            const updated = await work.updateTicket(id, { urgent: a.on, urgentByOwner: a.on, markedByOwner: true }, { priorityTrial });
             if (a.on) retierWaiting(updated.projectId, id, 0);
           }
           done.push({ id, ref });
@@ -4296,5 +4373,5 @@ export async function buildApp(opts: AppOptions) {
   const briefUpkeep = () => refreshBriefs(db, { work, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "check")).GIT_TOKEN, log: (m) => app.log.warn(m) });
   /** BOS-2159: removes login rows past their expiry (they are refused already; this stops the table growing). Returns how many. */
   const sweepExpiredSessions = async () => (await db.delete(sessions).where(lte(sessions.expiresAt, new Date())).returning({ h: sessions.tokenHash })).length;
-  return { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, companyDelete, setupReadback, githubWatch, githubCalls, githubWrites, githubRateLimit, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, releaseResultWatch, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chatPush, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
+  return { app, webhooks, linkSameLogin, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, companyDelete, setupReadback, githubWatch, githubCalls, githubWrites, githubRateLimit, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, releaseResultWatch, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chatPush, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
 }

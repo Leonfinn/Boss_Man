@@ -272,11 +272,11 @@ export function settingsPanels(): Screen[] {
   const from = settings.body.indexOf("const panels");
   const to = settings.body.indexOf("\n  };", from);
   const region = settings.body.slice(from, to);
-  const keys = [...region.matchAll(/^ {4}(\w+): /gm)];
+  const keys = [...region.matchAll(/^ {4}(?:"([\w-]+)"|(\w+)): /gm)];
   const embedded: Record<string, string[]> = { secrets: ["Secrets"], permissions: ["Rules"] };
   return keys.map((k, i) => {
     const code = region.slice(k.index!, i + 1 < keys.length ? keys[i + 1]!.index! : region.length);
-    const id = k[1]!;
+    const id = (k[1] ?? k[2])!;
     const tags = [...code.matchAll(/<([A-Z]\w*)/g)].map((m) => m[0]).join(" ");
     const roots = usesIn(settingsFile, tags);
     for (const e of embedded[id] ?? []) {

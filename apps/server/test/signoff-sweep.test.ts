@@ -126,9 +126,88 @@ describe("the files count on a sign-off card (BOS-1236)", () => {
     const id = await raiseSignoffCard(c.db, ticket, { reviewer: "Sam", reviewerAgentId: c.senior.id, head: "b".repeat(40), files: 7 });
     const filesOf = async () => ((await c.req("GET", "/api/decisions")).json() as Array<{ id: string; context: { files?: number | null } }>).find((d) => d.id === id)!.context.files;
     expect(await filesOf()).toBe(7);
+    const whyOf = async (cardId: string) => (await c.db.select().from(decisions).where(eq(decisions.id, cardId)))[0]!.recommendedWhy;
+    // BOS-3855: the Why line is built from this ticket's own reviews and last quick check.
+    expect(await whyOf(id)).toBe("1 review passed (code), and the work is checked before it merges");
+    await c.db.insert(checkJobs).values({ companyId: c.company.id, projectId: ticket.projectId, ticketId: t.id, kind: "pre_review", scope: "quick", commit: "b".repeat(40), tree: "3".repeat(40), state: "passed", exitCode: 0, endedAt: new Date() });
     const id2 = await raiseSignoffCard(c.db, ticket, { reviewer: "Sam", reviewerAgentId: c.senior.id, head: "b".repeat(40) });
+    expect(await whyOf(id2)).toBe("1 review passed (code) and the quick check passed");
     const listed = ((await c.req("GET", "/api/decisions")).json() as Array<{ id: string; context: { files?: number | null } }>).find((d) => d.id === id2)!;
     expect(listed.context.files).toBeNull();
+  });
+
+  it("builds the Why line from the reviews and check it has: overruled, failed, none, waiting and a project with no repo (BOS-3855)", async () => {
+    const { signoffWhy } = await import("../src/services/signoff.js");
+    const at = new Date().toISOString();
+    const reviews = [
+      { name: "A", kind: "code", verdict: "passed" as const },
+      { name: "B", kind: "security", verdict: "overruled" as const },
+    ];
+    expect(signoffWhy({ reviews, quickCheck: null })).toBe("1 review passed (code) and 1 was overruled (security), and the work is checked before it merges");
+    expect(signoffWhy({ reviews: [], quickCheck: null })).toBe("the reviewer approved it, and the work is checked before it merges");
+    expect(signoffWhy({ reviews, quickCheck: { result: "passed", sha: "a", at } })).toBe(
+      "1 review passed (code) and 1 was overruled (security), and the quick check passed",
+    );
+    expect(signoffWhy({ reviews, quickCheck: { result: "failed", sha: "a", at } })).toBe(
+      "1 review passed (code) and 1 was overruled (security). The last quick check failed, but the work is checked again before it merges",
+    );
+    expect(signoffWhy({ reviews: [{ name: "A", kind: "security", verdict: "overruled" }], quickCheck: { result: "passed", sha: "a", at } })).toBe(
+      "1 review was overruled (security), and the quick check passed",
+    );
+    expect(
+      signoffWhy({
+        reviews: [
+          { name: "A", kind: "code", verdict: "overruled" },
+          { name: "B", kind: "security", verdict: "overruled" },
+        ],
+        quickCheck: { result: "passed", sha: "a", at },
+      }),
+    ).toBe("2 reviews were overruled (code, security), and the quick check passed");
+    // The "No agent can review it" card: the owner's approval settles the reviews nobody took, and an open agent
+    // review holds up the merge (BOS-3855).
+    expect(signoffWhy({ reviews: [], quickCheck: null }, { noReviewer: true })).toBe("your approval is the only review it gets, and the work is checked before it merges");
+    expect(signoffWhy({ reviews: [{ name: "A", kind: "security", verdict: "waiting", heldByOwner: true }], quickCheck: null }, { noReviewer: true })).toBe(
+      "your approval is the only security review it gets, and the work is checked before it merges",
+    );
+    expect(
+      signoffWhy(
+        {
+          reviews: [
+            { name: "A", kind: "code", verdict: "passed" },
+            { name: "B", kind: "security", verdict: "waiting", heldByOwner: true },
+          ],
+          quickCheck: { result: "passed", sha: "a", at },
+        },
+        { noReviewer: true },
+      ),
+    ).toBe("1 review passed (code). Your approval is the only security review it gets, and the quick check passed");
+    expect(
+      signoffWhy(
+        {
+          reviews: [
+            { name: "A", kind: "code", verdict: "passed" },
+            { name: "B", kind: "security", verdict: "waiting", heldByOwner: true },
+            { name: "C", kind: "infra", verdict: "waiting", heldByOwner: false },
+          ],
+          quickCheck: { result: "passed", sha: "a", at },
+        },
+        { noReviewer: true },
+      ),
+    ).toBe("1 review passed (code). Your approval is the only security review it gets. The infra review isn't finished, so nothing merges yet");
+    expect(
+      signoffWhy(
+        {
+          reviews: [
+            { name: "A", kind: "code", verdict: "passed" },
+            { name: "B", kind: "security", verdict: "overruled" },
+            { name: "C", kind: "infra", verdict: "waiting", heldByOwner: true },
+          ],
+          quickCheck: { result: "failed", sha: "a", at },
+        },
+        { noReviewer: true },
+      ),
+    ).toBe("your approval is the only infra review it gets. The last quick check failed, but the work is checked again before it merges");
+    expect(signoffWhy({ reviews: [{ name: "A", kind: "code", verdict: "passed" }], quickCheck: null }, { noRepo: true })).toBe("1 review passed (code)");
   });
 });
 
@@ -466,6 +545,22 @@ describe("a signed-off head may only sit in review (BOS-1879)", () => {
     expect((await c.row(fresh.id)).systemState).toBe("in_progress");
     expect((await c.row(unsigned.id)).systemState).toBe("in_progress");
   });
+
+  it("BOS-4580: leaves a signed-off ticket alone while a reviewer's request for changes on that head is unanswered", async () => {
+    const c = await setup();
+    const { sweepSignedOffStuck } = await import("../src/services/signoff.js");
+    const old = new Date(Date.now() - 3 * 3_600_000);
+    const stuck = await c.approvedHighRisk();
+    await c.signedOffCard(stuck.id, "b".repeat(40));
+    await c.db.update(tickets).set({ systemState: "in_progress", stateChangedAt: old }).where(eq(tickets.id, stuck.id));
+    const [reqRow] = await c.db.insert(reviewRequests).values({ ticketId: stuck.id, kind: "code", round: 2, status: "changes_requested", head: "b".repeat(40), notes: "Escape the filter." }).returning();
+    const head = async () => "b".repeat(40);
+    expect(await sweepSignedOffStuck(c.db, { headOf: head, now: new Date(), graceMs: 30 * 60_000 })).toBe(0);
+    expect((await c.row(stuck.id)).systemState).toBe("in_progress");
+    await c.db.update(reviewRequests).set({ status: "overruled" }).where(eq(reviewRequests.id, reqRow!.id));
+    expect(await sweepSignedOffStuck(c.db, { headOf: head, now: new Date(), graceMs: 30 * 60_000 })).toBe(1);
+    expect((await c.row(stuck.id)).systemState).toBe("review");
+  });
 });
 
 describe("a review no agent can take has a card too (BOS-2582, DR-021)", () => {
@@ -653,6 +748,24 @@ describe('no "no agent can review" card while a review asks for changes (BOS-457
     const rows = await c.db.select().from(reviewRequests).where(eq(reviewRequests.ticketId, t.id));
     expect(rows.find((r) => r.kind === "security")!.status).toBe("skipped");
     expect(rows.find((r) => r.kind === "code")!.status).toBe("changes_requested");
+  });
+
+  it("rebuilds the Why line on the open 'No agent can review it' card when an agent's review passes (BOS-3855)", async () => {
+    const c = await setup();
+    const t = await mkReviewTicket(c, "Infra passes while security waits for the owner");
+    await c.db.insert(reviewRequests).values([
+      { ticketId: t.id, kind: "infra", reviewerAgentId: c.senior.id, round: 1, seq: 0, status: "pending" },
+      { ticketId: t.id, kind: "security", reviewerAgentId: null, round: 1, seq: 1, status: "pending" },
+    ]);
+    const { sweepNoReviewerCards } = await import("../src/services/signoff.js");
+    expect(await sweepNoReviewerCards(c.db, undefined, async () => "b".repeat(40))).toBe(1);
+    const [card] = await c.cards(t.id, "open");
+    expect(card!.recommendedWhy).toBe("your approval is the only security review it gets. The infra review isn't finished, so nothing merges yet");
+    const result = await c.review.submit(t.id, { verdict: "approved", reviewer: "Sam", reviewerAgentId: c.senior.id, kind: "infra" });
+    expect(result).toMatchObject({ outcome: "waiting" });
+    const [after] = await c.cards(t.id, "open");
+    expect(after!.id).toBe(card!.id);
+    expect(after!.recommendedWhy).toBe("1 review passed (infra). Your approval is the only security review it gets, and the work is checked before it merges");
   });
 
   it("sends the ticket back when a review asks for changes while the only other open review has no reviewer (mixed round through submit)", async () => {

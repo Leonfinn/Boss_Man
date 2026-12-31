@@ -40,7 +40,11 @@ describe("colourName and frontAlias", () => {
 
 describe("checkLayout", () => {
   test("null returns without throwing", () => expect(() => checkLayout(null)).not.toThrow());
-  test("the current LAYOUT returns without throwing", () => expect(() => checkLayout(LAYOUT)).not.toThrow());
+  test("an older layout (1) still succeeds so restore/downgrade to beta.8 works", () => expect(() => checkLayout(1)).not.toThrow());
+  test("the current LAYOUT (2) returns without throwing", () => {
+    expect(LAYOUT).toBe(2);
+    expect(() => checkLayout(LAYOUT)).not.toThrow();
+  });
 
   test("LAYOUT + 1 throws layout_newer", () => {
     const err = refuseLayout(LAYOUT + 1);

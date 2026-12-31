@@ -1,0 +1,52 @@
+{
+  "/api/companies/c1/work-kind-positions": {
+    "kinds": [
+      { "kind": "chat", "label": "Chat with you", "position": null, "live": true },
+      { "kind": "colleagues", "label": "Messages between agents", "position": "wake", "live": true },
+      { "kind": "manager_cards", "label": "Cards and your answers", "position": "ceo_first", "live": true, "warning": "The CEO handled 3 cards in the last 14 days. With “Straight to me”, those would come to you instead.", "ceoHandled14d": 3 },
+      { "kind": "workflow_report", "label": "Workflow report", "position": "daily", "live": true },
+      { "kind": "stuck_watch", "label": "Stuck-work watch", "position": "boss_only", "live": true, "note": "Sam is the Scrum Master." },
+      { "kind": "plan_at_risk", "label": "Plan-at-risk alert", "position": "ceo_replans", "live": true, "note": "On for 2 of 5 milestones." },
+      { "kind": "update_alerts", "label": "Update and host alerts", "position": "ceo_first", "live": true, "warning": "The CEO handled 1 card in the last 14 days. With “Straight to me”, it would come to you instead.", "ceoHandled14d": 1 },
+      { "kind": "security", "label": "Security alerts", "position": "ceo_first", "live": true, "warning": "The CEO handled 0 cards in the last 14 days.", "ceoHandled14d": 0 },
+      { "kind": "meaning_search", "label": "Search by meaning", "position": "words_only", "live": true },
+      { "kind": "second_opinion", "label": "Second opinion on permission cards", "position": "rules_only", "live": true },
+      { "kind": "wiki_upkeep", "label": "Wiki upkeep", "position": "after_work", "live": true, "note": "No agent looks after the wiki, so nothing is filed whichever you choose." }
+    ]
+  },
+  "/api/companies/c1/work-kinds": {
+    "from": "2026-12-16T12:00:00.000Z",
+    "to": "2026-12-30T12:00:00.000Z",
+    "sources": [
+      { "id": "max", "name": "Claude Max" },
+      { "id": "router", "name": "OpenRouter" }
+    ],
+    "allSpend": { "costMicros": 100000000, "bySource": { "max": 90000000, "router": 10000000 } },
+    "outsideTickets": {
+      "kinds": [
+        { "kind": "chat", "label": "Chat with you", "note": "", "bossOwn": false, "runs": 584, "costMicros": 79140000, "changedNothing": 22, "changedRecorded": 41, "unpricedRuns": 0 },
+        { "kind": "manager_cards", "label": "Cards and your answers", "note": "", "bossOwn": false, "runs": 12, "costMicros": 3210000, "changedNothing": 1, "changedRecorded": 12, "unpricedRuns": 0 },
+        { "kind": "stuck_watch", "label": "Stuck-work watch", "note": "", "bossOwn": false, "runs": 7, "costMicros": 2100000, "changedNothing": 2, "changedRecorded": 7, "unpricedRuns": 0 },
+        { "kind": "workflow_report", "label": "Workflow report", "note": "", "bossOwn": false, "runs": 5, "costMicros": 1200000, "changedNothing": 0, "changedRecorded": 5, "unpricedRuns": 0 },
+        { "kind": "colleagues", "label": "Messages between agents", "note": "", "bossOwn": false, "runs": 4, "costMicros": 0, "changedNothing": 0, "changedRecorded": 4, "unpricedRuns": 4 },
+        { "kind": "security", "label": "Security alerts", "note": "", "bossOwn": false, "runs": 3, "costMicros": 600000, "changedNothing": 0, "changedRecorded": 3, "unpricedRuns": 0 },
+        { "kind": "update_alerts", "label": "Update and host alerts", "note": "", "bossOwn": false, "runs": 2, "costMicros": 400000, "changedNothing": 0, "changedRecorded": 2, "unpricedRuns": 0 },
+        { "kind": "plan_at_risk", "label": "Plan-at-risk alert", "note": "", "bossOwn": false, "runs": 1, "costMicros": 200000, "changedNothing": 0, "changedRecorded": 1, "unpricedRuns": 0 },
+        { "kind": "meaning_search", "label": "Search by meaning", "note": "", "bossOwn": true, "runs": 1210, "costMicros": 840000, "changedNothing": 0, "changedRecorded": 0, "unpricedRuns": 0 }
+      ],
+      "notItemised": { "runs": 0, "costMicros": 0, "bySource": {}, "reasons": [] },
+      "total": { "runs": 1828, "costMicros": 87490000, "bySource": { "max": 86650000, "router": 840000 } },
+      "calls": { "total": 1210, "bySource": { "router": 1210 } },
+      "money": { "parts": [], "leftover": { "key": "leftover", "label": "Not itemised", "value": 0, "share": 0 }, "total": 87490000 },
+      "count": { "parts": [], "leftover": { "key": "leftover", "label": "Not itemised", "value": 0, "share": 0 }, "total": 1828 }
+    },
+    "checksOnTickets": {
+      "kinds": [],
+      "notItemised": { "runs": 0, "costMicros": 0, "bySource": {}, "reasons": [] },
+      "total": { "runs": 0, "costMicros": 0, "bySource": {} },
+      "calls": { "total": 0, "bySource": {} },
+      "money": { "parts": [], "leftover": { "key": "leftover", "label": "Not itemised", "value": 0, "share": 0 }, "total": 0 },
+      "count": { "parts": [], "leftover": { "key": "leftover", "label": "Not itemised", "value": 0, "share": 0 }, "total": 0 }
+    }
+  }
+}

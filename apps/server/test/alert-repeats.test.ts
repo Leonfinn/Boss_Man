@@ -126,6 +126,7 @@ describe("cards raised without the ladder (BOS-4788)", () => {
     "services/setup-readback.ts": "one key per answered card",
     "services/signoff.ts": "one key per sign-off round",
     "services/sweeps.ts": "stale blockers are freed when answered; the catch-up summary is sent once on purpose",
+    "services/work-kind-settings.ts": "freed by releaseAnsweredKey after the quiet time; runner-need-unknown is also freed when seen clear",
   };
 
   it("are all accounted for", () => {

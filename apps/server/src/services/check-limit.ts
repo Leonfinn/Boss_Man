@@ -369,15 +369,116 @@ export function runnerMemoryOverText(b: LauncherBudget, memoryLimitSupported?: b
 }
 
 /**
+ * BOS-4103: the server and database have a memory limit (compose: 3g and 2g), and the host reserve covers them. This warns before
+ * either reaches it: at RESERVED_NEAR_SHARE of its limit (the highest readings are 0.55 GB and about 1.0 GB, so 2.4 and 1.6 GB are
+ * well above anything seen), and it closes once every one is under RESERVED_CALM_SHARE. The server's own memory also has the earlier
+ * 60% card of server-health.ts (BOS-640); this one is the only warning for the database, whose memory only the launcher can read.
+ */
+export const RESERVED_NEAR_SHARE = 0.8;
+export const RESERVED_CALM_SHARE = 0.7;
+export const RESERVED_MEMORY_ALERT_KEY = "alert:reserved-memory-near";
+export const RESERVED_USE_KEY = "reserved_memory_use";
+type ReservedKind = "server" | "database";
+type SavedReserved = { at: string; near: string[]; calm: boolean; raised: ReservedKind[] };
+
+type Reading = { name: string; memoryBytes: number; usedBytes?: number };
+const share = (r: Reading) => (r.usedBytes !== undefined && r.memoryBytes > 0 ? r.usedBytes / r.memoryBytes : null);
+/** By kind, not name: an update swaps the server's colour, so the container that raised the card may be gone for good. */
+const kindOf = (name: string): ReservedKind => (/(^|[-_])db([-_]\d+)?$/.test(name) ? "database" : "server");
+
+function reservedMemoryPart(kind: ReservedKind, r: Reading, imageInstall: boolean): string {
+  const using = `Boss Man's ${kind} is close to its memory limit: it is using ${gb(r.usedBytes!)} of ${gb(r.memoryBytes)} (${Math.round(share(r)! * 100)}%).`;
+  const bigger = `${Math.ceil(r.memoryBytes / GIB) + 1}g`;
+  if (kind === "server") {
+    const todo = imageInstall
+      ? "What to do: restart the server now, which frees its memory. Run `docker restart $(docker ps -q --filter label=com.bossman.colour)` on the machine that runs Boss Man (not yet confirmed on a real image install). Pages stop working for a minute or two. " +
+        "If this card comes back, report it on Boss Man's GitHub page: there is no tested way yet to give the server more room on this kind of install."
+      : "What to do: restart the server now, which frees its memory: Settings → Server and runner → Updates → Restart the server. " +
+        `If this card comes back, give the server more room, as long as this machine has memory to spare: set BOSSMAN_SERVER_MEMORY=${bigger} in the .env file Boss Man starts with, then restart the server the same way.`;
+    return `${using} It usually uses less than 1 GB. If it reaches the limit, it stops and restarts by itself. Pages stop working for a minute or two, then agents pick their work up again.\n\n${todo}`;
+  }
+  const how = imageInstall
+    ? `Set BOSSMAN_DB_MEMORY=${bigger} in images.env. Then, at a quiet moment, run \`docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy\` in the install folder. Boss Man is offline while the database restarts, usually for under a minute.`
+    : `Set BOSSMAN_DB_MEMORY=${bigger} in the .env file Boss Man starts with. Then, at a quiet moment, run \`docker compose up -d --no-deps db\` in your Boss Man folder, adding any \`-f\` files you normally start Boss Man with. Boss Man is offline for a few seconds while the database restarts.`;
+  return `${using} It usually uses about 1 GB. If it reaches the limit, it stops and usually recovers by itself. Pages and agents may show errors for a few seconds.\n\nWhat to do: give the database more room, as long as this machine has memory to spare. ${how}`;
+}
+
+/** The card's text: a part for each of the server and database that is near its limit. Never names a path or a host. */
+export function reservedMemoryText(reads: Reading[], imageInstall = false): string {
+  const parts = (["server", "database"] as const).flatMap((kind) => {
+    // An update can leave two servers near at once: only the higher reading is shown.
+    const [worst] = reads.filter((r) => kindOf(r.name) === kind && (share(r) ?? 0) >= RESERVED_NEAR_SHARE).sort((a, b) => share(b)! - share(a)!);
+    return worst ? [reservedMemoryPart(kind, worst, imageInstall)] : [];
+  });
+  return [...parts, `This card closes itself once the server and the database are both under ${Math.round(RESERVED_CALM_SHARE * 100)}% of their limits.`].join("\n\n");
+}
+
+/**
+ * True while the launcher still counts this install's own server or database as other containers: one from before BOS-4103, which
+ * sends no `reserved` list. On a source install it is only rebuilt by "Build and update runners", after the server that set the limits.
+ */
+export function countsOwnServerOrDb(b: LauncherBudget | null | undefined): boolean {
+  return !!b && b.reserved === undefined && b.others.some((o) => !o.runner && o.memoryBytes > 0 && /(^|[-_])(server|server-blue|server-green|db)([-_]\d+)?$/.test(o.name));
+}
+
+/**
+ * BOS-4103: whether to start a recreate for this runner: it is off its plan (runnerOff), except that while countsOwnServerOrDb the
+ * plan is too small, so only growth, or fewer check slots that the saved "Checks at once" asks for, counts.
+ */
+export function runnerDue(r: RunnerRow, lc: Pick<LauncherChecks, "slots" | "memoryBytes" | "budget" | "requested" | "memoryLimitSupported">): boolean {
+  if (!runnerOff(r, lc)) return false;
+  if (!countsOwnServerOrDb(lc.budget)) return true;
+  return (r.plannedBytes ?? lc.memoryBytes) > r.memoryBytes || (r.plannedSlots ?? lc.slots) > r.slots || (lc.requested !== null && r.slots > lc.requested);
+}
+
+/** For the closer: the last reading (from the launcher, in the last 10 minutes) has every limited container under RESERVED_CALM_SHARE. */
+export async function reservedMemoryOkReason(db: Db, now: Date): Promise<string | null> {
+  const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, RESERVED_USE_KEY));
+  const v = row?.value as Partial<SavedReserved> | undefined;
+  if (!v || v.calm !== true || typeof v.at !== "string" || now.getTime() - Date.parse(v.at) > 10 * 60_000) return null;
+  return `the server and database are under ${Math.round(RESERVED_CALM_SHARE * 100)}% of their memory limits again`;
+}
+
+/**
  * BOS-4032: after each reconciler pass, keeps the launcher's budget and raises one card while runners and other containers are
  * promised more memory than the machine has. It starts with the CEO (who can hand it to the owner) and closes itself
  * (runnerMemoryFits) once the sums fit. An older launcher sends no budget: nothing is kept or raised.
  */
-export function runnerBudgetWatch(db: Db, deps: { now?: () => Date; homeCompany: () => Promise<string | null>; raise: (input: AlertInput) => Promise<unknown>; isOpen?: (dedupeKey: string) => Promise<boolean> }) {
+export function runnerBudgetWatch(db: Db, deps: { now?: () => Date; homeCompany: () => Promise<string | null>; raise: (input: AlertInput) => Promise<unknown>; isOpen?: (dedupeKey: string) => Promise<boolean>; imageInstall?: boolean }) {
   const now = deps.now ?? (() => new Date());
   const isOpen = deps.isOpen ?? (async (key: string) => (await db.select({ id: decisions.id }).from(decisions).where(and(eq(decisions.dedupeKey, key), eq(decisions.status, "open"))).limit(1)).length > 0);
+  /** BOS-4103: keeps the last reading of the server's and database's memory, and raises one card while any is near its limit. */
+  async function reservedUse(b: LauncherBudget): Promise<void> {
+    const all = b.reserved ?? [];
+    const reads = all.filter((r) => share(r) !== null);
+    // An older launcher, or every reading failed: nothing is kept, so a card already open isn't closed on no news.
+    if (!all.length || (!reads.length && all.some((r) => r.memoryBytes > 0))) return;
+    const near = reads.filter((r) => share(r)! >= RESERVED_NEAR_SHARE);
+    const open = await isOpen(RESERVED_MEMORY_ALERT_KEY);
+    const [row] = open ? await db.select({ value: settings.value }).from(settings).where(eq(settings.key, RESERVED_USE_KEY)) : [];
+    const before = (row?.value as Partial<SavedReserved> | undefined)?.raised ?? [];
+    const raised = [...new Set([...before, ...near.map((r) => kindOf(r.name))])];
+    // Every limited one needs a reading of its own, and whichever raised the card must be there: a stopped or unread one is not calm.
+    const calm = all.every((r) => r.memoryBytes <= 0 || (share(r) ?? 1) < RESERVED_CALM_SHARE) && raised.every((k) => all.some((r) => kindOf(r.name) === k));
+    const value: SavedReserved = { at: now().toISOString(), near: near.map((r) => r.name), calm, raised };
+    await db.insert(settings).values({ key: RESERVED_USE_KEY, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
+    if (!near.length || open) return;
+    const companyId = await deps.homeCompany();
+    if (!companyId) return;
+    await deps.raise({
+      companyId,
+      kind: "reserved_memory_near",
+      from: "ceo",
+      why: "only the CEO or the owner can restart the server or change the host's .env",
+      question: reservedMemoryText(reads, deps.imageInstall),
+      dedupeKey: RESERVED_MEMORY_ALERT_KEY,
+      clearWhen: [{ kind: "reservedMemoryOk" }],
+      context: { reservedMemory: { containers: reads.map((r) => ({ name: r.name, usedBytes: r.usedBytes, limitBytes: r.memoryBytes })) } },
+    });
+  }
   return async (b: LauncherBudget | null | undefined, memoryLimitSupported?: boolean | null): Promise<"none" | "fits" | "open" | "raised"> => {
     if (!b) return "none";
+    await reservedUse(b).catch(() => undefined);
     // BOS-5070: where Docker can't limit memory, a limit that is too big does nothing; only a runner short of memory matters.
     const over = memoryLimitSupported === false ? (b.short?.length ?? 0) > 0 : b.over;
     const value: SavedBudget = {
@@ -493,12 +594,18 @@ export function checkLimitReconciler(deps: Deps) {
         offPasses = 0;
         return "waiting";
       }
-      await deps.onBudget?.(lc.budget, lc.memoryLimitSupported);
+      // BOS-4103: a launcher not yet rebuilt takes the new server and database limits off the runners' room. Its budget would raise a
+      // false over-the-machine card and its smaller plan would restart runners, so neither is acted on (runnerDue).
+      if (!countsOwnServerOrDb(lc.budget)) await deps.onBudget?.(lc.budget, lc.memoryLimitSupported);
       // Each runner against its own planned size when the launcher gives one (BOS-4032), else against the one plan.
-      const off = lc.runners.some((r) => runnerOff(r, lc!));
-      if (!off) {
+      const off = lc.runners.filter((r) => runnerOff(r, lc!));
+      if (!off.length) {
         offPasses = 0;
         return did;
+      }
+      if (!off.some((r) => runnerDue(r, lc!))) {
+        offPasses = 0;
+        return "waiting";
       }
       // Infra review: while the machine is not over-promised, a runner off its share must stay off for SETTLE_PASSES passes in a
       // row before every company is drained for it, so another stack recreating a runner (a minute or two) doesn't swap ours.

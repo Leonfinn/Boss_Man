@@ -282,7 +282,7 @@ describe("owner-answer memory (BOS-1593)", () => {
     const textOf = (r: unknown) => (r as { content: Array<{ text: string }> }).content[0]?.text ?? "";
     const isError = (r: unknown) => (r as { isError?: boolean }).isError === true;
     const raise = (cl: Client, question: string, extra: Record<string, unknown> = {}) =>
-      cl.callTool({ name: "raise_decision", arguments: { question, options: ["Yes", "No"], recommended: "Yes", triedFirst: "Read the ticket and the earlier tickets about it.", ...extra } });
+      cl.callTool({ name: "raise_decision", arguments: { question, options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "yes is the answer that was asked for", triedFirst: "Read the ticket and the earlier tickets about it.", ...extra } });
 
     it("replays 15 Nov: the CEO's go-public question on another ticket is refused and quotes the owner's answer from the day before", async () => {
       const c = (ctx = await setup());
@@ -386,7 +386,7 @@ describe("owner-answer memory (BOS-1593)", () => {
 
       const sm = (await c.req("POST", `/api/companies/${c.company.id}/agents`, { name: "Scrum Master" })).json() as { id: string };
       expect((await c.req("PATCH", `/api/companies/${c.company.id}/watchdog`, { scrumMasterAgentId: sm.id, enabled: true })).statusCode).toBe(200);
-      const smAsk = c.watchdog.raiseDecision(c.company.id, sm.id, randomUUID(), { ticketId: asking.id, question: "Send the weekly email on Sundays?", options: ["Yes", "No"], recommended: "No", triedFirst: "Read the ticket and its history.", reason: "the ticket has waited a day" });
+      const smAsk = c.watchdog.raiseDecision(c.company.id, sm.id, randomUUID(), { ticketId: asking.id, question: "Send the weekly email on Sundays?", options: ["Yes", "No"], recommended: "No", recommendedWhy: "the owner asked for no Sunday email", triedFirst: "Read the ticket and its history.", reason: "the ticket has waited a day" });
       await expect(smAsk).rejects.toThrow(/Never send the weekly email on Sundays\./);
     });
 
