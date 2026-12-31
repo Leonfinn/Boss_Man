@@ -44,6 +44,14 @@ export type WatchIncident = {
   evidenceFile: string | null;
 };
 
+export type WatchSettingSource = "settings" | "env" | "none";
+
+export type WatchSettingSources = {
+  heartbeat: { active: WatchSettingSource; envSet: boolean; envHost?: string };
+  ntfyAlert: { active: WatchSettingSource; envSet: boolean; envHost?: string; envTopic?: string; envHasToken?: boolean };
+  webhook: { active: WatchSettingSource; envSet: boolean; envHost?: string };
+};
+
 /** Secret-free watchman status included in GET /status (matches BOS-4025's outbox/watch.json shape). */
 export type WatchStatus = {
   version: 1;
@@ -55,6 +63,8 @@ export type WatchStatus = {
   /** BOS-4180: true only while the latest alert sent on `alertChannel` itself got a 2xx reply; a webhook's reply says nothing about ntfy. */
   alertDeliveryProved?: boolean;
   heartbeatConfigured: boolean;
+  /** BOS-4609: where the active outside heartbeat, explicit ntfy alert and webhook come from (secret-free: hostnames only). */
+  sources?: WatchSettingSources;
   downSince: string | null;
   pausedUntil: string | null;
   lastIncident: WatchIncident | null;
@@ -80,6 +90,23 @@ export type SyncedNtfyRoute = {
 
 export type AlertRouteInput = {
   ntfy: { url: string; topic: string; token: string | null } | null;
+};
+
+/** BOS-4609: explicit outside heartbeat and alert addresses saved in Settings and pushed via PUT /watch/config. */
+export type WatchNtfyAlertInput = {
+  url: string;
+  topic: string | null;
+  token: string | null;
+};
+
+export type WatchConfigInput = {
+  heartbeatUrl: string | null;
+  ntfyAlert: WatchNtfyAlertInput | null;
+  webhookUrl: string | null;
+};
+
+export type PersistedWatchConfig = WatchConfigInput & {
+  updatedAt: string;
 };
 
 export type ProxyProbeResult = { ok: true } | { ok: false; reason: string; held?: true };
@@ -165,6 +192,81 @@ const emptyWatchState = (): PersistedWatchState => ({
   lastNoChannelLogAt: null,
   held: false,
 });
+
+function parseHttpUrlStrict(raw: unknown, field: string, stripTrailingSlash = false): string {
+  if (typeof raw !== "string") throw new UpdaterError("bad_request", `${field} must be a string.`);
+  const trimmed = raw.trim();
+  const cleanUrl = stripTrailingSlash ? trimmed.replace(/\/+$/, "") : trimmed;
+  if (!cleanUrl || cleanUrl.length > 500 || /[\s\x00-\x1f]/.test(cleanUrl)) {
+    throw new UpdaterError("bad_request", `${field} is not a valid http(s) URL.`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(cleanUrl);
+  } catch {
+    throw new UpdaterError("bad_request", `${field} is not a valid http(s) URL.`);
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password) {
+    throw new UpdaterError("bad_request", `${field} must be an http(s) URL without embedded credentials.`);
+  }
+  return cleanUrl;
+}
+
+/** Validates PUT /watch/config payloads from the Boss Man server strictly (BOS-4609). Never echoes raw values. */
+export function parseWatchConfig(body: unknown): WatchConfigInput {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new UpdaterError("bad_request", "The watch config must be a JSON object.");
+  }
+  const obj = body as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  const allowed = ["heartbeatUrl", "ntfyAlert", "webhookUrl"];
+  if (keys.length !== allowed.length || !allowed.every((k) => Object.prototype.hasOwnProperty.call(obj, k))) {
+    throw new UpdaterError("bad_request", "The watch config must contain exactly heartbeatUrl, ntfyAlert and webhookUrl.");
+  }
+  const heartbeatUrl = obj.heartbeatUrl === null ? null : parseHttpUrlStrict(obj.heartbeatUrl, "heartbeatUrl", false);
+  const webhookUrl = obj.webhookUrl === null ? null : parseHttpUrlStrict(obj.webhookUrl, "webhookUrl", false);
+  let ntfyAlert: WatchNtfyAlertInput | null = null;
+  if (obj.ntfyAlert !== null) {
+    if (!obj.ntfyAlert || typeof obj.ntfyAlert !== "object" || Array.isArray(obj.ntfyAlert)) {
+      throw new UpdaterError("bad_request", "ntfyAlert must be an object or null.");
+    }
+    const nk = Object.keys(obj.ntfyAlert);
+    if (!nk.every((k) => k === "url" || k === "topic" || k === "token")) {
+      throw new UpdaterError("bad_request", "ntfyAlert may contain only url, topic and token.");
+    }
+    const { url, topic, token } = obj.ntfyAlert as Record<string, unknown>;
+    const cleanUrl = parseHttpUrlStrict(url, "ntfyAlert.url", true);
+    let cleanTopic: string | null = null;
+    if (topic !== undefined && topic !== null) {
+      if (typeof topic !== "string") throw new UpdaterError("bad_request", "ntfyAlert.topic must be a string or null.");
+      const t = topic.trim();
+      if (t) {
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(t)) {
+          throw new UpdaterError("bad_request", "ntfyAlert.topic must be 1 to 64 letters, digits, - or _.");
+        }
+        cleanTopic = t;
+      }
+    }
+    let cleanToken: string | null = null;
+    if (token !== undefined && token !== null) {
+      if (typeof token !== "string") throw new UpdaterError("bad_request", "ntfyAlert.token must be a string or null.");
+      const t = token.trim();
+      if (t.length > 500 || /[\r\n\x00-\x1f]/.test(t)) throw new UpdaterError("bad_request", "ntfyAlert.token is not valid.");
+      cleanToken = t || null;
+    }
+    ntfyAlert = { url: cleanUrl, topic: cleanTopic, token: cleanToken };
+  }
+  return { heartbeatUrl, ntfyAlert, webhookUrl };
+}
+
+function safeHost(url: string | null): string | undefined {
+  if (!url) return undefined;
+  try {
+    return new URL(url).host || undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /** Validates PUT /watch/alert-route payloads from the Boss Man server strictly. */
 export function parseAlertRoute(body: unknown): AlertRouteInput {
@@ -363,6 +465,7 @@ export function createWatchman(deps: WatchDeps) {
 
   const stateFile = path.join(cfg.stateDir, "watch-state.json");
   const ntfyFile = path.join(cfg.stateDir, "watch-ntfy.json");
+  const watchConfigFile = path.join(cfg.stateDir, "watch-config.json");
   const evidenceFile = path.join(cfg.stateDir, "watch-evidence.log");
   const evidencePrevFile = path.join(cfg.stateDir, "watch-evidence.prev.log");
 
@@ -372,14 +475,55 @@ export function createWatchman(deps: WatchDeps) {
   let recovering = false;
   let activeTickPromise: Promise<WatchStatus> | null = null;
 
+  function readSavedWatchConfig(): PersistedWatchConfig | null {
+    try {
+      if (!isRegularFile(watchConfigFile)) return null;
+      const parsed = JSON.parse(readFileSync(watchConfigFile, "utf8")) as Partial<PersistedWatchConfig>;
+      if (!parsed || typeof parsed !== "object") return null;
+      const checked = parseWatchConfig({
+        heartbeatUrl: parsed.heartbeatUrl ?? null,
+        ntfyAlert: parsed.ntfyAlert ?? null,
+        webhookUrl: parsed.webhookUrl ?? null,
+      });
+      return { ...checked, updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : "" };
+    } catch {
+      return null;
+    }
+  }
+
+  function effectiveHeartbeat(): { url: string | null; source: WatchSettingSource } {
+    const saved = readSavedWatchConfig();
+    if (saved?.heartbeatUrl) return { url: saved.heartbeatUrl, source: "settings" };
+    if (cfg.watch.heartbeatUrl) return { url: cfg.watch.heartbeatUrl, source: "env" };
+    return { url: null, source: "none" };
+  }
+
+  function effectiveNtfyAlert(): { url: string; topic: string | null; token: string | null; source: WatchSettingSource } | null {
+    const saved = readSavedWatchConfig();
+    if (saved?.ntfyAlert) return { ...saved.ntfyAlert, source: "settings" };
+    if (cfg.watch.ntfyAlertUrl) {
+      return { url: cfg.watch.ntfyAlertUrl, topic: cfg.watch.ntfyAlertTopic, token: cfg.watch.ntfyAlertToken, source: "env" };
+    }
+    return null;
+  }
+
+  function effectiveWebhook(): { url: string | null; source: WatchSettingSource } {
+    const saved = readSavedWatchConfig();
+    if (saved?.webhookUrl) return { url: saved.webhookUrl, source: "settings" };
+    if (cfg.watch.webhookUrl) return { url: cfg.watch.webhookUrl, source: "env" };
+    return { url: null, source: "none" };
+  }
+
   /** Names the one channel Settings shows (`alertChannel()`), and nothing else: proof of delivery belongs to that channel alone. */
   function currentChannelKey(): string {
-    if (cfg.watch.ntfyAlertUrl) {
-      return hashChannelKey(`ntfy_env|${cfg.watch.ntfyAlertUrl}|${cfg.watch.ntfyAlertTopic ?? ""}|${cfg.watch.ntfyAlertToken ?? ""}`);
+    const explicitNtfy = effectiveNtfyAlert();
+    if (explicitNtfy) {
+      return hashChannelKey(`ntfy_${explicitNtfy.source}|${explicitNtfy.url}|${explicitNtfy.topic ?? ""}|${explicitNtfy.token ?? ""}`);
     }
     const synced = readSyncedNtfy();
     if (synced) return hashChannelKey(`ntfy_synced|${synced.url}|${synced.topic}|${synced.token ?? ""}`);
-    if (cfg.watch.webhookUrl) return hashChannelKey(`webhook|${cfg.watch.webhookUrl}`);
+    const webhook = effectiveWebhook();
+    if (webhook.url) return hashChannelKey(`webhook_${webhook.source}|${webhook.url}`);
     return "none";
   }
 
@@ -483,8 +627,30 @@ export function createWatchman(deps: WatchDeps) {
     if (ws.alertChannelKey !== before) saveState();
   }
 
+  function setWatchConfig(input: WatchConfigInput) {
+    if (input.heartbeatUrl || input.ntfyAlert || input.webhookUrl) {
+      const record: PersistedWatchConfig = {
+        heartbeatUrl: input.heartbeatUrl,
+        ntfyAlert: input.ntfyAlert,
+        webhookUrl: input.webhookUrl,
+        updatedAt: new Date(clock.now()).toISOString(),
+      };
+      writeAtomicPrivate(watchConfigFile, JSON.stringify(record, null, 2));
+      if (input.ntfyAlert || input.webhookUrl) ws.lastNoChannelLogAt = null;
+    } else {
+      try {
+        rmSync(watchConfigFile, { force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+    const before = ws.alertChannelKey;
+    syncDeliveryProofForChannel();
+    if (ws.alertChannelKey !== before) saveState();
+  }
+
   function alertChannel(): WatchAlertChannel {
-    if (cfg.watch.ntfyAlertUrl) return "ntfy_url";
+    if (effectiveNtfyAlert()) return "ntfy_url";
     const synced = readSyncedNtfy();
     if (synced) {
       try {
@@ -494,12 +660,18 @@ export function createWatchman(deps: WatchDeps) {
         return "ntfy_url";
       }
     }
-    if (cfg.watch.webhookUrl) return "webhook";
+    if (effectiveWebhook().url) return "webhook";
     return "none";
   }
 
   function status(): WatchStatus {
     syncDeliveryProofForChannel();
+    const hb = effectiveHeartbeat();
+    const ntfy = effectiveNtfyAlert();
+    const wh = effectiveWebhook();
+    const hbEnvHost = safeHost(cfg.watch.heartbeatUrl);
+    const ntfyEnvHost = safeHost(cfg.watch.ntfyAlertUrl);
+    const whEnvHost = safeHost(cfg.watch.webhookUrl);
     return {
       version: 1,
       enabled: cfg.watch.enabled,
@@ -508,7 +680,18 @@ export function createWatchman(deps: WatchDeps) {
       consecutiveFails: ws.consecutiveFails,
       alertChannel: alertChannel(),
       alertDeliveryProved: ws.alertDeliveryProved,
-      heartbeatConfigured: !!cfg.watch.heartbeatUrl,
+      heartbeatConfigured: !!hb.url,
+      sources: {
+        heartbeat: { active: hb.source, envSet: !!cfg.watch.heartbeatUrl, ...(hbEnvHost ? { envHost: hbEnvHost } : {}) },
+        ntfyAlert: {
+          active: ntfy ? ntfy.source : "none",
+          envSet: !!cfg.watch.ntfyAlertUrl,
+          ...(ntfyEnvHost ? { envHost: ntfyEnvHost } : {}),
+          ...(cfg.watch.ntfyAlertTopic ? { envTopic: cfg.watch.ntfyAlertTopic } : {}),
+          ...(cfg.watch.ntfyAlertToken ? { envHasToken: true } : {}),
+        },
+        webhook: { active: wh.source, envSet: !!cfg.watch.webhookUrl, ...(whEnvHost ? { envHost: whEnvHost } : {}) },
+      },
       downSince: ws.downSince,
       pausedUntil: null,
       lastIncident: ws.lastIncident ? { ...ws.lastIncident } : null,
@@ -554,13 +737,14 @@ export function createWatchman(deps: WatchDeps) {
     const shownKey = currentChannelKey();
     let ntfyOk: boolean | null = null;
     let webhookOk = false;
-    // Tier 1: explicit NTFY_ALERT_URL from images.env
-    if (cfg.watch.ntfyAlertUrl) {
-      const targetUrl = cfg.watch.ntfyAlertTopic
-        ? `${cfg.watch.ntfyAlertUrl.replace(/\/+$/, "")}/${cfg.watch.ntfyAlertTopic}`
-        : cfg.watch.ntfyAlertUrl;
-      ntfyOk = await sendNtfy(targetUrl, cfg.watch.ntfyAlertToken, title, priority, tags, body);
-      if (!ntfyOk) log("Watch alert via NTFY_ALERT_URL failed.");
+    // Tier 1: explicit ntfy alert (Settings override, else NTFY_ALERT_URL from images.env)
+    const explicitNtfy = effectiveNtfyAlert();
+    if (explicitNtfy) {
+      const targetUrl = explicitNtfy.topic
+        ? `${explicitNtfy.url.replace(/\/+$/, "")}/${explicitNtfy.topic}`
+        : explicitNtfy.url;
+      ntfyOk = await sendNtfy(targetUrl, explicitNtfy.token, title, priority, tags, body);
+      if (!ntfyOk) log(explicitNtfy.source === "settings" ? "Watch alert via saved ntfy alert URL failed." : "Watch alert via NTFY_ALERT_URL failed.");
     } else {
       // Tier 2: synced Settings -> Notifications route
       const synced = readSyncedNtfy();
@@ -570,18 +754,19 @@ export function createWatchman(deps: WatchDeps) {
         if (!ntfyOk) log("Watch alert via synced ntfy route failed.");
       }
     }
-    // Tier 3: optional WEBHOOK_URL (in addition to ntfy or standalone)
-    if (cfg.watch.webhookUrl) {
+    // Tier 3: optional webhook (Settings override, else WEBHOOK_URL from images.env; in addition to ntfy or standalone)
+    const webhook = effectiveWebhook();
+    if (webhook.url) {
       const payload = JSON.stringify({ result: kind, message: `${title}: ${body}`, from_commit: "", to_commit: "", at: nowIso });
       const code = await httpSend({
         method: "POST",
-        url: cfg.watch.webhookUrl,
+        url: webhook.url,
         headers: { "Content-Type": "application/json" },
         body: payload,
         timeoutMs: 10_000,
       }).catch(() => 0);
       webhookOk = code >= 200 && code < 300;
-      if (!webhookOk) log("Watch alert via WEBHOOK_URL failed.");
+      if (!webhookOk) log(webhook.source === "settings" ? "Watch alert via saved webhook URL failed." : "Watch alert via WEBHOOK_URL failed.");
     }
     // A route saved while this alert was on its way is a new channel: it starts unproved.
     syncDeliveryProofForChannel();
@@ -982,8 +1167,9 @@ export function createWatchman(deps: WatchDeps) {
       ws.checkedAt = nowIso;
       ws.state = "healthy";
       saveState();
-      if (cfg.watch.heartbeatUrl) {
-        const code = await httpSend({ method: "GET", url: cfg.watch.heartbeatUrl, timeoutMs: 5_000 }).catch(() => 0);
+      const hb = effectiveHeartbeat();
+      if (hb.url) {
+        const code = await httpSend({ method: "GET", url: hb.url, timeoutMs: 5_000 }).catch(() => 0);
         if (code < 200 || code >= 300) log("Watch heartbeat ping failed.");
       }
       return status();
@@ -1273,7 +1459,7 @@ export function createWatchman(deps: WatchDeps) {
 
   loadState();
 
-  return { tick, status, setAlertRoute, loadState, isRecovering, waitIdle };
+  return { tick, status, setAlertRoute, setWatchConfig, loadState, isRecovering, waitIdle };
 }
 
 export type Watchman = ReturnType<typeof createWatchman>;

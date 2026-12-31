@@ -2325,6 +2325,17 @@ export async function buildApp(opts: AppOptions) {
     onContainers: async () => {
       await hostFacts.sync();
     },
+    watchTokenSecret: {
+      save: async (existingId, token) => {
+        if (existingId) {
+          const rotated = await secretsSvc.rotate(existingId, token, { acceptUnusualFormat: true });
+          if (rotated) return existingId;
+        }
+        return (await secretsSvc.create({ name: "watch ntfy alert token", kind: "generic", value: token, acceptUnusualFormat: true })).secret.id;
+      },
+      reveal: (id) => secretsSvc.reveal(id),
+      remove: (id) => secretsSvc.remove(id),
+    },
   });
   imageContainersLate = () => releaseWatch.containerReadings();
   imageContainersLastAtLate = () => releaseWatch.lastContainerReadingsAt();

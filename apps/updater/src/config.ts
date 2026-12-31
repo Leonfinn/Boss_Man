@@ -229,7 +229,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     const raw = env[name]?.trim();
     if (!raw) return { value: null, invalid: false };
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(raw)) {
-      watchWarnings.push(`${label} must be 1 to 64 letters, digits, - or _; explicit ntfy alerts were disabled.`);
+      watchWarnings.push(`${label} must be 1 to 64 letters, digits, - or _; all the NTFY_ALERT settings are ignored.`);
       return { value: null, invalid: true };
     }
     return { value: raw, invalid: false };
@@ -238,7 +238,7 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     const raw = env[name]?.trim();
     if (!raw) return { value: null, invalid: false };
     if (/[\r\n\x00-\x1f]/.test(raw) || raw.length > 500) {
-      watchWarnings.push(`${label} is not a valid token; explicit ntfy alerts were disabled.`);
+      watchWarnings.push(`${label} is not a valid token; all the NTFY_ALERT settings are ignored.`);
       return { value: null, invalid: true };
     }
     return { value: raw, invalid: false };
@@ -357,12 +357,12 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
   } else {
     watchWarnings.push("UPDATER_PROXY_HOST is not a valid host name; using default (proxy).");
   }
-  const ntfyUrlRes = optUrl("UPDATER_NTFY_ALERT_URL", "NTFY_ALERT_URL (UPDATER_NTFY_ALERT_URL)", "explicit ntfy alerts were disabled");
+  const ntfyUrlRes = optUrl("UPDATER_NTFY_ALERT_URL", "NTFY_ALERT_URL (UPDATER_NTFY_ALERT_URL)", "all the NTFY_ALERT settings are ignored");
   const ntfyTopicRes = optTopic("UPDATER_NTFY_ALERT_TOPIC", "NTFY_ALERT_TOPIC (UPDATER_NTFY_ALERT_TOPIC)");
   const ntfyTokenRes = optToken("UPDATER_NTFY_ALERT_TOKEN", "NTFY_ALERT_TOKEN (UPDATER_NTFY_ALERT_TOKEN)");
   const ntfyExplicitInvalid = ntfyUrlRes.invalid || ntfyTopicRes.invalid || ntfyTokenRes.invalid;
-  const webhookRes = optUrl("UPDATER_WEBHOOK_URL", "WEBHOOK_URL (UPDATER_WEBHOOK_URL)", "webhook alerts were disabled");
-  const heartbeatRes = optUrl("UPDATER_HEARTBEAT_URL", "HEARTBEAT_URL (UPDATER_HEARTBEAT_URL)", "outside heartbeat pings were disabled");
+  const webhookRes = optUrl("UPDATER_WEBHOOK_URL", "WEBHOOK_URL (UPDATER_WEBHOOK_URL)", "this value is ignored");
+  const heartbeatRes = optUrl("UPDATER_HEARTBEAT_URL", "HEARTBEAT_URL (UPDATER_HEARTBEAT_URL)", "this value is ignored");
   const watch: WatchConfig = {
     enabled: optFlag("UPDATER_WATCH_ENABLED", "WATCH_ENABLED (UPDATER_WATCH_ENABLED)", true),
     downTicks: optRange("UPDATER_WATCH_DOWN_TICKS", "WATCH_DOWN_TICKS (UPDATER_WATCH_DOWN_TICKS)", 3, 1, 30),
