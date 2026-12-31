@@ -412,42 +412,50 @@ export function feedbackService(
       // BOS-3632: a status set by hand holds until a delivery ticket is added, changes state or goes live after it.
       // An automatic move (e.g. "Create task" taking an idea to Planned) is not a hand change and does not hold.
       const statusByHand = opts?.byHand !== false && patch.status !== undefined && patch.status !== f.status;
-      const [u] = await db
-        .update(features)
-        .set({
-          ...patch,
-          ...(keepOffReason !== undefined ? { keepOffReason } : {}),
-          ...(portalVisible !== undefined ? { portalVisible } : {}),
-          ...(patch.publicSummary !== undefined ? { publicSummary } : {}),
-          ...(patch.publicTitle !== undefined ? { publicTitle: patch.publicTitle?.trim() || null } : {}),
-          ...(driverScores ? { driverScores } : {}),
-          ...(patch.status === "released" && f.status !== "released" ? { releasedAt: now() } : patch.status && patch.status !== "released" ? { releasedAt: null } : {}),
-          ...(statusByHand ? { statusSetAt: now() } : {}),
-          updatedAt: now(),
-        })
-        .where(eq(features.id, id))
-        .returning();
-      if (patch.status === "released" && f.status !== "released") await scheduleGoalCheck(db, u!, now());
-      // BOS-4925: moving a feature into or out of a milestone moves its tickets, so each join or leave is recorded.
-      if (patch.milestoneId !== undefined && patch.milestoneId !== f.milestoneId) {
-        const ids = [...new Set([f.milestoneId, u!.milestoneId].filter((x): x is string => !!x))];
-        if (ids.length) {
-          const at = now();
-          await syncMilestoneMembership(db, ids, at, { kind: "system" });
-          await syncMilestoneDone(db, ids, at);
+      const u = await db.transaction(async (tx) => {
+        const [before] = await tx.select({ milestoneId: features.milestoneId }).from(features).where(eq(features.id, id)).for("update");
+        if (!before) throw new FeedbackError(404, "No such feature.");
+        const [u] = await tx
+          .update(features)
+          .set({
+            ...patch,
+            ...(keepOffReason !== undefined ? { keepOffReason } : {}),
+            ...(portalVisible !== undefined ? { portalVisible } : {}),
+            ...(patch.publicSummary !== undefined ? { publicSummary } : {}),
+            ...(patch.publicTitle !== undefined ? { publicTitle: patch.publicTitle?.trim() || null } : {}),
+            ...(driverScores ? { driverScores } : {}),
+            ...(patch.status === "released" && f.status !== "released" ? { releasedAt: now() } : patch.status && patch.status !== "released" ? { releasedAt: null } : {}),
+            ...(statusByHand ? { statusSetAt: now() } : {}),
+            updatedAt: now(),
+          })
+          .where(eq(features.id, id))
+          .returning();
+        // BOS-4925: moving a feature into or out of a milestone moves its tickets, so each join or leave is recorded.
+        if (patch.milestoneId !== undefined && patch.milestoneId !== before.milestoneId) {
+          const ids = [...new Set([before.milestoneId, u!.milestoneId].filter((x): x is string => !!x))];
+          if (ids.length) {
+            const at = now();
+            await syncMilestoneMembership(tx, ids, at, { kind: "system" });
+            await syncMilestoneDone(tx, ids, at);
+          }
         }
-      }
+        return u!;
+      });
+      if (patch.status === "released" && f.status !== "released") await scheduleGoalCheck(db, u!, now());
+
       return u!;
     },
     async removeFeature(id: string) {
-      const [f] = await db.delete(features).where(eq(features.id, id)).returning();
-      if (!f) throw new FeedbackError(404, "No such feature.");
-      // BOS-4925: its tickets lose the feature, so they leave the feature's milestone that day.
-      if (f.milestoneId) {
-        const at = now();
-        await syncMilestoneMembership(db, [f.milestoneId], at, { kind: "system" });
-        await syncMilestoneDone(db, [f.milestoneId], at);
-      }
+      await db.transaction(async (tx) => {
+        const [f] = await tx.delete(features).where(eq(features.id, id)).returning();
+        if (!f) throw new FeedbackError(404, "No such feature.");
+        // BOS-4925: its tickets lose the feature, so they leave the feature's milestone that day.
+        if (f.milestoneId) {
+          const at = now();
+          await syncMilestoneMembership(tx, [f.milestoneId], at, { kind: "system" });
+          await syncMilestoneDone(tx, [f.milestoneId], at);
+        }
+      });
     },
     /** One feature with its score, the feedback behind it, its subfeatures and its tickets. */
     async featureDetail(id: string) {

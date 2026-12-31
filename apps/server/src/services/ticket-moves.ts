@@ -188,16 +188,7 @@ export async function moveTicket(db: Db, ticketId: string, to: SystemState | nul
     }
     if (target === "review" && (opts.reviewRound ?? "new") === "new") await opts.hooks?.onReview?.(updated);
   }
-  // BOS-4925: record the day a milestone is marked done (or a cancelled ticket leaves its scope) when its last
-  // ticket finishes or leaves. Also covers moves that don't come through work.updateTicket (the merge path).
-  if (changed && (target === "done" || t.systemState === "done")) {
-    const ids = [...new Set([...(await milestoneIdsOfTicket(db, t)), ...(await milestoneIdsOfTicket(db, updated))])];
-    if (ids.length) {
-      const actor = milestoneActorFor(opts.by, opts.internal);
-      await syncMilestoneMembership(db, ids, at, actor);
-      await syncMilestoneDone(db, ids, at);
-    }
-  }
+
   // A task of the feature started, finished, reopened, moved or was added: the feature's status may need to follow.
   if (opts.hooks?.onFeature) for (const fid of new Set([t.featureId, updated.featureId])) if (fid) await opts.hooks.onFeature(fid);
   return { ticket: updated, before: t, changed, held, urgentOver };
@@ -310,11 +301,25 @@ async function writeMove(db: Db, ticketId: string, to: SystemState | null, opts:
     lastActivityAt: at,
   };
   // The version and the allowed states go in the same statement as the write, so nothing changes if another write landed after the read above.
-  const [updated] = await db
+  const save = (writer: Db) => writer
     .update(tickets)
     .set(set)
     .where(and(eq(tickets.id, ticketId), opts.companyId ? eq(tickets.companyId, opts.companyId) : undefined, opts.expectedVersion === undefined ? undefined : eq(tickets.version, opts.expectedVersion), opts.from ? inArray(tickets.systemState, opts.from) : undefined))
     .returning();
+  // Keep the guarded write and its history together. Hooks below can start other work
+  // and must only see a committed move. Read the previous links under the ticket lock.
+  const affectsScope = fields.milestoneId !== undefined || fields.featureId !== undefined ||
+    (changed && (target === "done" || t.systemState === "done")) || set.outcome !== t.outcome;
+  const [updated] = affectsScope ? await db.transaction(async (tx) => {
+    const [before] = await tx.select().from(tickets).where(eq(tickets.id, ticketId)).for("update");
+    const rows = await save(tx);
+    if (before && rows[0]) {
+      const ids = [...await milestoneIdsOfTicket(tx, before), ...await milestoneIdsOfTicket(tx, rows[0])];
+      await syncMilestoneMembership(tx, ids, at, milestoneActorFor(opts.by, opts.internal));
+      await syncMilestoneDone(tx, ids, at);
+    }
+    return rows;
+  }) : await save(db);
   if (!updated) {
     if (opts.expectedVersion !== undefined) throw new WorkError(409, await staleVersionMessage(db, t.companyId, ticketId, opts.expectedVersion));
     throw new WorkError(409, "The ticket changed while it was being moved. Read it again, then decide.");

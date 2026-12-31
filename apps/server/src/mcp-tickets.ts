@@ -349,12 +349,16 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
       const gate = { featureId, ownerSetup, noCode: noCodeSet, gateNoCode: noCodeSet ? await purposeToggleOn(db, scope.companyId, "usabilityGateNoCode") : false };
       const gateAdded = addsUsabilityCriterion(acceptanceCriteria ?? [], gate);
       const criteria = withUsabilityCriterion(acceptanceCriteria ?? [], gate);
-      const [t] = await db
-        .insert(tickets)
-        .values({ companyId: scope.companyId, projectId: p.id, title, body, engagementId: engagementId ?? null, createdByAgentId: scope.agentId, risk: risk ?? null, size: isTaskSize(size) ? size : null, planFirst: planFirst ?? (risk ? planFirstByDefault(risk) : false), featureId, parentTicketId: parentTask?.id ?? null, ...(checked ? { checksTicketId: checked.id, checksCriterion: checksCriterion!.criterion } : {}), ...(criteria.length ? { acceptanceCriteria: criteria } : {}), ...(noCodeSet ? { noCode: true } : {}), ...(ownerSetup?.trim() ? { ownerSetup: ownerSetup.trim(), ownerSetupOverride: setup.override, ownerSetupWhy: ownerSetupWhy?.trim() || null, ownerSetupIfSkipped: ownerSetupIfSkipped?.trim() || null } : {}), ...(fixesLive?.trim() ? { fixesLive: fixesLive.trim(), ...(await keptMarkColumns(db, { agentId: scope.agentId }, new Date())) } : {}) })
-        .returning({ id: tickets.id });
-      // BOS-4925: a ticket created inside a milestone (or a feature in one) joins it that day, with the agent as who did it.
-      await syncNewTicketMilestones(db, { milestoneId: null, featureId }, new Date(), scope.agentId ? { kind: "agent", agentId: scope.agentId } : { kind: "system" });
+      const [t] = await db.transaction(async (tx) => {
+        const rows = await tx
+          .insert(tickets)
+          .values({ companyId: scope.companyId, projectId: p.id, title, body, engagementId: engagementId ?? null, createdByAgentId: scope.agentId, risk: risk ?? null, size: isTaskSize(size) ? size : null, planFirst: planFirst ?? (risk ? planFirstByDefault(risk) : false), featureId, parentTicketId: parentTask?.id ?? null, ...(checked ? { checksTicketId: checked.id, checksCriterion: checksCriterion!.criterion } : {}), ...(criteria.length ? { acceptanceCriteria: criteria } : {}), ...(noCodeSet ? { noCode: true } : {}), ...(ownerSetup?.trim() ? { ownerSetup: ownerSetup.trim(), ownerSetupOverride: setup.override, ownerSetupWhy: ownerSetupWhy?.trim() || null, ownerSetupIfSkipped: ownerSetupIfSkipped?.trim() || null } : {}), ...(fixesLive?.trim() ? { fixesLive: fixesLive.trim(), ...(await keptMarkColumns(tx, { agentId: scope.agentId }, new Date())) } : {}) })
+          .returning({ id: tickets.id });
+        // BOS-4925: a ticket created inside a milestone (or a feature in one) joins it that day, with the agent as who did it.
+        await syncNewTicketMilestones(tx, { milestoneId: null, featureId }, new Date(), scope.agentId ? { kind: "agent", agentId: scope.agentId } : { kind: "system" });
+        return rows;
+      });
+
       // BOS-4234: setting fixesLive books the CEO a wake for the end of this ticket's next check (skip noCode tickets).
       // Only CEO/manager creates get automatic queue priority; a worker's mark still shows on the deploy card for review.
       if (fixesLive?.trim()) {

@@ -10,7 +10,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { activity, decisions, features, milestoneHistory, milestoneMembers, milestoneScopes, milestones, objectives, settings, tickets, wikiPages } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { milestoneDateService } from "../src/services/milestone-date.js";
-import { backfillMilestoneHistory, parseMilestoneReviewEntries } from "../src/services/milestone-history.js";
+import { backfillMilestoneHistory, parseMilestoneReviewEntries, planMilestoneDateHistory, syncMilestoneMembership, targetDateFromReviewEntry } from "../src/services/milestone-history.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 import { daysFromToday } from "./helpers/today.js";
 
@@ -124,6 +124,55 @@ describe("milestone history and scope (BOS-4925)", () => {
     const doneEvents = (await c.history(m2.id)).filter((e) => e.kind === "done");
     expect(doneEvents).toHaveLength(1);
     expect(doneEvents[0]).toMatchObject({ estimated: false, actorKind: "system" });
+  });
+
+  it("rolls back a ticket and membership together if the join event fails, then retries once", async () => {
+    const c = await setup();
+    const m = await c.milestone("Launch");
+    const ticket = await c.ticket("Existing");
+    await c.db.execute(sql.raw("alter table milestone_history add constraint reject_join check (kind <> 'joined')"));
+    const join = () => c.req("PATCH", `/api/tickets/${ticket.id}`, { milestoneId: m.id });
+    try {
+      expect((await join()).statusCode).toBeGreaterThanOrEqual(400);
+      expect((await c.db.select().from(tickets).where(eq(tickets.id, ticket.id)))[0]!.milestoneId).toBeNull();
+      expect(await c.db.select().from(milestoneMembers)).toHaveLength(0);
+      await expect(c.work.createTicket(c.project.id, { title: "Rejected", milestoneId: m.id })).rejects.toThrow();
+      expect(await c.db.select().from(tickets).where(eq(tickets.title, "Rejected"))).toHaveLength(0);
+    } finally {
+      await c.db.execute(sql.raw("alter table milestone_history drop constraint reject_join"));
+    }
+    expect((await join()).statusCode).toBe(200);
+    expect((await c.history(m.id)).filter((e) => e.kind === "joined")).toHaveLength(1);
+  });
+
+  it("rolls back feature moves, deletion and completion when their history cannot be saved", async () => {
+    const c = await setup();
+    const m = await c.milestone("Launch");
+    const feature = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Search", milestoneId: m.id })).json();
+    const ticket = await c.ticket("Search box", { featureId: feature.id, state: "in_progress" });
+    await c.db.execute(sql.raw("alter table milestone_history add constraint reject_change check (kind not in ('left', 'done'))"));
+    try {
+      await expect(c.feedback.updateFeature(feature.id, { milestoneId: null })).rejects.toThrow();
+      await expect(c.feedback.removeFeature(feature.id)).rejects.toThrow();
+      expect((await c.db.select().from(features).where(eq(features.id, feature.id)))[0]?.milestoneId).toBe(m.id);
+      expect((await c.req("POST", `/api/tickets/${ticket.id}/state`, { state: "done" })).statusCode).toBeGreaterThanOrEqual(400);
+      expect((await c.db.select().from(tickets).where(eq(tickets.id, ticket.id)))[0]?.systemState).toBe("in_progress");
+      expect(await c.db.select().from(milestoneMembers)).toHaveLength(1);
+    } finally {
+      await c.db.execute(sql.raw("alter table milestone_history drop constraint reject_change"));
+    }
+  });
+
+  it("overlapping membership refreshes emit each join and leave once", async () => {
+    const c = await setup();
+    const m = await c.milestone("Launch");
+    const ticket = await c.ticket("Existing");
+    const sync = () => syncMilestoneMembership(c.db, [m.id], new Date());
+    for (const milestoneId of [m.id, null]) {
+      await c.db.update(tickets).set({ milestoneId }).where(eq(tickets.id, ticket.id));
+      await Promise.all([sync(), sync()]);
+    }
+    expect((await c.history(m.id)).map((e) => e.kind)).toEqual(["created", "joined", "left"]);
   });
 
   it("records a direct ticket join and leave", async () => {
@@ -262,17 +311,11 @@ describe("milestone history and scope (BOS-4925)", () => {
     const d = daysFromToday(60);
     const m = await c.milestone("Launch", a);
     await c.ticket("Work", { milestoneId: m.id, size: 3 });
-    // Hold the first date-change transaction after its row update until the second edit has started, so it must wait
-    // for the row lock and read B rather than the stale A from before the transaction.
-    await c.db.execute(sql.raw(`create function slow_ms_move() returns trigger language plpgsql as $$ begin if new.kind = 'date_change' and new.milestone_id = '${m.id}' and new.new_date = '${b}' then perform pg_sleep(0.6); end if; return new; end $$`));
-    await c.db.execute(sql.raw("create trigger slow_ms_move before insert on milestone_history for each row execute function slow_ms_move()"));
-    const first = c.req("PATCH", `/api/milestones/${m.id}`, { targetDate: b, reason: "first move" });
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    const second = c.req("PATCH", `/api/milestones/${m.id}`, { targetDate: d, reason: "second move" });
-    const [r1, r2] = await Promise.all([first, second]);
-    expect([r1.statusCode, r2.statusCode]).toEqual([200, 200]);
-    await c.db.execute(sql.raw("drop trigger slow_ms_move on milestone_history"));
-    await c.db.execute(sql.raw("drop function slow_ms_move()"));
+    // Start both saves before awaiting either. PGlite queues transactions in call order.
+    await Promise.all([
+      c.planning.updateMilestone(m.id, { targetDate: b }, { reason: "first move" }),
+      c.planning.updateMilestone(m.id, { targetDate: d }, { reason: "second move" }),
+    ]);
     expect((await c.history(m.id)).filter((e) => e.kind === "date_change")).toMatchObject([
       { oldDate: a, newDate: b, reason: "first move", actorKind: "owner", estimated: false },
       { oldDate: b, newDate: d, reason: "second move", actorKind: "owner", estimated: false },
@@ -289,16 +332,11 @@ describe("milestone history and scope (BOS-4925)", () => {
     const a = daysFromToday(20);
     const b = daysFromToday(40);
     const m = await c.milestone("Launch", a);
-    await c.db.execute(sql.raw(`create function slow_ms_move_back() returns trigger language plpgsql as $$ begin if new.kind = 'date_change' and new.milestone_id = '${m.id}' and new.new_date = '${b}' then perform pg_sleep(0.6); end if; return new; end $$`));
-    await c.db.execute(sql.raw("create trigger slow_ms_move_back before insert on milestone_history for each row execute function slow_ms_move_back()"));
-    const moved = c.req("PATCH", `/api/milestones/${m.id}`, { targetDate: b, reason: "moved on another screen" });
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    // A screen still showing A saves A back.
-    const stale = c.req("PATCH", `/api/milestones/${m.id}`, { targetDate: a, reason: "old screen" });
-    const [r1, r2] = await Promise.all([moved, stale]);
-    expect([r1.statusCode, r2.statusCode]).toEqual([200, 200]);
-    await c.db.execute(sql.raw("drop trigger slow_ms_move_back on milestone_history"));
-    await c.db.execute(sql.raw("drop function slow_ms_move_back()"));
+    // Start both saves before awaiting either. PGlite queues transactions in call order.
+    await Promise.all([
+      c.planning.updateMilestone(m.id, { targetDate: b }, { reason: "moved on another screen" }),
+      c.planning.updateMilestone(m.id, { targetDate: a }, { reason: "old screen" }),
+    ]);
     const [nowRow] = await c.db.select().from(milestones).where(eq(milestones.id, m.id));
     expect(nowRow!.targetDate).toBe(a);
     expect((await c.history(m.id)).filter((e) => e.kind === "date_change")).toMatchObject([
@@ -309,6 +347,33 @@ describe("milestone history and scope (BOS-4925)", () => {
 });
 
 describe("existing milestone history backfill (BOS-4925)", () => {
+  it("distinguishes weeks sharing a title even when the review drops the colon", () => {
+    const title = "Coherence and Efficiency: week 2";
+    const text = "| Coherence and Efficiency: week 1 | 12 Dec (late) | 28 Dec | 30 Dec |\n| Coherence and Efficiency: week 2 | 19 Dec (late) | 2 Jan | 4 Jan |";
+    const date = new Date(Date.UTC(2026, 11, 8));
+    expect(targetDateFromReviewEntry({ text, at: date }, title)).toBe("2026-12-19");
+    expect(targetDateFromReviewEntry({ text: text.replaceAll(":", ""), at: date }, title)).toBe("2026-12-19");
+    expect(targetDateFromReviewEntry({ text: text.split("\n")[0]!, at: date }, title)).toBeNull();
+  });
+
+  it("reads an unambiguous short table title without treating forecasts or other rows as targets", () => {
+    const title = "Launch readiness: installer";
+    const entry = { at: at(-4), text: `| Other | ${daysFromToday(3)} | Launch readiness: installer |
+| Launch readiness | ${daysFromToday(5)} | ${daysFromToday(6)} |` };
+    expect(targetDateFromReviewEntry(entry, title)).toBeNull();
+    expect(targetDateFromReviewEntry(entry, title, true)).toBe(daysFromToday(5));
+    expect(targetDateFromReviewEntry({ ...entry, text: "| Launch readiness | unknown | 3 Jan |" }, title, true)).toBeNull();
+  });
+
+  it("keeps a confirmed move even if the first observation already shows its destination", () => {
+    const move = { at: at(-2), oldDate: daysFromToday(5), newDate: daysFromToday(9), reason: "More work" };
+    for (const earlier of [[], [{ at: at(-5), targetDate: daysFromToday(3) }]]) {
+      const events = planMilestoneDateHistory([...earlier, { at: at(-3), targetDate: move.newDate }], [move]);
+      expect(events.filter((e) => !e.estimated)).toMatchObject([{ ...move, kind: "date_change", actorKind: "owner" }]);
+      expect(events.filter((e) => e.newDate === move.newDate)).toHaveLength(1);
+    }
+  });
+
   it("parses dated review headings, oldest first", () => {
     const first = at(-3, 21);
     const second = at(-1, 21);
