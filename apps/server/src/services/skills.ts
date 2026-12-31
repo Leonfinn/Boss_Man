@@ -16,6 +16,7 @@ import { classifyGithubHttpResult, type GithubCallEvent } from "./github-calls.j
 import { githubRepoFromUrl, parseGithubRateLimitUntil, type GithubRateLimitGate } from "./github-rate-limit.js";
 import { BUILTIN_SKILLS, builtinSkill, skillAllowed, skillTemplates, type BuiltinSkill } from "./builtin-skills.js";
 import { readPurpose, togglesOf } from "./purpose.js";
+import { currentAgents, notRetired } from "./agents.js";
 
 // Per skill, and per agent: a run carries its agent's skills in one message to the runner.
 // Skills may ship many example assets (e.g. cathrynlavery/diagram-design has 200+), so the caps are generous.
@@ -212,6 +213,33 @@ export function skillNeeds(files: SkillFile[]): { outsideFiles: string[]; accoun
   return { outsideFiles: [...outside].sort(), accounts: [...accounts].sort() };
 }
 
+/** One printable line: control characters and line breaks become spaces, whitespace collapsed, capped. */
+export function oneLineText(value: string, max = 300): string {
+  return value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+/** A recorded source link that is safe to show: https only, no user info, query or fragment, on one line. */
+export function safeSourceUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const u = new URL(oneLineText(raw, 2000));
+    if (u.protocol !== "https:") return null;
+    u.username = "";
+    u.password = "";
+    u.search = "";
+    u.hash = "";
+    return oneLineText(u.toString(), 500) || null;
+  } catch {
+    return null;
+  }
+}
+
+/** A recorded commit reference that is safe to show on one line. */
+export function safeSourceRef(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  return oneLineText(raw, 120) || null;
+}
+
 /** One plain line for the owner about what a skill leans on, or null. Each list names four, then counts the rest. */
 export function needsLine(name: string, files: SkillFile[]): string | null {
   const n = skillNeeds(files);
@@ -324,7 +352,9 @@ type Auth = { companyId?: string; token: string | null; had: boolean; refused: b
 
 /** How long a source's answer is kept before GitHub is asked again (BOS-2410). */
 export const UPSTREAM_TTL_MS = 6 * 60 * 60 * 1000;
-export type UpstreamResult = { status: "current" | "unchecked" } | { status: "newer"; commit: string; date: string | null } | { status: "error"; reason: string };
+export type UpstreamResult = { status: "current" | "unchecked" } | { status: "newer"; commit: string; date: string | null } | { status: "error"; reason: string; code?: number; rateLimited?: true };
+/** A temporary GitHub rate limit is not a fault in the skill: keep the last answer and try again after the limit. */
+export const isUpstreamRateLimited = (r: UpstreamResult | undefined): r is { status: "error"; reason: string; code?: number; rateLimited: true } => r?.status === "error" && r.rateLimited === true;
 
 const ADD_TOKEN ="add a git token that can read it: Settings → Secrets, a GIT_TOKEN granted to this company";
 
@@ -385,7 +415,7 @@ async function giveBuiltinsToTemplates(db: Db, companyId: string, names: string[
     const [row] = await db.select({ id: skills.id }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.name, name)));
     if (!row) continue;
     // The CEO is created with no template (its role is "ceo"), so the "ceo" template means the agent in that role.
-    const holders = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt), or(inArray(agents.template, templates), templates.includes("ceo") ? eq(agents.role, "ceo") : undefined)));
+    const holders = (await currentAgents(db, companyId)).filter((a) => templates.includes(a.template ?? "") || (templates.includes("ceo") && a.role === "ceo"));
     for (const a of holders) await db.insert(agentSkills).values({ agentId: a.id, skillId: row.id, assignedByAgentId: null }).onConflictDoNothing();
   }
 }
@@ -420,10 +450,24 @@ export function skillsService(
     gitToken?: (companyId: string, runId?: string) => Promise<string | undefined>;
     onCall?: (event: GithubCallEvent) => Promise<void> | void;
     rateLimit?: Pick<GithubRateLimitGate, "active" | "record">;
+    /** BOS-3614: told when the library changed, so skills that need attention reach the CEO. Never breaks the owner's action. */
+    onLibraryChange?: (companyId: string, opts?: { upstream?: Record<string, UpstreamResult> }) => unknown;
+    /** BOS-3614: persisted per-company last upstream check time, so a restart does not rescan every linked skill. */
+    upstreamCheckedAt?: (companyId: string) => Promise<number | null>;
+    markUpstreamChecked?: (companyId: string) => Promise<void>;
+    log?: (message: string) => void;
     now?: () => Date;
   } = {},
 ) {
   const now = deps.now ?? (() => new Date());
+  async function libraryChanged(companyId: string, opts?: { upstream?: Record<string, UpstreamResult> }) {
+    if (!deps.onLibraryChange) return;
+    try {
+      await deps.onLibraryChange(companyId, opts);
+    } catch (e) {
+      deps.log?.(`skills needs-attention refresh failed for company ${companyId}: ${(e as Error).message}`);
+    }
+  }
   /** `url`: a link to another host doesn't read the secret at all (each read is an entry in the secrets' access log). */
   async function authFor(scope: FetchScope | undefined, url?: string): Promise<Auth> {
     const forGitHub = url === undefined || TOKEN_HOSTS.has(URL.canParse(url) ? new URL(url).hostname : "");
@@ -651,7 +695,7 @@ export function skillsService(
    * `emptyOk`: only the Write form (whose empty-body save the owner confirms) and a proposal's install (checked when it
    * was proposed, and the owner has decided) may store a SKILL.md with no instructions; every import is refused (BOS-3613).
    */
-  async function save(companyId: string, input: { files: SkillFile[]; source: "written" | "link" | "upload" | "retro"; sourceUrl?: string | null; sourceRef?: string | null; name?: string | null; replaceId?: string | null; pack?: string | null; packUrl?: string | null; emptyOk?: boolean }) {
+  async function save(companyId: string, input: { files: SkillFile[]; source: "written" | "link" | "upload" | "retro"; sourceUrl?: string | null; sourceRef?: string | null; name?: string | null; replaceId?: string | null; pack?: string | null; packUrl?: string | null; emptyOk?: boolean; /** A batch import reports once after all its saves. */ skipAttention?: boolean }) {
     const n = normalise(input.files);
     if (!input.emptyOk) requireInstructions(n.files, n.folder ? `${n.folder}/SKILL.md` : "SKILL.md");
     const md = parseSkillMd(unb64(n.files[0]!.content).toString("utf8"));
@@ -668,9 +712,11 @@ export function skillsService(
       if (existing?.source === "builtin") throw new SkillError(400, "This skill is built in to Boss Man, so its text can't be edited here.");
       const [s] = await db.update(skills).set(values).where(and(eq(skills.id, input.replaceId), eq(skills.companyId, companyId))).returning();
       if (!s) throw new SkillError(404, "No such skill.");
+      if (!input.skipAttention) await libraryChanged(companyId);
       return s;
     }
     const [s] = await db.insert(skills).values({ companyId, ...values }).returning();
+    if (!input.skipAttention) await libraryChanged(companyId);
     return s!;
   }
 
@@ -772,18 +818,69 @@ export function skillsService(
       const pinned = latest.sha === s.sourceRef ? latest : await last(s.sourceRef);
       result = pinned && pinned.sha === latest.sha ? { status: "current" } : { status: "newer", commit: latest.sha, date: latest.commit?.committer?.date ?? latest.commit?.author?.date ?? null };
     } catch (e) {
-      result = { status: "error", reason: e instanceof SkillError ? e.message : "GitHub didn't answer." };
+      result = e instanceof SkillError ? { status: "error", reason: e.message, code: e.status, ...(e.status === 429 ? { rateLimited: true as const } : {}) } : { status: "error", reason: "GitHub didn't answer." };
     }
-    upstreamCache.set(key, { at: Date.now(), result });
+    // A rate limit is temporary and carries a clock time in its message: never cache it, so the skill is retried
+    // after the limit ends (and a real error keeps its stable code instead of a changing sentence).
+    if (!isUpstreamRateLimited(result)) upstreamCache.set(key, { at: Date.now(), result });
     return result;
   }
 
   return {
+    /** Tells the needs-attention tracker that the library changed (BOS-3614); for callers that batched their writes. */
+    async refreshAttention(companyId: string) {
+      await libraryChanged(companyId);
+    },
+    /** BOS-3614: the background check that reaches the CEO with the owner away: active companies with linked skills, at most once per 6 hours each. */
+    async upstreamAll(): Promise<{ companies: number; failed: number }> {
+      const rows = await db
+        .selectDistinct({ companyId: skills.companyId })
+        .from(skills)
+        .innerJoin(companies, eq(companies.id, skills.companyId))
+        .where(and(eq(skills.source, "link"), eq(companies.paused, false)));
+      let failed = 0;
+      let checked = 0;
+      for (const r of rows) {
+        try {
+          const last = await deps.upstreamCheckedAt?.(r.companyId);
+          if (last !== null && last !== undefined && Date.now() - last < UPSTREAM_TTL_MS) continue;
+          checked++;
+          await this.upstream(r.companyId);
+        } catch (e) {
+          failed++;
+          deps.log?.(`skills upstream check failed for company ${r.companyId}: ${(e as Error).message}`);
+        }
+      }
+      return { companies: checked, failed };
+    },
     /** For each skill added from a GitHub link: has its source moved on? Cached 6 hours per source; one bad source never fails the rest. */
     async upstream(companyId: string): Promise<Record<string, UpstreamResult>> {
       const rows = await db.select({ id: skills.id, sourceUrl: skills.sourceUrl, sourceRef: skills.sourceRef }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.source, "link")));
       const out: Record<string, UpstreamResult> = {};
-      for (const r of rows) if (r.sourceUrl && r.sourceRef && /^[0-9a-f]{40}$/.test(r.sourceRef)) out[r.id] = await checkUpstream(companyId, { sourceUrl: r.sourceUrl, sourceRef: r.sourceRef });
+      const sig = (r: UpstreamResult | undefined) => (!r ? "none" : r.status === "newer" ? `newer:${r.commit}:${r.date ?? ""}` : r.status === "error" ? `error:${r.code ?? ""}:${r.reason}` : r.status);
+      let changed = false;
+      let rateLimitedAny = false;
+      for (const r of rows) {
+        if (!r.sourceUrl || !r.sourceRef || !/^[0-9a-f]{40}$/.test(r.sourceRef)) continue;
+        const prev = upstreamCache.get(`${companyId}|${r.sourceUrl}|${r.sourceRef}`)?.result;
+        const res = await checkUpstream(companyId, { sourceUrl: r.sourceUrl, sourceRef: r.sourceRef });
+        out[r.id] = res;
+        if (isUpstreamRateLimited(res)) {
+          rateLimitedAny = true;
+          continue;
+        }
+        if (sig(prev) !== sig(res)) changed = true;
+      }
+      // Only on a real change, so the page's poll never re-wakes the CEO for a state it already reported.
+      if (changed) await libraryChanged(companyId, { upstream: out });
+      // Do not start the 6-hour clock while GitHub is rate-limiting: the next pass retries the skills it did not reach.
+      if (!rateLimitedAny && deps.markUpstreamChecked) {
+        try {
+          await deps.markUpstreamChecked(companyId);
+        } catch (e) {
+          deps.log?.(`could not record the last skills upstream check for company ${companyId}: ${(e as Error).message}`);
+        }
+      }
       return out;
     },
     /** For the proposals flow: read a link, optionally at an exact commit (never re-resolving a branch). */
@@ -804,7 +901,7 @@ export function skillsService(
             .select({ skillId: agentSkills.skillId, agentId: agents.id, agent: agents.name })
             .from(agentSkills)
             .innerJoin(agents, eq(agents.id, agentSkills.agentId))
-            .where(inArray(agentSkills.skillId, rows.map((r) => r.id)))
+            .where(and(inArray(agentSkills.skillId, rows.map((r) => r.id)), notRetired()))
         : [];
       // A skill that came through a proposal was reviewed as the owner's rule requires, but only while
       // its bytes are still the exact bytes that review covered: an edit makes the reviewed mark stale.
@@ -853,6 +950,7 @@ export function skillsService(
       // Not the pack: the copy is one skill, so a pack's update and give-all don't reach it.
       const { id: _id, companyId: _company, pack: _pack, packUrl: _packUrl, createdAt: _created, ...values } = src;
       const [s] = await db.insert(skills).values({ ...values, companyId, updatedAt: new Date() }).returning({ id: skills.id, name: skills.name });
+      await libraryChanged(companyId);
       const note = needsLine(s!.name, src.files);
       return { ...s!, ...(note ? { notes: [note] } : {}) };
     },
@@ -861,7 +959,7 @@ export function skillsService(
     async get(companyId: string, id: string) {
       const [s] = await db.select().from(skills).where(and(eq(skills.id, id), eq(skills.companyId, companyId)));
       if (!s) throw new SkillError(404, "No such skill.");
-      const held = await db.select({ id: agents.id, name: agents.name }).from(agentSkills).innerJoin(agents, eq(agents.id, agentSkills.agentId)).where(eq(agentSkills.skillId, id));
+      const held = await db.select({ id: agents.id, name: agents.name }).from(agentSkills).innerJoin(agents, eq(agents.id, agentSkills.agentId)).where(and(eq(agentSkills.skillId, id), notRetired()));
       return {
         ...s,
         agents: held,
@@ -928,13 +1026,16 @@ export function skillsService(
         const clashes = names.length ? await db.select({ name: skills.name }).from(skills).where(and(eq(skills.companyId, companyId), inArray(skills.name, names))) : [];
         if (clashes.length) throw new SkillError(409, `There's already a skill called ${clashes.map((c) => c.name).join(", ")}.`);
         const added = [];
-        for (const f of found) added.push(await save(companyId, { files: f.files, source: "link", sourceUrl: f.url, sourceRef: gh.commit, name: skillNameOf(f), pack, packUrl: pack ? url : null }));
+        for (const f of found) added.push(await save(companyId, { files: f.files, source: "link", sourceUrl: f.url, sourceRef: gh.commit, name: skillNameOf(f), pack, packUrl: pack ? url : null, skipAttention: true }));
+        await libraryChanged(companyId);
         return { added, skipped };
       }
       // Anything else must be a single SKILL.md file.
       const bytes = (await fetchOk(url, "bytes", LIMITS.bytes, await authFor({ companyId }, url))) as Buffer;
       // Nothing versions a plain link, so it is pinned by its content: a later check can tell if it changed.
-      return { added: [await save(companyId, { files: [{ path: "SKILL.md", content: bytes.toString("base64") }], source: "link", sourceUrl: url, sourceRef: `sha256:${sha256(bytes)}` })], skipped: [] as string[] };
+      const added = await save(companyId, { files: [{ path: "SKILL.md", content: bytes.toString("base64") }], source: "link", sourceUrl: url, sourceRef: `sha256:${sha256(bytes)}`, skipAttention: true });
+      await libraryChanged(companyId);
+      return { added: [added], skipped: [] as string[] };
     },
 
     // No refresh here: a new version of a skill goes through a proposal (services/skill-proposals.ts), so it is reviewed and the owner decides.
@@ -944,21 +1045,22 @@ export function skillsService(
      * first, so no agent loses a skill by a click on the library row. The check and the delete are one statement, so an
      * agent given the skill a moment earlier is not missed. A retired agent no longer works and does not hold it back.
      */
-    async remove(companyId: string, id: string) {
+    async remove(companyId: string, id: string, opts: { skipAttention?: boolean } = {}) {
       const [s] = await db.select({ name: skills.name, source: skills.source, pack: skills.pack }).from(skills).where(and(eq(skills.id, id), eq(skills.companyId, companyId)));
       if (!s) throw new SkillError(404, "No such skill.");
       if (s.source === "builtin") throw new SkillError(400, "This skill is built in to Boss Man, so it has to stay in the library. To stop an agent using it, take it from that agent instead.");
       const gone = await db
         .delete(skills)
-        .where(and(eq(skills.id, id), eq(skills.companyId, companyId), sql`not exists (select 1 from ${agentSkills} join ${agents} on ${agents.id} = ${agentSkills.agentId} where ${agentSkills.skillId} = ${skills.id} and ${agents.retiredAt} is null)`))
+        .where(and(eq(skills.id, id), eq(skills.companyId, companyId), sql`not exists (select 1 from ${agentSkills} join ${agents} on ${agents.id} = ${agentSkills.agentId} where ${agentSkills.skillId} = ${skills.id} and ${notRetired()})`))
         .returning({ id: skills.id });
       if (!gone.length) {
-        const held = await db.select({ name: agents.name }).from(agentSkills).innerJoin(agents, eq(agents.id, agentSkills.agentId)).where(and(eq(agentSkills.skillId, id), isNull(agents.retiredAt))).orderBy(asc(agents.name));
+        const held = await db.select({ id: agents.id, name: agents.name }).from(agentSkills).innerJoin(agents, eq(agents.id, agentSkills.agentId)).where(and(eq(agentSkills.skillId, id), notRetired())).orderBy(asc(agents.name));
         // Deleted by someone else between the two reads: nothing is left to remove.
         if (!held.length) throw new SkillError(404, "No such skill.");
         const names = held.length > 3 ? `${held.slice(0, 3).map((a) => a.name).join(", ")} and ${held.length - 3} more` : held.map((a) => a.name).join(held.length === 2 ? " and " : ", ");
         throw new SkillError(409, `${s.name} can't be removed yet: ${names} still ${held.length === 1 ? "has" : "have"} it. Open the skill, untick ${held.length === 1 ? "that agent" : "those agents"} under "Who has it", save, then remove it.`);
       }
+      if (!opts.skipAttention) await libraryChanged(companyId);
       return { name: s.name, source: s.source, pack: s.pack };
     },
 
@@ -991,35 +1093,38 @@ export function skillsService(
      * BOS-3819: removes the skills of an approved removal card, one by one, the same way the Skills page's Remove button
      * does (so a skill an agent was given since the card was raised is left, with the reason, never taken from them).
      */
-    async removeApproved(companyId: string, ids: string[]): Promise<{ removed: { id: string; name: string; source: string; pack: string | null }[]; left: { name: string; why: string }[] }> {
+    async removeApproved(companyId: string, ids: string[], opts: { skipAttention?: boolean } = {}): Promise<{ removed: { id: string; name: string; source: string; pack: string | null }[]; left: { name: string; why: string }[] }> {
       const removed: { id: string; name: string; source: string; pack: string | null }[] = [];
       const left: { name: string; why: string }[] = [];
       for (const id of ids) {
         const [row] = await db.select({ name: skills.name }).from(skills).where(and(eq(skills.id, id), eq(skills.companyId, companyId)));
         try {
-          removed.push({ id, ...(await this.remove(companyId, id)) });
+          removed.push({ id, ...(await this.remove(companyId, id, { skipAttention: true })) });
         } catch (err) {
           if (!(err instanceof SkillError)) throw err;
           left.push({ name: row?.name ?? id, why: err.status === 404 ? "it was already gone" : err.message });
         }
       }
+      if (removed.length && !opts.skipAttention) await libraryChanged(companyId);
       return { removed, left };
     },
 
     /** Sets exactly which agents of the company have a skill. */
     /** Sets exactly which agents have every skill in a pack. */
-    async setPackHolders(companyId: string, pack: string, agentIds: string[], by: string | null = null) {
+    async setPackHolders(companyId: string, pack: string, agentIds: string[], by: string | null = null, opts: { skipAttention?: boolean } = {}) {
       const rows = await db.select({ id: skills.id }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.pack, pack)));
       if (!rows.length) throw new SkillError(404, "No such pack.");
-      for (const r of rows) await this.setHolders(companyId, r.id, agentIds, by);
+      for (const r of rows) await this.setHolders(companyId, r.id, agentIds, by, { skipAttention: true });
+      if (!opts.skipAttention) await libraryChanged(companyId);
     },
 
     async removePack(companyId: string, pack: string) {
       const gone = await db.delete(skills).where(and(eq(skills.companyId, companyId), eq(skills.pack, pack))).returning({ id: skills.id });
       if (!gone.length) throw new SkillError(404, "No such pack.");
+      await libraryChanged(companyId);
     },
 
-    async setHolders(companyId: string, skillId: string, agentIds: string[], by: string | null = null) {
+    async setHolders(companyId: string, skillId: string, agentIds: string[], by: string | null = null, opts: { skipAttention?: boolean } = {}) {
       const [s] = await db.select({ id: skills.id }).from(skills).where(and(eq(skills.id, skillId), eq(skills.companyId, companyId)));
       if (!s) throw new SkillError(404, "No such skill.");
       const team = agentIds.length ? await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))) : [];
@@ -1029,13 +1134,15 @@ export function skillsService(
         await tx.delete(agentSkills).where(eq(agentSkills.skillId, skillId));
         if (team.length) await tx.insert(agentSkills).values(team.map((a) => ({ agentId: a.id, skillId, assignedByAgentId: by })));
       });
+      if (!opts.skipAttention) await libraryChanged(companyId);
     },
 
-    async give(companyId: string, skillName_: string, agentId: string, by: string | null) {
+    async give(companyId: string, skillName_: string, agentId: string, by: string | null, opts: { skipAttention?: boolean } = {}) {
       // A pack's name gives every skill in it.
       const inPack = await db.select({ name: skills.name }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.pack, skillName_)));
       if (inPack.length) {
-        for (const p of inPack) await this.give(companyId, p.name, agentId, by);
+        for (const p of inPack) await this.give(companyId, p.name, agentId, by, { skipAttention: true });
+        if (!opts.skipAttention) await libraryChanged(companyId);
         return;
       }
       // A built-in is in every company, so giving one never needs a proposal: seed it here if it isn't yet.
@@ -1045,17 +1152,20 @@ export function skillsService(
       if (!s || !a) throw new SkillError(404, !s ? `No skill called ${skillName_}.` : "No such agent in this company.");
       await fits([agentId], s.id);
       await db.insert(agentSkills).values({ agentId, skillId: s.id, assignedByAgentId: by }).onConflictDoNothing();
+      if (!opts.skipAttention) await libraryChanged(companyId);
     },
 
-    async take(companyId: string, skillName_: string, agentId: string) {
+    async take(companyId: string, skillName_: string, agentId: string, opts: { skipAttention?: boolean } = {}) {
       const inPack = await db.select({ name: skills.name }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.pack, skillName_)));
       if (inPack.length) {
-        for (const p of inPack) await this.take(companyId, p.name, agentId);
+        for (const p of inPack) await this.take(companyId, p.name, agentId, { skipAttention: true });
+        if (!opts.skipAttention) await libraryChanged(companyId);
         return;
       }
       const [s] = await db.select({ id: skills.id }).from(skills).where(and(eq(skills.companyId, companyId), eq(skills.name, skillName_)));
       if (!s) throw new SkillError(404, `No skill called ${skillName_}.`);
       await db.delete(agentSkills).where(and(eq(agentSkills.agentId, agentId), eq(agentSkills.skillId, s.id)));
+      if (!opts.skipAttention) await libraryChanged(companyId);
     },
 
   };

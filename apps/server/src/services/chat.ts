@@ -302,11 +302,15 @@ export function chatService(
 
   /** Who answers a message: the agent named, else the company's PA, else its CEO. A PA that is paused or retired is skipped, so the CEO answers (R87). */
   async function who(companyId: string, agentId?: string | null): Promise<Agent> {
-    const team = await db.select().from(agents).where(eq(agents.companyId, companyId));
+    const team = await currentAgents(db, companyId);
     const ceo = team.find((a) => a.role === "ceo");
-    const pa = team.find((a) => a.duty === "assistant" && !a.paused && !a.retiredAt);
+    const pa = team.find((a) => a.duty === "assistant" && !a.paused);
     const named = agentId ? team.find((a) => a.id === agentId) : undefined;
-    if (agentId && !named) throw new ChatError(404, "No such agent in this company.");
+    if (agentId && !named) {
+      const [gone] = await db.select({ name: agents.name, retiredAt: agents.retiredAt }).from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+      if (gone?.retiredAt) throw new ChatError(404, `${gone.name} is retired.`);
+      throw new ChatError(404, "No such agent in this company.");
+    }
     const a = named ? (named.duty === "assistant" && !pa ? ceo : named) : (pa ?? ceo);
     if (!a) throw new ChatError(409, "This company has no CEO to answer.");
     return a;
@@ -414,7 +418,7 @@ export function chatService(
 
     /** The owner's draft task or feature goes to the CEO, with how to question them about it before creating it. */
     async grill(companyId: string, draft: { kind: "task" | "feature"; title: string; description?: string | null; projectId?: string }) {
-      const ceo = (await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.role, "ceo"))))[0];
+      const ceo = (await currentAgents(db, companyId)).find((a) => a.role === "ceo");
       if (!ceo) throw new ChatError(409, "This company has no CEO to answer.");
       const [project] = draft.projectId ? await db.select({ name: projects.name }).from(projects).where(and(eq(projects.id, draft.projectId), eq(projects.companyId, companyId))) : [];
       if (draft.projectId && !project) throw new ChatError(404, "No such project in this company.");
@@ -469,7 +473,7 @@ export function chatService(
 
     /** Everyone the owner can message, CEO first, each with their last message and what they're doing. */
     async threads(companyId: string) {
-      const team = await db.select({ id: agents.id, name: agents.name, role: agents.role, duty: agents.duty, paused: agents.paused, retired: agents.retiredAt }).from(agents).where(and(eq(agents.companyId, companyId), currentAgents()));
+      const team = (await currentAgents(db, companyId)).map((a) => ({ id: a.id, name: a.name, role: a.role, duty: a.duty, paused: a.paused, retired: a.retiredAt }));
       const last = team.length
         ? await db
             .selectDistinctOn([ownerChatMessages.agentId], { agentId: ownerChatMessages.agentId, role: ownerChatMessages.role, text: ownerChatMessages.text, createdAt: ownerChatMessages.createdAt })

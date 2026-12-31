@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
+import { GOOGLE_SIGNIN_COPY_READ } from "@boss-man/shared";
 import { GoogleAccount } from "../src/pages/Funding";
 import type { FundingSource } from "../src/api";
 
@@ -115,7 +116,10 @@ describe.skipIf(!browser)("the Google subscription card in a real browser (BOS-3
         // both states, and the warning fits the card.
         for (const c of [wait, done]) {
           expect(c.text).toContain("With the agent fence off, agents on Google models can read this sign-in.");
-          expect(c.text).toMatch(/With the agent fence on .* an agent that tried on purpose might still find a way/);
+          // BOS-4438: the shared sentence the guide shows too; it must still say both what the fence does and that it is not a full answer.
+          expect(c.text).toContain(GOOGLE_SIGNIN_COPY_READ);
+          expect(c.text).toMatch(/With the agent fence on, .* an agent that tried on purpose might still find a way/);
+          expect(c.text).toMatch(/With the fence Off, .* commands in a Google run can read it/);
           expect(c.text).toMatch(/Google Cloud projects/);
           expect(c.text).toMatch(/Google Account you keep only for this/);
         }

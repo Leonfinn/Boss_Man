@@ -16,6 +16,7 @@ import { activeDeferredFor, PREFLIGHT_DEFERRED_KIND, PREFLIGHT_KIND, PREFLIGHT_N
 const PREFLIGHT_MAX_WAIT_MS = 3 * 60 * 60_000;
 import { activity, agents, checkJobs, checkResults, companies, decisions, engagements, fundingSources, quotaSamples, notifications, reviewHolds, reviewRequests, runs, settings, ticketDependencies, ticketReviews, tickets, wakes, watchdogActions, watchdogFlags } from "../db/schema.js";
 import { record } from "./activity.js";
+import { currentAgents } from "./agents.js";
 import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { type CardOpening, checkAsk, markDecisionNotificationRead } from "./decisions.js";
 import { mergeContext } from "./decision-context.js";
@@ -1149,11 +1150,14 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
     const rule4 = busy < rule4Threshold;
     const room = rule3 || rule4;
     const body = async () => {
-      const team = await db
-        .select({ id: agents.id, name: agents.name, role: agents.role, paused: agents.paused, duty: agents.duty, model: agents.model, sourceId: agents.fundingSourceId, rank: fundingSources.fallbackRank })
-        .from(agents)
-        .leftJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId))
-        .where(and(eq(agents.companyId, c.id), isNull(agents.retiredAt)));
+      const liveAgents = await currentAgents(db, c.id);
+      const sourceIds = [...new Set(liveAgents.map((a) => a.fundingSourceId).filter((x): x is string => !!x))];
+      const ranks = new Map<string, number | null>(
+        sourceIds.length
+          ? (await db.select({ id: fundingSources.id, rank: fundingSources.fallbackRank }).from(fundingSources).where(inArray(fundingSources.id, sourceIds))).map((s) => [s.id, s.rank] as const)
+          : [],
+      );
+      const team = liveAgents.map((a) => ({ id: a.id, name: a.name, role: a.role, paused: a.paused, duty: a.duty, model: a.model, sourceId: a.fundingSourceId, rank: a.fundingSourceId ? (ranks.get(a.fundingSourceId) ?? null) : null }));
       const names = new Map(team.map((a) => [a.id, a.name]));
       // Work that waits for the company's share of a subscription (DR-099) starts by itself, so it is no spare capacity. Left out
       // with its agents are those a new ticket would hold just the same: on the held agent's model and account (the ranked
@@ -1900,7 +1904,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
       const t = await ticketIn(companyId, input.ticketId);
       if (t.assigneeAgentId || t.assignedToOwner) throw new WatchdogError(409, `${t.ref} is already assigned. You can only assign unassigned tickets; nudge or escalate instead.`);
       const f = await handedFlag(companyId, t.id, "assign", ["unassigned"]);
-      const team = await db.select().from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+      const team = await currentAgents(db, companyId);
       const said = input.to.trim().toLowerCase();
       const target = said === "ceo" ? team.find((a) => a.role === "ceo") : team.find((a) => a.id === input.to || a.name.toLowerCase() === said);
       // Not to itself, the PA or another standing job (all have a duty), nor to a paused agent who wouldn't pick it up.

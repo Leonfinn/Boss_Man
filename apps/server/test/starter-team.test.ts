@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
+import { CEO_WRITER_LINE, REVIEWS_FIRST } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agents, companies } from "../src/db/schema.js";
@@ -212,6 +213,45 @@ describe("starter team at setup (BOS-3258)", () => {
     const hired = await c.hirePost(co.id, roles.map((r) => r.id));
     expect(hired.statusCode, hired.body).toBe(200);
     expect((await c.team(co.id)).hired).toBe(true);
+  });
+
+  it("BOS-5127: one starter-team approval gives the Second reviewer the reviews-first line and a Writer's company the CEO line", async () => {
+    const c = (ctx = await setup());
+    const f = await c.funding();
+    for (const purpose of ["documents", "media"] as const) {
+      const co = await c.company(`${purpose} Co`);
+      await c.setUpCeo(co, f.id);
+      await c.req("PATCH", `/api/companies/${co.id}`, { purpose });
+      const roles = (await c.team(co.id)).roles;
+      const res = await c.hirePost(co.id, roles.map((r) => r.id));
+      expect(res.statusCode, res.body).toBe(200);
+      const [ceo] = await c.db.select({ instructions: agents.instructions }).from(agents).where(eq(agents.id, co.ceoId));
+      expect(ceo!.instructions, `${purpose} CEO`).toContain(CEO_WRITER_LINE);
+      expect((ceo!.instructions ?? "").split(CEO_WRITER_LINE).length - 1, `${purpose} CEO line count`).toBe(1);
+      const [reader] = await c.db.select({ instructions: agents.instructions }).from(agents).where(and(eq(agents.companyId, co.id), eq(agents.duty, "second_reader")));
+      expect(reader!.instructions, `${purpose} second reader`).toContain(REVIEWS_FIRST);
+    }
+  });
+
+  it("BOS-5127: a company with no Writer gets the second reader's line but not the CEO's Writer line", async () => {
+    const c = (ctx = await setup());
+    const f = await c.funding();
+    const homelab = await c.company("Homelab Co");
+    await c.setUpCeo(homelab, f.id);
+    await c.req("PATCH", `/api/companies/${homelab.id}`, { purpose: "homelab" });
+    const homelabRoles = (await c.team(homelab.id)).roles;
+    expect((await c.hirePost(homelab.id, homelabRoles.map((r) => r.id))).statusCode).toBe(200);
+    const [homelabCeo] = await c.db.select({ instructions: agents.instructions }).from(agents).where(eq(agents.id, homelab.ceoId));
+    expect(homelabCeo!.instructions).not.toContain(CEO_WRITER_LINE);
+    const [homelabReader] = await c.db.select({ instructions: agents.instructions }).from(agents).where(and(eq(agents.companyId, homelab.id), eq(agents.duty, "second_reader")));
+    expect(homelabReader!.instructions).toContain(REVIEWS_FIRST);
+
+    const docs = await c.company("Docs without Writer Co");
+    await c.setUpCeo(docs, f.id);
+    await c.req("PATCH", `/api/companies/${docs.id}`, { purpose: "documents" });
+    expect((await c.hirePost(docs.id, ["second-reader"])).statusCode).toBe(200);
+    const [docsCeo] = await c.db.select({ instructions: agents.instructions }).from(agents).where(eq(agents.id, docs.ceoId));
+    expect(docsCeo!.instructions).not.toContain(CEO_WRITER_LINE);
   });
 
   it("starts the Wiki Maintainer on the normal model instead of skipping the paused one", async () => {

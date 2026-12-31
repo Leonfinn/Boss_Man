@@ -9,6 +9,7 @@ import { and, eq, inArray, isNull, like, ne, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { agents, companies, decisions, fundingSources, runners } from "../db/schema.js";
 import { record } from "./activity.js";
+import { currentAgents } from "./agents.js";
 import { mergeContext } from "./decision-context.js";
 
 const OWNER_KEY = "google-agy-stopped-owner:";
@@ -41,14 +42,22 @@ export async function ceoCanAct(db: Db, companyId: string, ceoCanRun: CanRun): P
   return !!company && !company.paused && !(await stuckCeo(db, companyId, ceoCanRun));
 }
 
-/** The company's agents set to run on Google: the ones a stop keeps waiting. */
+/** The company's current agents set to run on Google: the ones a stop keeps waiting. */
 export async function googleAgents(db: Db, companyId: string): Promise<Array<{ id: string; name: string }>> {
-  return db
-    .select({ id: agents.id, name: agents.name })
-    .from(agents)
-    .innerJoin(fundingSources, eq(fundingSources.id, agents.fundingSourceId))
-    .where(and(eq(agents.companyId, companyId), eq(fundingSources.provider, "google"), isNull(agents.retiredAt)))
-    .orderBy(agents.name);
+  const current = await currentAgents(db, companyId);
+  if (!current.length) return [];
+  const googleIds = new Set(
+    (
+      await db
+        .select({ id: fundingSources.id })
+        .from(fundingSources)
+        .where(eq(fundingSources.provider, "google"))
+    ).map((r) => r.id),
+  );
+  return current
+    .filter((a) => a.fundingSourceId && googleIds.has(a.fundingSourceId))
+    .map((a) => ({ id: a.id, name: a.name }))
+    .sort((a, b) => a.name.localeCompare(b.name));
 }
 
 /** The owner's steps, by the names on the Agents page. */

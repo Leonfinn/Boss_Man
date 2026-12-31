@@ -6,6 +6,7 @@ import type { Db } from "../db/client.js";
 import { agents, companies, fundingSources, owners, projects, runners, secretGrants, secrets, settings, tickets } from "../db/schema.js";
 import { type StartHold } from "@boss-man/shared";
 import { record } from "./activity.js";
+import { currentAgents } from "./agents.js";
 import { usableFundingSources } from "./company-funding.js";
 import { companyGateHolds } from "./start-holds.js";
 import { RUN_CREDENTIALS, type AccountContext, type GrantRow, workingAccount as workingAccountFor } from "./agent-account.js";
@@ -130,7 +131,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
         db.select({ secretId: secretGrants.secretId, envName: secretGrants.envName }).from(secretGrants).where(and(eq(secretGrants.companyId, companyId), inArray(secretGrants.envName, RUN_CREDENTIALS), isNull(secretGrants.deployTargetId))),
         usableFundingSources(db, companyId),
       ]);
-      const team = await db.select({ id: agents.id, role: agents.role, name: agents.name, agentKind: agents.agentKind, fundingSourceId: agents.fundingSourceId, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+      const team = await currentAgents(db, companyId);
       const ceo = team.find((a) => a.role === "ceo");
       const items: Array<{ id: "claude" | "funding" | "runner"; label: string; reason: string }> = [];
       const displayName = (a: { name: string }) => (a.name === "CEO" ? "the CEO" : a.name);
@@ -368,7 +369,7 @@ export function setupService(db: Db, deps: { isConnected: (runnerId: string) => 
       // Done once every role it would hire is already on the team and running (the owner may have hired some
       // elsewhere), so the card stops asking; a partly-hired team keeps the card so the rest can go in one press. The
       // Wiki Maintainer a new company starts with is paused, so it does not count until it is started here.
-      const team = await db.select({ template: agents.template, duty: agents.duty, id: agents.id, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+      const team = (await currentAgents(db, companyId)).map((a) => ({ template: a.template, duty: a.duty, id: a.id, paused: a.paused }));
       const has = (role: StarterRole) => team.some((a) => !a.paused && roleMatch(role, a));
       return { purpose: c.purpose, roles, hired: roles.every(has) };
     },
@@ -417,7 +418,7 @@ async function hireStarterTeam(db: Db, companyId: string, ids: string[], hire: (
   const hired: string[] = [];
   const skipped: string[] = [];
   let secondReaderId: string | null = null;
-  const team = await db.select({ id: agents.id, template: agents.template, duty: agents.duty, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), isNull(agents.retiredAt)));
+  const team = (await currentAgents(db, companyId)).map((a) => ({ id: a.id, template: a.template, duty: a.duty, paused: a.paused }));
   const find = (role: StarterRole) => team.find((a) => roleMatch(role, a));
   for (const role of picked) {
     const existing = find(role);

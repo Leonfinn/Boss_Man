@@ -10,7 +10,7 @@ import { z, ZodError } from "zod";
 import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, stateWords, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES, hasChatgptLogin } from "@boss-man/shared";
 import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, parseRecurSchedule, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
 import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type AdoptMergeResult, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
-import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, harnessReadsAccount, windowLabel, AGY_CODE_MAX, AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, CHATGPT_PLAN_RATE_LIMIT_PREFIX, CHATGPT_RENEWAL_WAIT, CHATGPT_SIGNIN_NEEDED, CHATGPT_TOKEN_EXPIRED_STOP, CLAUDE_PACK_WATCH_FEATURE, type RunnerCommand } from "@boss-man/shared";
+import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, windowLabel, AGY_CODE_MAX, AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, CHATGPT_PLAN_RATE_LIMIT_PREFIX, CHATGPT_RENEWAL_WAIT, CHATGPT_SIGNIN_NEEDED, CHATGPT_TOKEN_EXPIRED_STOP, CLAUDE_PACK_WATCH_FEATURE, type RunnerCommand } from "@boss-man/shared";
 import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret } from "@boss-man/shared";
 import { hashPassword, hashToken, newSessionToken, SESSION_COOKIE, SESSION_DAYS, verifyPassword } from "./auth.js";
 import { OWNER_PASSWORD_RESET_KEY } from "./reset-password-lib.js";
@@ -19,10 +19,10 @@ import type { Db } from "./db/client.js";
 import { agents, checkJobs, companies, decisions, engagements, features as featuresTable, fundingSources, mcpServers, owners, projects, runnerEvents, runners as runnersTable, runs as runsTable, sessions, settings, tickets, wakes } from "./db/schema.js";
 import { fundingService } from "./services/funding.js";
 import { workKindSpendFor } from "./services/work-kind-spend.js";
-import { fittingSubscriptionForCompany, usableFundingSources } from "./services/company-funding.js";
+import { companyFundingSources, fittingSubscriptionForCompany, singleSourceLink, usableFundingSources } from "./services/company-funding.js";
 import { planShareAccuracy } from "./services/plan-share.js";
 import { RUN_SOURCE_REPAIR_DONE, findMisBookedRuns, sourceCounts } from "./services/run-source-repair.js";
-import { AGENT_APPROVALS, AgentError, WIKI_MAINTAINER_HARNESS, agentsService, linkUnpaidDefaultAgents } from "./services/agents.js";
+import { AGENT_APPROVALS, AgentError, WIKI_MAINTAINER_HARNESS, agentsService, currentAgents, linkUnpaidDefaultAgents } from "./services/agents.js";
 import { isClaudeLoginName, linkSameLoginAgents } from "./services/unshared-agents.js";
 import { notesService } from "./services/agent-notes.js";
 import { modelsService } from "./services/models.js";
@@ -36,6 +36,7 @@ import { claudePackFaultReader, claudePackMissing } from "./services/claude-pack
 import { ticketStartHolds } from "./services/start-holds.js";
 import { DEFAULT_MAX_RUN_MINUTES } from "./services/run-time-limit.js";
 import { starterJobsService } from "./services/starter-jobs.js";
+import { addWriterCeoLine } from "./services/writer-ceo-line.js";
 import { recommendedSetupService } from "./services/recommended-setup.js";
 import { mergeToggles, purposeWrite } from "./services/purpose.js";
 import { secretGrants, secrets as secretsTable, watchdogActions, checkWorkers } from "./db/schema.js";
@@ -168,6 +169,7 @@ import { checkGate } from "./services/check-gate.js";
 import { RetroError, retroService } from "./services/retro.js";
 import { workflowService } from "./services/workflow.js";
 import { SkillError, skillsService } from "./services/skills.js";
+import { skillAttentionService } from "./services/skill-attention.js";
 import { skillProposalsService } from "./services/skill-proposals.js";
 import { TicketChatError, ticketChatService } from "./services/ticket-chat.js";
 import { ownerRepliesService } from "./services/owner-replies.js";
@@ -446,7 +448,11 @@ export async function buildApp(opts: AppOptions) {
     notify: (n) => notes.notify(n),
     catalog: (companyId) => models.forCompany(companyId),
     // BOS-3264: the role that does a starter regular job was hired; `starterJobs` is built below, before any hire can run.
-    onHired: (companyId) => starterJobs.ensure(companyId),
+    // BOS-5127: a Writer hired in a new Documents or Media company gives the CEO the copy-and-documents line.
+    onHired: async (companyId, hired) => {
+      await addWriterCeoLine(db, agentsSvc, companyId, hired).catch((e) => app.log.warn(`CEO Writer line for ${companyId}: ${e instanceof Error ? e.message : String(e)}`));
+      await starterJobs.ensure(companyId);
+    },
     // Tickets the CEO planned for a hire go to them once hired; one already taken or finished is left alone.
     assignPlanned: async (companyId, hired, ticketIds) => {
       for (const id of ticketIds) {
@@ -999,9 +1005,17 @@ export async function buildApp(opts: AppOptions) {
   // BOS-770: the owner's BOSSMAN_NETGUARD_ALLOW entries, and (BOS-791) what the guard opens by itself; null when neither
   // the launcher nor the host has anything to say.
   const netguardAllow = async () => {
-    const [launcher, env] = await Promise.all([launch.netguardConfig(), hostFacts.netguardEnv().catch(() => null)]);
+    const [launcher, env, unavailable] = await Promise.all([
+      launch.netguardConfig(),
+      hostFacts.netguardEnv().catch(() => null),
+      db
+        .select({ companyId: runnersTable.companyId })
+        .from(runnersTable)
+        .where(sql`${runnersTable.sandbox}->'guard'->>'state' = 'absent'`)
+        .catch(() => []),
+    ]);
     if (!launcher && !env) return null;
-    return netguardAllowReport({ launcher, env, ...(await launch.ownAllows()) });
+    return netguardAllowReport({ launcher, env, ...(await launch.ownAllows()), guardUnavailable: unavailable.map((r) => r.companyId) });
   };
   // BOS-3477: the merge line's "last one expected by" time against what really landed (merge-estimates.ts).
   const mergeEstimates = mergeEstimateService(db);
@@ -1113,6 +1127,8 @@ export async function buildApp(opts: AppOptions) {
   // Read fresh on each import (BOS-1891): a token added or rotated in Settings → Secrets counts at once. With a run, that agent's grant limits apply.
   let githubCallsLate: GithubCallsService | null = null;
   let githubRateLimitLate: GithubRateLimitGate | null = null;
+  // BOS-3614: the needs-attention service needs work.createTicket, built further down; this runs per library change, after it exists.
+  let skillsAttentionLate: ReturnType<typeof skillAttentionService> | null = null;
   const skillsSvc = skillsService(db, {
     fetch: opts.fetch,
     gitToken: async (companyId, runId) => (await secretsSvc.resolveCompanyEnv(companyId, "skill_import", runId)).GIT_TOKEN,
@@ -1121,6 +1137,12 @@ export async function buildApp(opts: AppOptions) {
       active: (repo) => (githubRateLimitLate ? githubRateLimitLate.active(repo) : Promise.resolve(null)),
       record: (input) => (githubRateLimitLate ? githubRateLimitLate.record(input) : Promise.resolve(null)),
     },
+    onLibraryChange: async (companyId, changeOpts) => skillsAttentionLate?.refresh(companyId, changeOpts),
+    upstreamCheckedAt: async (companyId) => (skillsAttentionLate ? skillsAttentionLate.upstreamCheckedAt(companyId) : null),
+    markUpstreamChecked: async (companyId) => {
+      await skillsAttentionLate?.markUpstreamChecked(companyId);
+    },
+    log: (message) => app.log.warn(message),
     now: opts.now,
   });
   const recovery = recoveryService(db);
@@ -1569,6 +1591,14 @@ export async function buildApp(opts: AppOptions) {
   });
   // BOS-3264: the starter regular jobs, made when the role that does each is hired (hooks above and in agentsSvc).
   const starterJobs = starterJobsService(db, { work, wiki });
+  // BOS-3614: one CEO ticket per company when library skills need attention, updated from library changes.
+  const skillsAttention = skillAttentionService(db, {
+    createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
+    updateTicket: (ticketId, patch) => work.updateTicket(ticketId, patch),
+    now: opts.now,
+    log: (message) => app.log.warn(message),
+  });
+  skillsAttentionLate = skillsAttention;
   // The CEO's proposed skills (BOS-86): review by the Security Reviewer where required, the owner's decision, then install.
   const skillProposals = skillProposalsService(db, skillsSvc, {
     createTicket: (projectId, input) => work.createTicket(projectId, { ...input, createdBySystem: true }),
@@ -2299,6 +2329,17 @@ export async function buildApp(opts: AppOptions) {
     onContainers: async () => {
       await hostFacts.sync();
     },
+    watchTokenSecret: {
+      save: async (existingId, token) => {
+        if (existingId) {
+          const rotated = await secretsSvc.rotate(existingId, token, { acceptUnusualFormat: true });
+          if (rotated) return existingId;
+        }
+        return (await secretsSvc.create({ name: "watch ntfy alert token", kind: "generic", value: token, acceptUnusualFormat: true })).secret.id;
+      },
+      reveal: (id) => secretsSvc.reveal(id),
+      remove: (id) => secretsSvc.remove(id),
+    },
   });
   imageContainersLate = () => releaseWatch.containerReadings();
   imageContainersLastAtLate = () => releaseWatch.lastContainerReadingsAt();
@@ -2597,8 +2638,8 @@ export async function buildApp(opts: AppOptions) {
         const fundingRows = await tx.select().from(fundingSources);
         // BOS-3586 review: only an account this company can use is linked, never another company's.
         const usable = await usableFundingSources(tx, company!.id, fundingRows);
-        // BOS-4646/BOS-4794: with only one funding source the CEO starts on it, but only if its program reads that account's login.
-        const singleSourceId = usable.length === 1 && harnessReadsAccount(usable[0]!.provider, usable[0]!.kind, body.ceo.agentKind) ? usable[0]!.id : null;
+        // BOS-4646/BOS-4794/BOS-4861: with only one funding source the CEO starts on it, but only if its program reads that account's login.
+        const singleSourceId = singleSourceLink(usable, [], body.ceo.agentKind);
         const [ceo] = await tx
           .insert(agents)
           .values({ companyId: company!.id, name: body.ceo.name, role: "ceo", agentKind: body.ceo.agentKind, model: body.ceo.model, fundingSourceId: singleSourceId, instructions: CEO_TEMPLATE.instructions })
@@ -2754,12 +2795,13 @@ export async function buildApp(opts: AppOptions) {
 
     owner.get("/api/companies", async () => {
       const rows = await db.select().from(companies).orderBy(companies.name);
-      // Retired agents (R62) only show on the Agents page, so they can't be given new work.
-      const allAgents = await db.select().from(agents).where(isNull(agents.retiredAt));
+      // Retired agents (R62) only show on the Agents page, so they can't be given new work. Each company's
+      // current agents come from the one shared list (BOS-4237), so every screen reads the same set.
+      const teams = await Promise.all(rows.map((c) => currentAgents(db, c.id)));
       const allProjects = await db.select({ id: projects.id, companyId: projects.companyId, name: projects.name, starred: projects.starred }).from(projects).where(isNull(projects.archivedAt)).orderBy(projects.name);
       // BOS-3941: the merge train is one server-wide switch; the Purpose page shows it as the real state of that toggle.
       const mergeTrainOn = await checkQueueSvc.train().catch(() => null);
-      return rows.map((c) => ({ ...c, mergeTrainOn, agents: allAgents.filter((a) => a.companyId === c.id), projects: allProjects.filter((p) => p.companyId === c.id) }));
+      return rows.map((c, i) => ({ ...c, mergeTrainOn, agents: teams[i]!, projects: allProjects.filter((p) => p.companyId === c.id) }));
     });
 
     // What each risk tier means (R61) is served from routes/settings-limits.ts, registered below with the limits.
@@ -3112,7 +3154,8 @@ export async function buildApp(opts: AppOptions) {
 
     owner.get("/api/funding-sources", async () => funding.list());
     // BOS-3586 review: the funding sources a company can actually use, for the Agents page's Paid from forms.
-    owner.get("/api/companies/:id/funding-sources", async (req) => usableFundingSources(db, IdParam.parse(req.params).id, await funding.list()));
+    // BOS-4861: each also carries the login env names the account really gives this company.
+    owner.get("/api/companies/:id/funding-sources", async (req) => companyFundingSources(db, IdParam.parse(req.params).id, await funding.list()));
 
     /**
      * BOS-3609: a read-only view of the run-source repair, so the owner and Data & Analytics can read which runs were
@@ -3620,6 +3663,8 @@ export async function buildApp(opts: AppOptions) {
         if (awaitingOwner.length)
           done.checklist.push(`${awaitingOwner.length} skill${awaitingOwner.length === 1 ? " was" : "s were"} fetched from ${awaitingOwner.length === 1 ? "its" : "their"} source pointer${awaitingOwner.length === 1 ? "" : "s"} and ${awaitingOwner.length === 1 ? "is" : "are"} waiting for your decision before any agent gets ${awaitingOwner.length === 1 ? "it" : "them"}: ${awaitingOwner.join(", ")}.`);
       }
+      // BOS-3614: the imported library may hold skills that need attention (for example nobody has them).
+      await skillsAttention.refresh(done.companyId).catch((err) => app.log.warn({ err }, "skills needs-attention refresh after import failed"));
       for (const pageId of done.wikiPageIds) semantic.enqueue(done.companyId, pageId);
       // BOS-3269: the import no longer raises a separate "Left to do" card. The one ordered "Finish moving in" list on
       // the company page replaces it: it ticks each step from live facts (services/import-checklist.ts). Nothing here
@@ -3966,12 +4011,9 @@ export async function buildApp(opts: AppOptions) {
       const { id } = IdParam.parse(req.params);
       const to = new Date();
       const from = new Date(to.getTime() - 7 * 86_400_000);
-      const [options, agentRows] = await Promise.all([
-        agentsSvc.modelOptions(id),
-        db.select({ harness: agents.agentKind }).from(agents).where(and(eq(agents.companyId, id), isNull(agents.retiredAt))),
-      ]);
+      const [options, liveAgents] = await Promise.all([agentsSvc.modelOptions(id), currentAgents(db, id)]);
       // The harnesses the company's live agents run on: a stepped-down model is only ever used by an agent whose harness fits it.
-      const harnessesInUse = [...new Set(agentRows.map((a) => a.harness))];
+      const harnessesInUse = [...new Set(liveAgents.map((a) => a.agentKind))];
       const kinds = await wakeModelOverview(db, id, from, to, harnessesInUse);
       return {
         from: from.toISOString(),
@@ -3995,8 +4037,7 @@ export async function buildApp(opts: AppOptions) {
         .parse(req.body);
       const to = new Date();
       const from = new Date(to.getTime() - 7 * 86_400_000);
-      const agentRows = await db.select({ harness: agents.agentKind }).from(agents).where(and(eq(agents.companyId, id), isNull(agents.retiredAt)));
-      const harnesses = [...new Set(agentRows.map((a) => a.harness))];
+      const harnesses = [...new Set((await currentAgents(db, id)).map((a) => a.agentKind))];
       try {
         if (body.choice) {
           const options = await agentsSvc.modelOptions(id);
@@ -4375,5 +4416,5 @@ export async function buildApp(opts: AppOptions) {
   const briefUpkeep = () => refreshBriefs(db, { work, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "check")).GIT_TOKEN, log: (m) => app.log.warn(m) });
   /** BOS-2159: removes login rows past their expiry (they are refused already; this stops the table growing). Returns how many. */
   const sweepExpiredSessions = async () => (await db.delete(sessions).where(lte(sessions.expiresAt, new Date())).returning({ h: sessions.tokenHash })).length;
-  return { app, webhooks, linkSameLogin, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, companyDelete, setupReadback, githubWatch, githubCalls, githubWrites, githubRateLimit, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, releaseResultWatch, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chatPush, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
+  return { app, webhooks, linkSameLogin, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, companyDelete, setupReadback, githubWatch, githubCalls, githubWrites, githubRateLimit, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, releaseResultWatch, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chatPush, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, skillsAttention, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
 }
