@@ -199,7 +199,8 @@ import { SITE_SHOTS_REVIEW_GUIDANCE } from "./site-shots-gate.js";
 import { NO_REPO_RESULT_LINE, noRepoFolderNote } from "./no-repo-wording.js";
 import { SURFACES_REVIEW_GUIDANCE } from "./surfaces-gate.js";
 import { serverIsGoLive } from "./go-live-wait.js";
-import { endHoldIfSame, heldBeforeReviewBy, holdStamp, isHeldBeforeReview, noteOverlapBlockerMerged, overlapHold, type HoldStamp } from "./overlap-hold.js";
+import { endHoldIfSame, heldBeforeReviewBy, holdStamp, isHeldBeforeReview, noteOverlapBlockerMerged, OVERLAP_PRIORITY_RELEASED_KIND, overlapHold, reconsiderOverlapHold, type HoldStamp, type ReconsiderResult } from "./overlap-hold.js";
+import { TRIAL_STEP_BUDGET_MS, trialWithin, type TrialRunners } from "./trial-clash.js";
 import type { ReturnHeldOutcome } from "./overlap-return.js";
 import { clearClashesOf } from "./branch-clashes.js";
 import { serverCompany } from "./server-company.js";
@@ -3879,6 +3880,36 @@ export function schedulerService(
       if (working) return false;
       const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
       return runner ? deps.runners.send(runner.id, { type: "workspace.release", projectId: t.projectId, ticketId }) : false;
+    },
+
+    /**
+     * BOS-4743: a ticket held before review that is marked urgent or as a live fix is re-checked at once, using the
+     * same overlapHold with a fresh trial merge. When that lifts the hold, its reviews open now; when it still holds
+     * (the ticket ahead is urgent too) or the runner gave no answer (the hold stays for the sweep to try again),
+     * nothing changes. Never throws.
+     */
+    async reconsiderPriorityHold(ticketId: string, trial?: TrialRunners): Promise<ReconsiderResult> {
+      // BOS-4573: remember the hold before the trial waits on the runner. A newer hold landing meanwhile must stand.
+      const began = await holdStamp(db, ticketId);
+      if (!began) return { outcome: "not_held" };
+      const r = await reconsiderOverlapHold(db, ticketId, { trial: trial ?? trialWithin(deps.runners, TRIAL_STEP_BUDGET_MS), now });
+      if (r.outcome !== "lifted" || !r.release) return r;
+      const at = now();
+      const t = await endHoldIfSame(db, ticketId, began, async (tx) => {
+        const [u] = await tx
+          .update(tickets)
+          .set({ reviewHeldAt: null, stateNote: r.release!.stateNote, stateNoteAt: at, stateNoteStaleAt: null, lastActivityAt: at })
+          .where(and(eq(tickets.id, ticketId), eq(tickets.systemState, "review"), isNotNull(tickets.reviewHeldAt)))
+          .returning();
+        if (!u) return null;
+        if (r.release!.note) await tx.insert(ticketMessages).values({ companyId: u.companyId, ticketId, author: "system", text: r.release!.note });
+        await record(tx, { companyId: u.companyId, ticketId, kind: OVERLAP_PRIORITY_RELEASED_KIND, summary: r.release!.stateNote, at });
+        return u;
+      });
+      if (!t) return { ...r, outcome: "not_held" };
+      const rows = await requestReviews(db, t);
+      await wakeReviewers(db, t, rows, (id, i) => this.notify(id, i), [t.assigneeAgentId]);
+      return r;
     },
 
     /** BOS-4305: a run ended: if its ticket is done and no other run is on it, that ticket's working copy is freed now. */
