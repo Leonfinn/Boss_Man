@@ -284,6 +284,7 @@ sections:
   - Checks and chasers on tickets, last 14 days
   - Funding sources
   - Month by month
+  - Not covered by a share
   - On your subscriptions
   - Pay-as-you-go spend
   - Shares between companies …

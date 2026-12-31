@@ -44,7 +44,7 @@ async function prepare(kind: SecretKind, raw: string, opts: { acceptUnusualForma
 const SERVER_ONLY_ENV_NAMES = new Set(SERVER_ONLY_SECRET_ENV_NAMES);
 const SERVER_ONLY_PURPOSES = new Set(["github_watch"]);
 
-/** Told which company grants changed (granted, revoked, re-valued or deleted with their secret), by env name. */
+/** Told which company grants changed (granted, given to other agents, revoked, re-valued or deleted with their secret), by env name. A change of agents only has no `action`. */
 export type GrantChange = {
   companyId: string;
   envName: string;
@@ -354,6 +354,7 @@ export function secretsService(db: Db, master: MasterKey, live?: LiveValidator) 
         await tx.delete(secretGrantAgents).where(eq(secretGrantAgents.grantId, grantId));
         if (ids.length) await tx.insert(secretGrantAgents).values(ids.map((agentId) => ({ grantId, agentId })));
       });
+      await changed([grant]);
       await record(db, { companyId: grant.companyId, kind: "settings", summary: `Owner limited ${grant.envName} to ${ids.length ? `${ids.length} agent${ids.length === 1 ? "" : "s"}` : "every agent"}` });
       return { ok: true };
     },
