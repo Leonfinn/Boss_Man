@@ -232,6 +232,8 @@ describe("update impact per day (BOS-3729)", () => {
     await hold("2026-12-04T11:10:00Z", "2026-12-04T11:30:00Z", "update", { reason: "runner update" });
     // A settings-change hold is left out: it is not the price of an update.
     await hold("2026-12-04T13:00:00Z", "2026-12-04T13:30:00Z", "settings", { reason: "setting change" });
+    // BOS-4330: so is a server update's own wait, under which new runs still start (up to its cap).
+    await hold("2026-12-04T14:00:00Z", "2026-12-04T14:45:00Z", "server", { reason: "server update" });
 
     const days = await svc().sourceDays(companyId, "2026-12-04", "2026-12-04");
     expect(days[0]).toMatchObject({ serverUpdates: 0, runnerUpdates: 1, heldMinutes: 45 + 20 + 30, restartedMerges: 0 });

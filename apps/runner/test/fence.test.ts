@@ -158,7 +158,7 @@ describe("the runner's fence setting", () => {
   // fenced ran unfenced while hello still offered the fence (found building BOS-323).
   it("is passed to the runner's SessionManager from its self-test", () => {
     const main = readFileSync(path.join(import.meta.dirname, "..", "src", "main.ts"), "utf8");
-    expect(main).toMatch(/new SessionManager\(\{[\s\S]*?\n  fence: \{ \.\.\.runnerFence\(sandbox\.level, dataDir, workspacesRoot\), pnpmStore: storeDir \},[\s\S]*?\n\}\);/);
+    expect(main).toMatch(/new SessionManager\(\{[\s\S]*?\n  fence: \{ \.\.\.runnerFence\(sandbox\.level, dataDir, workspacesRoot\), missing: sandbox\.missing, pnpmStore: storeDir \},[\s\S]*?\n\}\);/);
     // The unfenced merge gate installs from its own gate store (4th arg); fenced server-queued jobs use the
     // shared store agents write (5th arg), since they are fenced like agents (BOS-568, BOS-316).
     expect(main).toMatch(/new Workspaces\(workspacesRoot, process\.env, coordDir, gateStore, \{ level: sandbox\.level, pnpmStore: storeDir \}\);/);

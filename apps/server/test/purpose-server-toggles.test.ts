@@ -47,7 +47,6 @@ describe("mergeToggles", () => {
     expect(got).toEqual({ ...current, setupCodeSteps: false });
     expect(got.codeRules).toBe(true);
     expect(got.codeLessonSkills).toBe(true);
-    expect(got.decisionRecords).toBe(true);
   });
 
   it("can turn a toggle off as well as on, even against today's behaviour", () => {
@@ -78,7 +77,7 @@ describe("presetChangeLine", () => {
   it("names every toggle a purpose would change from today's behaviour, in the table's order", () => {
     // BOS-3941: a company with no purpose really has the usability gate off for no-code tickets, so Code turns it on (and says so).
     expect(presetChangeLine("code", null, null, false)).toBe(
-      "Owner picked the purpose Code on git; toggles changed: hireRolesFirst None → Senior Developer, QA, Security Reviewer, Release Manager, usabilityGateNoCode Off → On, codeRules Off → On, codeLessonSkills Off → On, decisionRecords Off → On",
+      "Owner picked the purpose Code on git; toggles changed: hireRolesFirst None → Senior Developer, QA, Security Reviewer, Release Manager, usabilityGateNoCode Off → On, codeRules Off → On, codeLessonSkills Off → On",
     );
   });
 
@@ -105,11 +104,11 @@ describe("presetChangeLine", () => {
     expect(line).toContain("documentsCloseWithoutRepo Off → On");
     expect(line).toContain("codeRules On → Off");
     expect(line).toContain("codeLessonSkills On → Off");
-    expect(line).toContain("decisionRecords On → Off");
     // The same in both presets, so they are not listed.
     expect(line).not.toContain("usabilityGateNoCode");
     expect(line).not.toContain("homelabSkills");
-    expect(line).not.toContain("infraReviewOffered");
+    // BOS-5137: the removed toggles are never listed.
+    for (const old of ["decisionRecords", "infraReviewOffered"]) expect(line).not.toContain(old);
     expect(line).not.toContain("mergeTrain");
   });
 

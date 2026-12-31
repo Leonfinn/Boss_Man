@@ -29,5 +29,6 @@ test/protected-files-reset.test.ts | needs the Landlock sandbox for the fenced r
 test/resume-spike.test.ts | opt-in spike, runs only with RUN_SPIKES=1
 test/review-concurrent.test.ts | needs the Landlock sandbox
 test/review-deps.test.ts | needs the Landlock sandbox
+test/run-fence-report.test.ts | needs the Landlock sandbox (the fenced cases; the unfenced two run anywhere)
 test/run-isolation.test.ts | needs the Landlock sandbox
 test/session-manager.test.ts | needs the Claude adapter binary
