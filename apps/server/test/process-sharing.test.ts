@@ -8,7 +8,7 @@ import { sharesProcess, splitTestFiles } from "./process-sharing.js";
 
 describe("which server test files share a process", () => {
   it("keeps the files that failed when shared in their own process", () => {
-    for (const f of ["merge-ci-gate", "review", "merge-retarget", "merge-pin", "merge-line", "merge-train-landing", "owner-facts-record", "bounce-record", "plan-risk", "company-import", "netguard-extras-routes"]) {
+    for (const f of ["merge-ci-gate", "review", "merge-retarget", "merge-pin", "merge-line", "merge-train-landing", "owner-facts-record", "bounce-record", "plan-risk", "company-import", "netguard-extras-routes", "cost-repair-readout-speed", "hot-path-budget"]) {
       expect(sharesProcess(`test/${f}.test.ts`, "plain text"), f).toBe(false);
     }
   });

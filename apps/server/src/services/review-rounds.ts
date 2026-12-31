@@ -6,7 +6,7 @@
 import { and, desc, eq, inArray, isNotNull } from "drizzle-orm";
 import { NEW_WORDS_REFUSAL, cleanRecommendedWhy, newWordsLine, newWordsProblem, touchesOwnerScreen } from "@boss-man/shared";
 import { OWNER_STEPS_MISSING, OWNER_STEPS_OK, OWNER_STEPS_WRONG, realUseWalkthrough, type OwnerStepFlag, REAL_USE_REFUSAL, NO_CODE_REAL_USE_REFUSAL, touchesInstallSurface, usabilityGated } from "@boss-man/shared";
-import { formatReviewComments, REVIEW_KINDS, riskOf, ruleFor, slotRef, type MigrationsResult, type ReviewComment, type ReviewSlot, type WorkspaceDiff } from "@boss-man/shared";
+import { formatReviewComments, outsideDiffNote, outsideDiffRefusal, REVIEW_KINDS, riskOf, ruleFor, slotRef, type MigrationsResult, type ReviewComment, type ReviewSlot, type WorkspaceDiff } from "@boss-man/shared";
 import { activity, agents, companies, decisions, reviewDiffPins, reviewRequests, runners, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
 import { openHoldingCard } from "./ticket-links.js";
 import { serverIsGoLive } from "./go-live-wait.js";
@@ -27,6 +27,7 @@ import type { ReviewCtx } from "./review-ctx.js";
 import type { ReviewSelf } from "./review.js";
 import { recordDiffFiles } from "./branch-overlaps.js";
 import { termsOnBranch } from "./branch-owner-terms.js";
+import { diffSectionForPath, diffSections, omittedHandWrittenFiles, sectionWasCut } from "./review-diff-page.js";
 import { siteReviewCheck } from "./site-shots-move.js";
 import { notifyStaleHoldWording } from "./hold-wording.js";
 import { sendBackDetail } from "./boss-man-moves.js";
@@ -34,6 +35,13 @@ import { OVERLAP_RETURN_KIND, RETEST_RELEASED_KIND } from "./overlap-return.js";
 import { needsPlanApproval, PLAN_APPROVAL_REFUSAL } from "./ticket-moves.js";
 
 export type DiffPin = { runId: string; baseCommit: string; head: string; diffHash: string; staleBase: string | null };
+
+/** BOS-4661: an approval can't be checked for unseen hand-written files when the runner won't return the diff. */
+const DIFF_UNREADABLE_REFUSAL = "Couldn't read the branch's diff from the runner, so I can't check whether any hand-written files were left out. Retry submitting your review (or read the diff again first).";
+
+function checkUnshownHandWritten(summary: string | undefined, missing: readonly string[]): void {
+  if (missing.length && !outsideDiffNote(summary)) throw new ReviewError(422, outsideDiffRefusal(missing));
+}
 
 /** BOS-4656: the base, head and diff-text hash a reviewer's first page of this ticket's diff read, or null when they have not read one. */
 export async function diffPin(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewerAgentId: string | null | undefined): Promise<DiffPin | null> {
@@ -56,7 +64,7 @@ export async function saveDiffPin(this: ReviewSelf, ctx: ReviewCtx, ticketId: st
 }
 
 /** The ticket's changes against its base, from the runner that holds its worktree. A review diff is measured from the merge-base with the project's current default branch (BOS-694); a last-turn diff is that turn only. BOS-4656: a later page passes the base and head page 1 used so it cannot come from another diff. */
-export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string, range: "base" | "last_turn" = "base", pin?: DiffPin): Promise<WorkspaceDiff> {
+export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string, range: "base" | "last_turn" = "base", pin?: Pick<DiffPin, "baseCommit" | "head">): Promise<WorkspaceDiff> {
   const { db, deps, ticketWithRepo } = ctx;
   const { t, repoUrl, defaultBranch } = await ticketWithRepo(ticketId, companyId);
   if (!repoUrl) throw new ReviewError(422, "That ticket's project has no git repo, so there's no diff to review.");
@@ -77,6 +85,64 @@ export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, c
   } catch (err) {
     throw new ReviewError(409, (err as Error).message);
   }
+}
+
+export type ReviewFileDiff = { diff: string; truncated: boolean; head: string | null; files: string[]; cut: boolean };
+
+/**
+ * BOS-4661: one changed file's diff for the review tool. A runner with "diff-path" diffs just that
+ * file; an older runner gets the full diff and the server slices it, saying plainly `cut` when the
+ * runner truncated before that file. Returns `cut: true` rather than claiming a changed file is absent.
+ */
+export async function diffPath(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, path: string, companyId?: string, pin?: Pick<DiffPin, "baseCommit" | "head">, full?: WorkspaceDiff): Promise<ReviewFileDiff> {
+  const { db, deps, ticketWithRepo } = ctx;
+  const { t, repoUrl, defaultBranch } = await ticketWithRepo(ticketId, companyId);
+  if (!repoUrl) throw new ReviewError(422, "That ticket's project has no git repo, so there's no diff to review.");
+  const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
+  if (!runner) throw new ReviewError(409, "The company has no runner.");
+  try {
+    if (deps.runners.can(runner.id, "diff-path")) {
+      const d = await deps.runners.request<WorkspaceDiff>(
+        runner.id,
+        (requestId) => ({
+          type: "workspace.diff",
+          requestId,
+          projectId: t.projectId,
+          ticketId,
+          baseRef: defaultBranch,
+          path,
+          ...(pin ? { pinnedBase: pin.baseCommit, pinnedHead: pin.head } : {}),
+        }),
+        RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS,
+      );
+      if (pin && (d.baseCommit !== pin.baseCommit || d.head !== pin.head)) {
+        throw new ReviewError(409, `This file's diff came from a different diff than the first page (base ${d.baseCommit.slice(0, 12)}, head ${d.head.slice(0, 12)}). Call review action diff again with no offset and no path to start again from the first page.`);
+      }
+      const files = d.files.map((f) => f.path);
+      const section = diffSectionForPath(d.diff, path);
+      // A generated cap carries its own note inside the section; a size cut without a marker is reported as cut.
+      const sizeCut = !!d.cutFiles?.some((c) => c.path === path) && !!section && !sectionWasCut(section);
+      return { diff: section ?? "", truncated: d.truncated, head: d.head || null, files, cut: (!section && files.includes(path)) || sizeCut };
+    }
+    // An older runner can't fetch one file: reuse the full diff the caller already read when it has one.
+    const d = full ?? (await this.diff(ticketId, companyId, "base", pin));
+    const files = d.files.map((f) => f.path);
+    if (!files.includes(path)) return { diff: "", truncated: d.truncated, head: d.head || null, files, cut: false };
+    const section = diffSectionForPath(d.diff, path);
+    const secs = diffSections(d.diff);
+    const partial = !!section && d.truncated && secs[secs.length - 1]?.path === path && (!d.cutFiles || !section.endsWith("\n"));
+    return { diff: section ?? "", truncated: d.truncated, head: d.head || null, files, cut: !section || partial };
+  } catch (err) {
+    throw new ReviewError(409, (err as Error).message);
+  }
+}
+
+/** BOS-4661: whether this ticket's runner can fetch one file's diff (feature "diff-path"). Older runners fall back to the full diff, so the move-to-review guards skip fetching on them. */
+export async function canDiffPath(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string): Promise<boolean> {
+  const { db, deps, ticketWithRepo } = ctx;
+  const { t } = await ticketWithRepo(ticketId, companyId);
+  const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
+  return !!runner && deps.runners.can(runner.id, "diff-path");
 }
 
 /**
@@ -104,14 +170,14 @@ export async function head(this: ReviewSelf, ctx: ReviewCtx, ticketId: string): 
  * Returns the head stored before (null when none), so the caller can tell a later page was read on another head.
  * Never throws: a failed stamp must not block a diff.
  */
-export async function noteRead(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewerAgentId: string | null | undefined, head: string | null | undefined): Promise<string | null> {
+export async function noteRead(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, reviewerAgentId: string | null | undefined, head: string | null | undefined, omitted?: readonly string[]): Promise<string | null> {
   const { db } = ctx;
   if (!reviewerAgentId) return null;
   try {
     const mine = (await latestRows(db, ticketId)).filter((r) => r.reviewerAgentId === reviewerAgentId && r.status === "pending");
     if (!mine.length) return null;
     const before = mine.find((r) => r.readHead)?.readHead ?? null;
-    await db.update(reviewRequests).set({ readHead: head || null }).where(inArray(reviewRequests.id, mine.map((r) => r.id)));
+    await db.update(reviewRequests).set({ readHead: head || null, readOmitted: omitted ? [...omitted] : null }).where(inArray(reviewRequests.id, mine.map((r) => r.id)));
     return before;
   } catch {
     return null;
@@ -288,6 +354,7 @@ export async function submit(
     if (problem) problem = newWordsProblem(input.summary, await termsOnBranch(this, ticketId));
     if (problem) throw new ReviewError(422, problem);
   }
+  const needsBranchHead = !!repoUrl && !t.noCode && !!t.branch;
   // Each lesson becomes exactly one CEO decision (BOS-105): nothing reaches the brief without it, and the owner is told the outcome.
   if (lesson) {
     // BOS-3462: the CEO judges it for this project by default, or passes company: true to keep it once for every project in the company.
@@ -315,15 +382,37 @@ export async function submit(
   }
   let diffText = "";
   if (input.verdict === "changes_requested" && input.comments?.some((c) => !c.code)) diffText = await this.diff(ticketId).then((d) => d.diff, () => "");
+  // BOS-4661: every agent approval on a code branch must say how hand-written files were read when the review
+  // tool couldn't show them in full. Generated files (capped snapshots) alone don't trigger this. A recorded read
+  // for this same head is used first; otherwise read the live diff, and refuse if that can't be read. Never skip the check.
+  let approvalDiff: WorkspaceDiff | null | undefined;
+  const getApprovalDiff = async (): Promise<WorkspaceDiff | null> => {
+    if (approvalDiff === undefined) approvalDiff = await this.diff(ticketId).catch(() => null);
+    return approvalDiff;
+  };
+  const checkUnshown = async (summary: string | undefined, approvedHead?: string | null, recorded?: Pick<ReviewRow, "readHead" | "readOmitted">): Promise<void> => {
+    if (!input.reviewerAgentId || !needsBranchHead) return;
+    let missing: string[] | null = null;
+    // The reviewer's own recorded read for this exact head is cheaper than a fresh full diff (BOS-4503);
+    // fall back to the live diff when there is no matching record.
+    if (approvedHead && recorded?.readHead === approvedHead && recorded.readOmitted != null) missing = recorded.readOmitted;
+    else {
+      const d = await getApprovalDiff();
+      if (d) missing = omittedHandWrittenFiles(d);
+    }
+    if (missing === null) throw new ReviewError(409, DIFF_UNREADABLE_REFUSAL);
+    checkUnshownHandWritten(summary, missing);
+  };
   if (!rows.length) {
     if (input.hold) throw new ReviewError(422, "You have no review on this ticket to hold the merge from.");
     if (input.verdict === "approved") {
       // BOS-4147: an apps/site/ change needs all 4 per-engine screenshots attached and opened by this reviewer before approval.
       // This path never calls readNowHead(), so the diff read cannot use up BOS-4503's retries.
       if (ownRepo) {
-        const siteProblem = await siteReviewCheck(db, this, { ticketId, companyId: t.companyId, reviewerAgentId: input.reviewerAgentId! });
+        const siteProblem = await siteReviewCheck(db, this, { ticketId, companyId: t.companyId, reviewerAgentId: input.reviewerAgentId!, diff: await getApprovalDiff() });
         if (siteProblem) throw new ReviewError(422, siteProblem);
       }
+      await checkUnshown(input.summary);
       return this.approve(t, { reviewer: input.reviewer, reviewerAgentId: input.reviewerAgentId, background: input.background, causedByRunId: input.causedByRunId });
     }
     // The owner sending it back ends any reviews still open.
@@ -337,6 +426,8 @@ export async function submit(
   // and let an approval from a reviewer who held a slot start the merge instead of refusing it ("no open review").
   if (!mine.length && t.systemState === "review" && evaluate(rows) === "passed" && rows.some((r) => r.reviewerAgentId === input.reviewerAgentId)) {
     if (input.verdict !== "approved") throw new ReviewError(409, "Every review on this ticket is already in and approved; it is waiting to merge. Ask the CEO if it should go back to the agent.");
+    const prior = rows.filter((r) => r.reviewerAgentId === input.reviewerAgentId).at(-1);
+    await checkUnshown(input.summary, prior?.head ?? null, prior);
     // A reviewer who already passed it can still ask for the merge to wait (BOS-808): the pass stands.
     if (input.hold) {
       const mineApproved = rows.filter((r) => r.reviewerAgentId === input.reviewerAgentId && r.status === "approved").at(-1)!;
@@ -358,7 +449,6 @@ export async function submit(
   if (ready.length > 1) throw new ReviewError(422, `You hold more than one review here (${ready.map((r) => r.kind).join(", ")}); say which with kind.`);
   const row = ready[0]!;
   const who = row.kind === "code" ? input.reviewer : `${input.reviewer}, ${row.kind} review`;
-  const needsBranchHead = !!repoUrl && !t.noCode && !!t.branch;
   // BOS-4503: read the branch head cheaply via head() (one rev-parse on runners with "branch-head", falling back to diff()
   // on older runners) instead of a full diff, and retry once if a transient runner error returns null on a code branch.
   const readNowHead = async (): Promise<string | null> => {
@@ -393,9 +483,10 @@ export async function submit(
     // BOS-4147: an apps/site/ change needs all 4 per-engine screenshots attached and opened by this reviewer before approval.
     // Runs only after the branch head has been read and refused above, so the diff read cannot use up BOS-4503's retries.
     if (ownRepo) {
-      const siteProblem = await siteReviewCheck(db, this, { ticketId, companyId: t.companyId, reviewerAgentId: input.reviewerAgentId! });
+      const siteProblem = await siteReviewCheck(db, this, { ticketId, companyId: t.companyId, reviewerAgentId: input.reviewerAgentId!, diff: await getApprovalDiff() });
       if (siteProblem) throw new ReviewError(422, siteProblem);
     }
+    await checkUnshown(input.summary, approvedHead, row);
     await decide(db, row.id, { status: "approved", notes: input.summary?.trim() || null, head: approvedHead, readHead: approvedHead ?? row.readHead });
     // "Passed, hold merge": the pass stands, and every path into a merge now waits for the hold to end (BOS-808).
     if (input.hold) await startHold(t, row, input.hold, who);
@@ -453,7 +544,7 @@ export async function settle(this: ReviewSelf, ctx: ReviewCtx, t: typeof tickets
       if (!stale.length) for (const r of stamped) if (r.head !== newest) await db.update(reviewRequests).set({ head: newest }).where(eq(reviewRequests.id, r.id));
       if (stale.length) {
         const reopenedAt = new Date();
-        for (const r of stale) await db.update(reviewRequests).set({ status: "pending", head: null, readHead: null, decidedAt: null, notes: null, createdAt: reopenedAt }).where(eq(reviewRequests.id, r.id));
+        for (const r of stale) await db.update(reviewRequests).set({ status: "pending", head: null, readHead: null, readOmitted: null, decidedAt: null, notes: null, createdAt: reopenedAt }).where(eq(reviewRequests.id, r.id));
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "review_reopened", summary: `The branch moved from ${stale.map((r) => r.head!.slice(0, 8)).join(", ")} to ${newest.slice(0, 8)} while the round was open, so ${stale.map((r) => (r.kind === "code" ? "the code" : `the ${r.kind}`)).join(" and ")} review${stale.length > 1 ? "s were" : " was"} reopened to read the newer code.` });
         const reopened = await latestRows(db, t.id);
         if (reviewState.wake) await wakeReviewers(db, t, activeRows(reopened).filter((r) => stale.some((s) => s.id === r.id)), (id, i) => reviewState.wake!(id, i), [], o.causedByRunId);
@@ -658,7 +749,7 @@ export async function reAskChangesRequested(this: ReviewSelf, ctx: ReviewCtx, ti
   // BOS-4603: this is a fresh ask of the same round's row, so its clock restarts here; the runs from the
   // earlier asks ended with their own verdicts and must not count against this one as no verdict.
   const askedAgainAt = new Date();
-  for (const r of again) await db.update(reviewRequests).set({ status: "pending", head: null, readHead: null, decidedAt: null, notes: null, comments: [], createdAt: askedAgainAt }).where(eq(reviewRequests.id, r.id));
+  for (const r of again) await db.update(reviewRequests).set({ status: "pending", head: null, readHead: null, readOmitted: null, decidedAt: null, notes: null, comments: [], createdAt: askedAgainAt }).where(eq(reviewRequests.id, r.id));
   const names = await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, again.map((r) => r.reviewerAgentId!)));
   await record(db, { companyId: t.companyId, ticketId, kind: "review_reopened", summary: `The author moved the ticket to review again, so ${names.map((n) => n.name).join(" and ")} ${names.length > 1 ? "are" : "is"} asked to look again.` });
   const reopened = await latestRows(db, ticketId);

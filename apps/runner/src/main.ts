@@ -204,7 +204,7 @@ const sessions: SessionManager = new SessionManager({
   // The Claude adapter comes from the ready pack, not the runner's node_modules (DR-050). The map is shared and filled
   // when a pack arrives later, so the next Claude run uses it without a restart (BOS-5077).
   adapterBins,
-  fence: { ...runnerFence(sandbox.level, dataDir, workspacesRoot), pnpmStore: storeDir },
+  fence: { ...runnerFence(sandbox.level, dataDir, workspacesRoot), missing: sandbox.missing, pnpmStore: storeDir },
   resolveCompanyEnv: async (purpose) => {
     const res = await fetch(`${httpBase}/api/runner/env?purpose=${purpose}`, { headers: { authorization: `Bearer ${token}` } });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);

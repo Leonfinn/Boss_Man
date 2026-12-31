@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { build, checkPortalUrl, checkUmami, fill, parseChangelog, parsePage, portalBlocks, readChangelog, requireSiteUrlOnPages, whatsNewPage } from "../scripts/build.mjs";
 import { checkSite, xmlProblem } from "../scripts/check.mjs";
+import * as permissionWords from "../../../packages/shared/src/permission-words.mjs";
 
 let tmp: string;
 let dist: string;
@@ -157,6 +158,33 @@ describe("build", () => {
     const cards = read("guides/index.html");
     const list = cards.slice(cards.indexOf('class="g-cards"'));
     expect(list.indexOf('href="/boss-man-vs-paperclip"')).toBeGreaterThan(list.indexOf('href="/faq"'));
+  });
+
+  it("shows the shared plain words about keys, addresses, the fence and No route to host in both guides (BOS-4438)", () => {
+    for (const file of ["guides/permissions.html", "guides/what-keeps-agents-fenced-in.html"]) {
+      const html = read(file);
+      for (const sentence of [
+        permissionWords.ADDRESS_OPEN_ALLOWS,
+        permissionWords.ADDRESS_SSH_ALLOWS,
+        permissionWords.ADDRESS_WHILE_GUARD_OPEN,
+        permissionWords.ADDRESS_GUARD_UNPROVEN,
+        ...Object.values(permissionWords.KEY_ACCESS_LINES),
+        permissionWords.GUARD_OFF_LINE,
+        permissionWords.FENCE_OFF_CONSEQUENCE,
+        permissionWords.FENCE_OFF_ISOLATION,
+        permissionWords.NO_ROUTE_TO_HOST,
+        permissionWords.ASK_FOR_ADDRESS,
+      ]) {
+        expect(html, `${file} is missing: ${sentence}`).toContain(sentence);
+      }
+    }
+  });
+
+  it("shows the shared private tool-server warning and Google sign-in copy words in their guides (BOS-4438)", () => {
+    expect(read("guides/add-ons.html")).toContain(permissionWords.TOOL_SERVER_PRIVATE_WARNING);
+    const models = read("guides/agents-and-models.html");
+    expect(models).toContain(permissionWords.GOOGLE_SIGNIN_COPY_READ);
+    expect(models).toMatch(/With the fence Off, .* commands in a Google run can read it/);
   });
 
   it("sends the old page addresses to their new homes", () => {

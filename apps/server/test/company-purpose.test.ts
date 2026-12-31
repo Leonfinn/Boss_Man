@@ -48,7 +48,7 @@ describe("company purpose (BOS-3256)", () => {
     expect((await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" })).statusCode).toBe(200);
     const row = await c.read(co.id);
     expect(row.purpose).toBe("code");
-    expect(row.toggles).toMatchObject({ setupCodeSteps: true, codeRules: true, codeLessonSkills: true, decisionRecords: true, hireRolesFirst: ["Senior Developer", "QA", "Security Reviewer", "Release Manager"] });
+    expect(row.toggles).toMatchObject({ setupCodeSteps: true, codeRules: true, codeLessonSkills: true, hireRolesFirst: ["Senior Developer", "QA", "Security Reviewer", "Release Manager"] });
     // Code turns on the setup guide's git and checks steps even with no repo yet.
     const ids = (await c.checklist(co.id)).map((i) => i.id);
     expect(ids).toContain("git");
@@ -90,7 +90,7 @@ describe("company purpose (BOS-3256)", () => {
     await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" });
     // The owner turns the setup code steps off by hand; the other code toggles stay on.
     expect((await c.req("PATCH", `/api/companies/${co.id}`, { purposeToggles: { setupCodeSteps: false } })).statusCode).toBe(200);
-    expect((await c.read(co.id)).toggles).toMatchObject({ setupCodeSteps: false, codeRules: true, decisionRecords: true });
+    expect((await c.read(co.id)).toggles).toMatchObject({ setupCodeSteps: false, codeRules: true });
     expect((await c.checklist(co.id)).map((i) => i.id)).not.toContain("git");
   });
 
@@ -100,6 +100,17 @@ describe("company purpose (BOS-3256)", () => {
     await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" });
     await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "media" });
     expect((await c.read(co.id)).toggles).toMatchObject({ setupCodeSteps: false, codeRules: false, hireRolesFirst: ["Designer", "Writer"] });
+  });
+
+  it("BOS-5137: leaves legacy stored toggles alone and ignores them when changing another toggle", async () => {
+    const c = (ctx = await setup());
+    const co = await c.company("Legacy Co");
+    await c.req("PATCH", `/api/companies/${co.id}`, { purpose: "code" });
+    const row = (await c.read(co.id)).toggles as unknown as Record<string, unknown>;
+    await c.db.execute(sql`UPDATE companies SET purpose_toggles = purpose_toggles || '{"decisionRecords": true, "infraReviewOffered": true}'::jsonb WHERE id = ${co.id}`);
+    expect((await c.req("PATCH", `/api/companies/${co.id}`, { purposeToggles: { setupCodeSteps: false } })).statusCode).toBe(200);
+    const after = (await c.read(co.id)).toggles as unknown as Record<string, unknown>;
+    expect(after).toMatchObject({ ...row, setupCodeSteps: false, decisionRecords: true, infraReviewOffered: true });
   });
 
   it("refuses a purpose that is not one of the four", async () => {

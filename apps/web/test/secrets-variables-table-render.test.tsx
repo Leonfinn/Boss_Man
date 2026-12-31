@@ -42,9 +42,9 @@ const agents = [
 const company = { id: "c1", name: "Boss Man Co", mission: null, paused: false, ticketPrefix: "BOS", nextTicketNumber: 12, agents, projects: [] };
 
 const grants = [
-  { id: "g1", envName: "GIT_TOKEN", secretId: "s1", secretName: "Boss Man Co Git token", hint: "Y1S4", deployTargetId: null, agentIds: [], expiresAt: day(40) },
-  { id: "g2", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s2", secretName: "Boss Man Co Claude token", hint: "••••1234", deployTargetId: null, agentIds: ["a1", "a2", "a3"], expiresAt: null },
-  { id: "g3", envName: "GITHUB_WATCH_TOKEN", secretId: "s3", secretName: "Boss Man Co watcher", hint: null, deployTargetId: "d1", agentIds: ["a2"], expiresAt: day(90) },
+  { id: "g1", envName: "GIT_TOKEN", secretId: "s1", secretName: "Boss Man Co Git token", hint: "Y1S4", deployTargetId: null, agentIds: [], expiresAt: day(40), access: "runner" },
+  { id: "g2", envName: "CLAUDE_CODE_OAUTH_TOKEN", secretId: "s2", secretName: "Boss Man Co Claude token", hint: "••••1234", deployTargetId: null, agentIds: ["a1", "a2", "a3"], expiresAt: null, access: "commands" },
+  { id: "g3", envName: "GITHUB_WATCH_TOKEN", secretId: "s3", secretName: "Boss Man Co watcher", hint: null, deployTargetId: "d1", agentIds: ["a2"], expiresAt: day(90), access: "server" },
 ];
 const deployTargets = [{ id: "d1", name: "Production" }];
 const secretsList = [
@@ -90,6 +90,7 @@ type Breaks = {
   spanGap: number;
   cellInset: number;
   stacked: boolean;
+  accessLines: { text: string; followsKey: boolean; inside: boolean }[];
   controls: { name: string; left: number; right: number; top: number; bottom: number; width: number; height: number; inside: boolean; hit: boolean; hitTag: string }[];
 };
 
@@ -129,6 +130,15 @@ const read = (): Breaks => {
   const wrapBox = wrap.getBoundingClientRect();
   const wrapStyle = getComputedStyle(wrap);
   const wrapInnerLeft = wrapBox.left + parseFloat(wrapStyle.borderLeftWidth);
+  const accessLines = [...table.querySelectorAll<HTMLElement>('[data-testid^="grant-access-line-"]')].map((line) => {
+    const bounds = line.getBoundingClientRect();
+    const key = line.dataset.testid?.replace("grant-access-line-", "") ?? "";
+    return {
+      text: line.textContent?.trim() ?? "",
+      followsKey: line.closest("tr")?.previousElementSibling?.querySelector("td")?.textContent === key,
+      inside: bounds.left >= innerLeft - 0.5 && bounds.right <= innerRight + 0.5,
+    };
+  });
   const cellInset = Math.min(
     ...[...table.querySelectorAll("tbody td")].map((td) => td.getBoundingClientRect().left - wrapInnerLeft),
   );
@@ -197,6 +207,7 @@ const read = (): Breaks => {
     spanGap,
     cellInset,
     stacked: !!firstTd && getComputedStyle(firstTd).display !== "table-cell",
+    accessLines,
     controls,
   };
 };
@@ -224,6 +235,8 @@ describe.skipIf(!browser || !server)("Settings → Secrets variables table on a 
         expect(m.brokenWords, "no word breaks in the middle").toEqual([]);
         expect(m.cardOverflow, "nothing crosses the card's content edge").toBeLessThanOrEqual(0.5);
         expect(m.summaryText).toContain("(limit to some)");
+        expect(m.accessLines, "each key has its access line directly below it, inside the card").toHaveLength(grants.length);
+        expect(m.accessLines.every((line) => line.text.length > 0 && line.followsKey && line.inside)).toBe(true);
         if (width <= 640) {
           expect(m.stacked, "on a phone the rows stack instead of squeezing into a table").toBe(true);
           expect(m.cellInset, "labels and values are inset from the table wrap's left border").toBeGreaterThanOrEqual(8);
@@ -264,7 +277,7 @@ describe.skipIf(!browser || !server)("Settings → Secrets variables table on a 
     const page = await open(390, 844);
     try {
       page.on("dialog", (d: any) => void d.accept());
-      const rows = page.locator('section[aria-labelledby="creds-h"] table tbody tr');
+      const rows = page.locator('section[aria-labelledby="creds-h"] table tbody tr:not(.credentials-access-row)');
       const count = await rows.count();
       expect(count).toBe(3);
       for (let i = 0; i < count; i++) {

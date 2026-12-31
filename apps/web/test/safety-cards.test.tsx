@@ -2,6 +2,7 @@
 // Settings → Server and runner: one panel per safety feature that isn't working, showing one state at a time (DR-049 point 1, BOS-5076).
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { GUARD_OFF_LINE } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { Runner } from "../src/pages/Settings";
 
@@ -44,6 +45,8 @@ describe("the safety panels", () => {
     expect(guard.getByText("The network guard isn't working on this machine, so agents are stopped")).toBeTruthy();
     expect(text("guard")).toContain("Keep agents stopped: no tasks start. Boss Man keeps checking the guard by itself.");
     expect(text("guard")).toContain("router or storage box");
+    expect(text("guard")).toContain(GUARD_OFF_LINE);
+    expect(text("guard")).not.toContain("other agents' work and keys");
     expect(text("guard")).toContain("What the check said: connected to the gateway.");
     expect(text("guard")).not.toMatch(/proven|host|kernel|Landlock|6\.1\.0/);
     expect(buttons("guard")).toEqual(["Keep agents stopped", "Run agents without the network guard"]);
@@ -60,6 +63,8 @@ describe("the safety panels", () => {
     const fence = await panel("fence");
     expect(fence.getByText("Agents are stopped, as you chose")).toBeTruthy();
     expect(text("fence")).toContain("To start tasks now: you can run agents without the fence. An agent could then read the key this runner uses, App Co's git login");
+    expect(text("fence")).toContain("other agents' work and keys");
+    expect(text("fence")).not.toContain(GUARD_OFF_LINE);
     expect(text("fence")).toContain("restart the runner so it checks the fence again");
     expect(buttons("fence")).toEqual(["Run agents without the fence"]);
     fireEvent.click(fence.getByText("Run agents without the fence", { selector: "button" }));

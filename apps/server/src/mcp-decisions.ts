@@ -19,7 +19,7 @@ import { stoppedChecksNote } from "./services/merge-land.js";
 import { checkQueue } from "./services/check-queue.js";
 import { bookCeoCheckWatch, setLiveFixTrusted } from "./services/ceo-check-watch.js";
 import { otherMergeControls } from "./services/merge-control-log.js";
-import { diffFilesHeading, pageDiff, staleBaseWarning, uncommittedWarning } from "./services/review-diff-page.js";
+import { diffFilesHeading, omittedHandWrittenFiles, pageDiff, staleBaseWarning, uncommittedWarning } from "./services/review-diff-page.js";
 import { producedBlock, ticketHasRepo } from "./services/no-repo-wording.js";
 import { resolveReviewer } from "./services/review-policy.js";
 import { activeRows, latestRows } from "./services/review-kinds.js";
@@ -34,7 +34,7 @@ import { screenMismatchSites } from "./services/outside-site-mismatch.js";
 import { projectNames } from "./services/go-live-wait.js";
 import { openWorkflowReds } from "./services/ci-red-cards.js";
 import { criterionLines, fail, FIXES_LIVE_HELP, REF, text, type Scope } from "./mcp-common.js";
-import type { Services } from "./mcp.js";
+import type { McpHooks, Services } from "./mcp.js";
 
 /** BOS-5038: the "may be out of date" line the owner sees on an open card (card-facts.ts). It quotes ticket titles, so it is untrusted here. */
 const staleLines = (reason: string | null) => (reason ? [`May be out of date: ${untrusted("decision card facts", reason)}`] : []);
@@ -45,6 +45,7 @@ export function registerDecisionTools(
   { decisions, review, notes, retro, alerts, hostFacts, addons, selfDeployCards }: Pick<Services, "decisions" | "review" | "notes" | "retro" | "alerts" | "hostFacts" | "addons" | "selfDeployCards">,
   scope: Scope,
   noteRunTicket: (ticketId: string) => Promise<unknown> | undefined,
+  hooks: McpHooks = {},
 ) {
   server.registerTool(
     "decisions",
@@ -487,12 +488,32 @@ export function registerDecisionTools(
             return fail(`This page came from a different diff (base ${d.baseCommit.slice(0, 12)}, head ${d.head.slice(0, 12)}; page 1 used base ${pin.baseCommit.slice(0, 12)}, head ${pin.head.slice(0, 12)}). Call review action diff again with no offset and no path to start again from the first page.`);
           }
           if (!pin) await review.saveDiffPin(rt.id, scope.agentId, { runId: scope.runId, baseCommit: d.baseCommit, head: d.head, diffHash, staleBase: d.staleBase ?? null });
+          const effectivePin = pin ?? { baseCommit: d.baseCommit, head: d.head };
           // BOS-1567: remember the head this diff showed, so submit can refuse an approval if the branch moved since.
-          await review.noteRead(input.ticketId, scope.agentId, d.head);
+          // BOS-4661: also remember which hand-written files it left out, for submit when the runner can't re-read the diff.
+          await review.noteRead(input.ticketId, scope.agentId, d.head, omittedHandWrittenFiles(d));
           const staleBase = pin ? (pin.staleBase ?? undefined) : d.staleBase;
           // Keep the agent's context in check: the file list always, the patch up to 60 KB.
           const files = d.files.map((f) => `${f.path} (+${f.added} -${f.removed})`).join("\n");
-          const paged = pageDiff({ diff: d.diff, path: input.path, offset: input.offset });
+          let paged: { text: string; error?: string };
+          if (input.path) {
+            // BOS-4661: ask for one changed file's diff (the runner can fetch it even when the full diff was cut).
+            const one = await review.diffPath(input.ticketId, input.path, scope.companyId, effectivePin, d);
+            const changed = one.files.length ? one.files : d.files.map((f) => f.path);
+            if (!changed.includes(input.path)) return fail(`${input.path} is not one of this branch's changed files, so there are no changes to show for it. Changed files:\n${changed.join("\n") || "(none)"}`);
+            if (one.cut && one.diff) {
+              // BOS-4661: when the runner returned only part of a file (its size cut), show that part with a plain cut note.
+              paged = pageDiff({ diff: one.diff, path: input.path, offset: input.offset, files: changed, truncated: one.truncated, cut: true });
+            } else if (one.cut || !one.diff) {
+              paged = {
+                text: `The runner cut the diff before ${input.path}'s changes, so the review tool could not show them (${one.truncated ? "the runner truncated the diff at its size limit" : "the runner returned no section for it"}).\nRead it with tickets file "${input.path}" at the branch head, or with git in the review copy: git diff ${d.baseCommit.slice(0, 12)}...HEAD -- "${input.path}".`,
+              };
+            } else {
+              paged = pageDiff({ diff: one.diff, path: input.path, offset: input.offset, files: changed, truncated: one.truncated, cut: one.cut });
+            }
+          } else {
+            paged = pageDiff({ diff: d.diff, offset: input.offset, files: d.files.map((f) => f.path), truncated: d.truncated, cutFiles: d.cutFiles });
+          }
           if (paged.error) return fail(paged.error);
           const patch = paged.text;
           // The "fixes live" marker is judged the same way (BOS-639): it heads the deploy card and pages the owner.
@@ -512,7 +533,13 @@ export function registerDecisionTools(
           // BOS-2986: a diff the runner couldn't measure from main says so first, and its file list isn't called the branch's.
           // BOS-3123: a branch that changes GitHub workflows says its new CI steps haven't run yet.
           const wfLine = workflowWarningLine(changedWorkflowFiles(d.files.map((f) => f.path)));
-          return text(`${uncommittedWarning(d.uncommitted)}${staleBaseWarning(staleBase)}${wfLine ? `WARNING: ${wfLine}\n\n` : ""}${checklist}${setup}${live}${squeeze}${gate}${siteShots}${EDGE_CASE_REVIEW_LINE}\n${TEST_SHAPES_REVIEW_LINE}\n${RUNNER_BLIND_REVIEW_LINE}\n\nBase ${d.baseCommit.slice(0, 12)}${staleBase ? " (the ticket's recorded start, not the merge-base with main)" : ""}, ${d.commits.length} commit(s).\n${diffFilesHeading(staleBase)}\n${files || "(none)"}\n\n${patch}${d.truncated ? "\n[diff truncated by the runner]" : ""}`);
+          const onlyGeneratedCapped = !!d.cutFiles?.length && d.cutFiles.every((c) => c.reason === "generated") && omittedHandWrittenFiles(d).length === 0;
+          const truncNote = d.truncated
+            ? onlyGeneratedCapped
+              ? "\n[diff truncated by the runner: only generated files were capped; every hand-written file is shown above.]"
+              : "\n[diff truncated by the runner]"
+            : "";
+          return text(`${uncommittedWarning(d.uncommitted)}${staleBaseWarning(staleBase)}${wfLine ? `WARNING: ${wfLine}\n\n` : ""}${checklist}${setup}${live}${squeeze}${gate}${siteShots}${EDGE_CASE_REVIEW_LINE}\n${TEST_SHAPES_REVIEW_LINE}\n${RUNNER_BLIND_REVIEW_LINE}\n\nBase ${d.baseCommit.slice(0, 12)}${staleBase ? " (the ticket's recorded start, not the merge-base with main)" : ""}, ${d.commits.length} commit(s).\n${diffFilesHeading(staleBase)}\n${files || "(none)"}\n\n${patch}${truncNote}`);
         }
         if (!input.verdict) return fail("Give the verdict.");
         // BOS-2864: a ticket made after the rule can't be approved holding a criterion no agent can observe from the runner.
@@ -532,6 +559,8 @@ export function registerDecisionTools(
             if (!rt.noCode) await bookCeoCheckWatch(db, { companyId: scope.companyId, ticketId: rt.id, trigger: "fixesLive" });
           }
           await record(db, { companyId: scope.companyId, agentId: scope.agentId, ticketId: rt.id, kind: "reorganised", summary: `${me.name} marked it as fixing a live problem: ${input.fixesLive.trim()}` });
+          // BOS-4743: marking a held ticket as a live fix re-checks its same-files hold at once.
+          if (rt.systemState === "review" && rt.reviewHeldAt) await hooks.reconsiderPriorityHold?.(rt.id).catch(() => undefined);
         }
         // "Passed, hold merge" (BOS-808): the pass stands and the merge waits for the tickets, decisions or date named.
         let hold: HoldInput | undefined;

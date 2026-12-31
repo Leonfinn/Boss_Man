@@ -1,7 +1,7 @@
 // Boss Man's v1 data model (docs/02-architecture.md). Every company-owned row carries
 // company_id; cross-company links exist only through engagements.
 import { sql } from "drizzle-orm";
-import { DEFAULT_REVIEW_POLICY, DEFAULT_WATCHDOG, PERMISSION_JUDGE_MODES, FENCE_MODES, type AddonReport, type ChatgptSaved, type RetroFinding, type SandboxReport, type ReviewPolicy, type Criterion, type WatchdogSettings, type DeviceMeasures, type TraceBody, PURPOSE_IDS, type PurposeToggles } from "@boss-man/shared";
+import { DEFAULT_REVIEW_POLICY, DEFAULT_WATCHDOG, PERMISSION_JUDGE_MODES, FENCE_MODES, type AddonReport, type ChatgptSaved, type RetroFinding, type SandboxReport, type RunFence, type ReviewPolicy, type Criterion, type WatchdogSettings, type DeviceMeasures, type TraceBody, PURPOSE_IDS, type PurposeToggles } from "@boss-man/shared";
 import {
   type AnyPgColumn,
   bigint,
@@ -858,10 +858,14 @@ export const decisions = pgTable("decisions", {
   // The open queue is read on the dashboard, brief and ladder, and the notifications sweep scans status (BOS-407).
   // Every hot read also names the company, so the two go together (BOS-546); status alone still serves the sweeps that cross companies.
   // BOS-4264: a finished ticket's report reads the owner's newest answer on it, scoped to the company and ordered by time.
+  // BOS-4262: shared-gate-fault lookups, probes and own-refusal updates scan only these rows instead of all historical decisions.
   (t) => [
     index("decisions_status").on(t.status),
     index("decisions_company_status").on(t.companyId, t.status),
     index("decisions_company_answered_at").on(t.companyId, t.answeredAt).where(sql`${t.status} = 'answered'`),
+    index("decisions_shared_gate_fault")
+      .on(t.companyId, t.createdAt)
+      .where(sql`(${t.context}->>'decisionsKind') in ('alert:fault', 'alert:fault_owner') and ${t.context}->'fault'->>'kind' = 'shared-gate-fault'`),
   ],
 );
 
@@ -1145,6 +1149,12 @@ export const runs = pgTable("runs", {
   lastPostAt: timestamp("last_post_at", { withTimezone: true }),
   /** When Boss Man asked the silent run for a status, so it is asked once (BOS-314). */
   silentSteeredAt: timestamp("silent_steered_at", { withTimezone: true }),
+  /**
+   * BOS-4407 (DR-095 section 6): the fence this run got and its real folders, as its own runner reported them on run.started
+   * and capped at that runner's start-up test (capRunFence). A run from an older runner that sent no level is stored as
+   * level "none". Null until the run has started. Nothing reads it for routing yet.
+   */
+  fence: jsonb("fence").$type<RunFence>(),
 }, (t) => [
     index("runs_ticket_open").on(t.ticketId, t.endedAt),
     // BOS-3869: deleting a company cascades tickets → runs through run_ticket_id (and ticket_id); keeps the cascade fast.
@@ -1641,6 +1651,8 @@ export const reviewRequests = pgTable(
     head: text("head"),
     /** The branch head this reviewer's last `review diff` served (BOS-1567). Submit refuses an approval if the branch moved since, so the stamped head is one the reviewer read. Null: no diff read yet, or rows from before. */
     readHead: text("read_head"),
+    /** BOS-4661: hand-written files the reviewer's last `review diff` showed were cut or left out. Null: no diff read recorded, or a row from before this column. */
+    readOmitted: jsonb("read_omitted").$type<string[]>(),
     createdAt: createdAt(),
     decidedAt: timestamp("decided_at", { withTimezone: true }),
   },

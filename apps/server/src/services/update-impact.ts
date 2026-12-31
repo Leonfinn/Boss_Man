@@ -64,7 +64,8 @@ type HoldRow = { startedAt: Date; endedAt: Date | null; kind: string; reason: st
  * in its "Wrap-up tied to:" event, or in its reason for rows recorded before that event existed. A wrap-up can start
  * tied to nothing and later join an update, which adds a second tie event; any tie event naming an update counts it,
  * and counting starts at that event's time so the standalone part before it stays out. An owner's standalone wrap-up
- * and a "settings" hold (a setting change, not an update) return null.
+ * and a "settings" hold (a setting change, not an update) return null. So does a server update's own wait (kind "server",
+ * BOS-4330): it caps how many runs go at once and pauses merge checks, but new runs still start under the cap.
  */
 function updateHoldStart(h: HoldRow): number | null {
   const start = h.startedAt.getTime();

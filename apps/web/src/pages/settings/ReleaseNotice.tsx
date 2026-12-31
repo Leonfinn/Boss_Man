@@ -1,7 +1,33 @@
-import type { ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { api } from "../../api";
 import { usePoll } from "../../hooks";
 import { useAction } from "./shared";
+
+export type WatchSettingSource = "settings" | "env" | "none";
+
+export type WatchSettingSources = {
+  heartbeat: { active: WatchSettingSource; envSet: boolean; envHost?: string };
+  ntfyAlert: { active: WatchSettingSource; envSet: boolean; envHost?: string; envTopic?: string; envHasToken?: boolean };
+  webhook: { active: WatchSettingSource; envSet: boolean; envHost?: string };
+};
+
+export type WatchConfigView = {
+  heartbeatUrl: string | null;
+  ntfyAlert: { url: string; topic: string | null; hasToken: boolean } | null;
+  webhookUrl: string | null;
+};
+
+export type WatchConfigPatch = {
+  heartbeatUrl?: string | null;
+  ntfyAlert?: { url: string; topic?: string | null; token?: string | null } | null;
+  webhookUrl?: string | null;
+};
+
+export type WatchConfigSaveResult = {
+  view: ReleaseWatchView;
+  synced: boolean;
+  syncNote: string | null;
+};
 
 export type UpdaterWatchIncident = {
   id: string;
@@ -25,6 +51,8 @@ export type UpdaterWatchStatus = {
   /** BOS-4180: true only after a real 2xx alert delivery on the active route. */
   alertDeliveryProved?: boolean;
   heartbeatConfigured: boolean;
+  /** BOS-4609: where each active outside watch setting comes from (secret-free). */
+  sources?: WatchSettingSources;
   downSince: string | null;
   pausedUntil: string | null;
   lastIncident: UpdaterWatchIncident | null;
@@ -47,19 +75,80 @@ export type UpdaterProgress = {
   composeLogCaps?: ComposeLogCaps | null;
 };
 
-export function watchStateWords(w: UpdaterWatchStatus): string {
-  if (!w.enabled || w.state === "paused") return "Off (WATCH_ENABLED in images.env)";
+export function watchStateWords(w: UpdaterWatchStatus, trueNasApp = false): string {
+  if (!w.enabled || w.state === "paused") return trueNasApp ? "Off (UPDATER_WATCH_ENABLED in the app's YAML)" : "Off (WATCH_ENABLED in images.env)";
   if (w.state === "healthy") return "Active (server answering)";
   if (w.state === "down") return "Server down";
   return "Standing aside or retrying";
 }
 
-export function watchAlertWords(channel: UpdaterWatchStatus["alertChannel"], alertDeliveryProved = false): string {
+function sourceDetail(src: { active: WatchSettingSource; envSet: boolean; envHost?: string }, trueNasApp: boolean): string | null {
+  if (src.active === "settings") {
+    if (src.envSet && !trueNasApp) return "saved here, overrides images.env";
+    return "saved here";
+  }
+  if (src.active === "env") {
+    if (trueNasApp) return src.envHost ? `from the app's YAML: ${src.envHost}` : "from the app's YAML";
+    return src.envHost ? `from images.env: ${src.envHost}` : "from images.env";
+  }
+  return null;
+}
+
+export function watchAlertWords(
+  channel: UpdaterWatchStatus["alertChannel"],
+  alertDeliveryProved = false,
+  sources?: WatchSettingSources,
+  trueNasApp = false,
+): string {
   const prefix = alertDeliveryProved ? "Connected" : "Route saved";
+  if (sources?.ntfyAlert.active && sources.ntfyAlert.active !== "none") {
+    const detail = sourceDetail(sources.ntfyAlert, trueNasApp);
+    return detail ? `${prefix} (ntfy, ${detail})` : `${prefix} (ntfy)`;
+  }
   if (channel === "ntfy_local") return `${prefix} (bundled ntfy)`;
   if (channel === "ntfy_url") return `${prefix} (ntfy)`;
-  if (channel === "webhook") return `${prefix} (webhook)`;
-  return "Not set up (set up ntfy in Settings → Notifications)";
+  if (channel === "webhook") {
+    const detail = sources?.webhook ? sourceDetail(sources.webhook, trueNasApp) : null;
+    return detail ? `${prefix} (webhook, ${detail})` : `${prefix} (webhook)`;
+  }
+  return 'Not set up (set up ntfy in Settings → Notifications, or open "Outside heartbeat and alert addresses" below)';
+}
+
+export function watchHeartbeatWords(watch: UpdaterWatchStatus, trueNasApp = false): string {
+  if (!watch.heartbeatConfigured) return "Not set";
+  const src = watch.sources?.heartbeat;
+  if (!src || src.active === "none") return "Set";
+  if (src.active === "settings") {
+    if (src.envSet && !trueNasApp) return "Set (saved here, overrides images.env)";
+    return trueNasApp ? "Set" : "Set (saved here)";
+  }
+  if (trueNasApp) return src.envHost ? `Set (from the app's YAML: ${src.envHost})` : "Set (from the app's YAML)";
+  return src.envHost ? `Set (from images.env: ${src.envHost})` : "Set (from images.env)";
+}
+
+function inUseNowLine(
+  src: { active: WatchSettingSource; envSet: boolean; envHost?: string } | undefined,
+  trueNasApp: boolean,
+  fallbackWhenNone?: string,
+): string {
+  if (!src) return "In use now: not known until the updater is updated, which is the last step of an update.";
+  if (src.active === "none") return fallbackWhenNone ?? "In use now: none.";
+  if (src.active === "settings") {
+    if (src.envSet) {
+      return trueNasApp
+        ? "In use now: the address saved here, instead of the one in the app's YAML."
+        : "In use now: the address saved here, instead of the one in images.env.";
+    }
+    return "In use now: the address saved here.";
+  }
+  if (trueNasApp) {
+    return src.envHost
+      ? `In use now: the address in the app's YAML (${src.envHost}). An address saved here replaces it.`
+      : "In use now: the address in the app's YAML. An address saved here replaces it.";
+  }
+  return src.envHost
+    ? `In use now: the address in images.env (${src.envHost}). An address saved here replaces it.`
+    : "In use now: the address in images.env. An address saved here replaces it.";
 }
 
 export type ReleaseWatchView =
@@ -75,6 +164,10 @@ export type ReleaseWatchView =
       available: { version: string; url: string; summary: string; publishedAt: string | null; prerelease: boolean } | null;
       /** BOS-2713: whether the server can ask the updater to install, and what the updater is doing. */
       install: { linked: boolean; updater: UpdaterProgress | null };
+      /** BOS-4609: true on a TrueNAS Apps-screen install (no images.env). */
+      trueNasApp?: boolean;
+      /** BOS-4609: saved in-app outside heartbeat and alert addresses (token is never returned). */
+      watchConfig?: WatchConfigView;
     };
 
 /** What the updater is doing, in words for the owner. A stage not listed reads as "working". */
@@ -136,14 +229,316 @@ export function ReleaseNotice() {
       await api("/api/release-watch/ack", { method: "POST" });
       w.reload();
     });
-  return <ReleaseNoticeBody v={view} busy={act.busy} set={set} install={install} dismiss={dismiss} extra={act.view} />;
+  const saveWatchConfig = async (patch: WatchConfigPatch): Promise<WatchConfigSaveResult> => {
+    const res = await api<WatchConfigSaveResult>("/api/release-watch/watch-config", { method: "PUT", body: patch });
+    w.reload();
+    return res;
+  };
+  return <ReleaseNoticeBody v={view} busy={act.busy} set={set} install={install} dismiss={dismiss} saveWatchConfig={saveWatchConfig} extra={act.view} />;
+}
+
+const EMPTY_WATCH_CONFIG: WatchConfigView = { heartbeatUrl: null, ntfyAlert: null, webhookUrl: null };
+
+function WatchConfigForm({
+  saved,
+  watch,
+  trueNasApp,
+  onSave,
+  defaultOpen = false,
+}: {
+  saved: WatchConfigView;
+  watch: UpdaterWatchStatus;
+  trueNasApp: boolean;
+  onSave?: (patch: WatchConfigPatch) => Promise<WatchConfigSaveResult>;
+  defaultOpen?: boolean;
+}) {
+  const [heartbeatUrl, setHeartbeatUrl] = useState(saved.heartbeatUrl ?? "");
+  const [ntfyUrl, setNtfyUrl] = useState(saved.ntfyAlert?.url ?? "");
+  const [ntfyTopic, setNtfyTopic] = useState(saved.ntfyAlert?.topic ?? "");
+  const [ntfyToken, setNtfyToken] = useState("");
+  const [clearToken, setClearToken] = useState(false);
+  const [webhookUrl, setWebhookUrl] = useState(saved.webhookUrl ?? "");
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const savedSig = JSON.stringify(saved);
+  useEffect(() => {
+    if (dirty) return;
+    setHeartbeatUrl(saved.heartbeatUrl ?? "");
+    setNtfyUrl(saved.ntfyAlert?.url ?? "");
+    setNtfyTopic(saved.ntfyAlert?.topic ?? "");
+    setNtfyToken("");
+    setClearToken(false);
+    setWebhookUrl(saved.webhookUrl ?? "");
+  }, [savedSig, dirty]);
+
+  const submitPatch = async (patch: WatchConfigPatch, okFallback: string) => {
+    if (!onSave) return;
+    setSaving(true);
+    setNote(null);
+    try {
+      const res = await onSave(patch);
+      setDirty(false);
+      setNtfyToken("");
+      setClearToken(false);
+      setNote({ ok: true, text: res.syncNote ?? okFallback });
+    } catch (err) {
+      setNote({ ok: false, text: (err as Error).message });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const hb = heartbeatUrl.trim();
+    const nu = ntfyUrl.trim();
+    const nt = ntfyTopic.trim();
+    const tk = ntfyToken.trim();
+    const wh = webhookUrl.trim();
+    if (!nu && (nt || tk)) {
+      setNote({ ok: false, text: "Enter an ntfy alert address too, or clear the topic and token." });
+      return;
+    }
+    const ntfyAlert = nu
+      ? {
+          url: nu,
+          topic: nt || null,
+          ...(tk ? { token: tk } : clearToken ? { token: null } : {}),
+        }
+      : null;
+    void submitPatch(
+      {
+        heartbeatUrl: hb || null,
+        ntfyAlert,
+        webhookUrl: wh || null,
+      },
+      "Saved. The updater is using your changes.",
+    );
+  };
+
+  const removedNote = 'Removed. The "In use now" line above the box shows what Boss Man uses instead, if anything.';
+  const ntfyFallback =
+    watch.alertChannel === "ntfy_local" || watch.alertChannel === "ntfy_url"
+      ? "In use now: your ntfy setup in Settings → Notifications. An address saved here replaces it for outage alerts only."
+      : "In use now: none.";
+  const hasSavedToken = saved.ntfyAlert?.hasToken === true;
+
+  return (
+    <details
+      data-testid="watch-config-panel"
+      open={defaultOpen || undefined}
+      style={{
+        marginTop: 6,
+        padding: "8px 10px",
+        borderRadius: 6,
+        border: "1px solid var(--border, rgba(128,128,128,0.25))",
+        fontSize: 13,
+      }}
+    >
+      <summary style={{ cursor: "pointer", fontWeight: 500 }}>Outside heartbeat and alert addresses</summary>
+      <form
+        onSubmit={handleSubmit}
+        style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 10 }}
+        data-testid="watch-config-form"
+      >
+        <div className="field">
+          <label htmlFor="watch-heartbeat-url">Outside heartbeat address</label>
+          <small className="muted" data-testid="watch-heartbeat-in-force">
+            {inUseNowLine(watch.sources?.heartbeat, trueNasApp)}
+          </small>
+          <input
+            id="watch-heartbeat-url"
+            type="url"
+            placeholder="https://hc-ping.example.com/your-id"
+            value={heartbeatUrl}
+            disabled={saving}
+            onChange={(e) => {
+              setDirty(true);
+              setHeartbeatUrl(e.target.value);
+            }}
+          />
+          <small className="muted">
+            Make a check on a monitoring service that runs on another machine, such as Healthchecks.io, set it to expect a ping every minute, and paste its ping address here. Boss Man pings it about once a minute while it is healthy. When the pings stop, the service alerts you.
+          </small>
+          {saved.heartbeatUrl && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+              <button
+                type="button"
+                className="btn"
+                disabled={saving}
+                onClick={() => void submitPatch({ heartbeatUrl: null }, removedNote)}
+              >
+                Remove heartbeat
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div style={{ borderTop: "1px solid var(--border, rgba(128,128,128,0.2))", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+          <div className="field">
+            <label htmlFor="watch-ntfy-url">Outside ntfy alert address</label>
+            <small className="muted" data-testid="watch-ntfy-in-force">
+              {inUseNowLine(watch.sources?.ntfyAlert, trueNasApp, ntfyFallback)}
+            </small>
+            <input
+              id="watch-ntfy-url"
+              type="url"
+              placeholder="https://ntfy.example.com"
+              value={ntfyUrl}
+              disabled={saving}
+              onChange={(e) => {
+                setDirty(true);
+                setNtfyUrl(e.target.value);
+              }}
+            />
+            <small className="muted">
+              Only needed if outage alerts should go somewhere other than your ntfy setup in Settings → Notifications.
+            </small>
+          </div>
+          <div className="field">
+            <label htmlFor="watch-ntfy-topic">ntfy alert topic (optional)</label>
+            <small className="muted">Leave blank if the topic is already part of the address above.</small>
+            <input
+              id="watch-ntfy-topic"
+              type="text"
+              placeholder="bossman-alerts"
+              value={ntfyTopic}
+              disabled={saving}
+              onChange={(e) => {
+                setDirty(true);
+                setNtfyTopic(e.target.value);
+              }}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="watch-ntfy-token">ntfy alert token (optional)</label>
+            <small className="muted">
+              {hasSavedToken
+                ? "A token is saved and is never shown again. Leave blank to keep it, or type a new one to replace it."
+                : "Leave blank if your ntfy server needs no token."}
+            </small>
+            <input
+              id="watch-ntfy-token"
+              type="password"
+              autoComplete="new-password"
+              placeholder={hasSavedToken ? "Token saved" : "Access token"}
+              value={ntfyToken}
+              disabled={saving}
+              onChange={(e) => {
+                setDirty(true);
+                setNtfyToken(e.target.value);
+                if (e.target.value) setClearToken(false);
+              }}
+            />
+            {hasSavedToken && (
+              <label style={{ display: "flex", gap: 6, alignItems: "center", fontWeight: 400 }}>
+                <input
+                  type="checkbox"
+                  checked={clearToken}
+                  disabled={saving}
+                  onChange={(e) => {
+                    setDirty(true);
+                    setClearToken(e.target.checked);
+                    if (e.target.checked) setNtfyToken("");
+                  }}
+                />
+                Remove saved token
+              </label>
+            )}
+          </div>
+          {saved.ntfyAlert && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+              <button
+                type="button"
+                className="btn"
+                disabled={saving}
+                onClick={() => void submitPatch({ ntfyAlert: null }, removedNote)}
+              >
+                Remove ntfy alert
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div style={{ borderTop: "1px solid var(--border, rgba(128,128,128,0.2))", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+          <div className="field">
+            <label htmlFor="watch-webhook-url">Outside webhook address</label>
+            <small className="muted" data-testid="watch-webhook-in-force">
+              {inUseNowLine(watch.sources?.webhook, trueNasApp)}
+            </small>
+            <input
+              id="watch-webhook-url"
+              type="url"
+              placeholder="https://hooks.example.com/alert"
+              value={webhookUrl}
+              disabled={saving}
+              onChange={(e) => {
+                setDirty(true);
+                setWebhookUrl(e.target.value);
+              }}
+            />
+            <small className="muted">
+              For a service that accepts JSON messages. Outage alerts go here as well as to ntfy.
+            </small>
+          </div>
+          {saved.webhookUrl && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+              <button
+                type="button"
+                className="btn"
+                disabled={saving}
+                onClick={() => void submitPatch({ webhookUrl: null }, removedNote)}
+              >
+                Remove webhook
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+          <button type="submit" className="btn primary" disabled={saving}>
+            {saving ? "Saving…" : "Save addresses"}
+          </button>
+        </div>
+        {note && (
+          <p role={note.ok ? "status" : "alert"} className={note.ok ? "muted" : "error"} style={{ margin: 0, fontSize: 13 }} data-testid="watch-config-note">
+            {note.text}
+          </p>
+        )}
+      </form>
+    </details>
+  );
 }
 
 /** The release line, its Install button and its two switches, apart from the polling so a browser test can render it with fixed data. */
-export function ReleaseNoticeBody({ v, busy, set, install, dismiss, extra }: { v: Extract<ReleaseWatchView, { active: true }>; busy: boolean; set: (patch: { enabled?: boolean; ntfy?: boolean }) => void; install?: (version: string) => void; dismiss?: () => void; extra?: ReactNode }) {
+export function ReleaseNoticeBody({
+  v,
+  busy,
+  set,
+  install,
+  dismiss,
+  saveWatchConfig,
+  watchConfigOpen = false,
+  extra,
+}: {
+  v: Extract<ReleaseWatchView, { active: true }>;
+  busy: boolean;
+  set: (patch: { enabled?: boolean; ntfy?: boolean }) => void;
+  install?: (version: string) => void;
+  dismiss?: () => void;
+  saveWatchConfig?: (patch: WatchConfigPatch) => Promise<WatchConfigSaveResult>;
+  /** For browser render tests: render the watch config panel open so every field's geometry is measured. */
+  watchConfigOpen?: boolean;
+  extra?: ReactNode;
+}) {
   const act = { busy, view: extra };
   const up = v.install?.updater ?? null;
   const watch = up?.watch ?? null;
+  const trueNasApp = v.trueNasApp === true;
+  const savedWatchConfig = v.watchConfig ?? EMPTY_WATCH_CONFIG;
+  const webhookActiveAlongsideNtfy = !!watch?.sources && watch.sources.webhook.active !== "none" && watch.alertChannel !== "webhook";
   const uncappedLogCaps = up?.composeLogCaps?.uncapped ?? [];
   const logCapCeilingMb = up?.composeLogCaps?.ceilingMb ?? 30;
   const running = updaterRunning(up);
@@ -219,20 +614,36 @@ export function ReleaseNoticeBody({ v, busy, set, install, dismiss, extra }: { v
           }}
         >
           <p style={{ margin: 0 }}>
-            <strong>Server watch:</strong> {watchStateWords(watch)}
+            <strong>Server watch:</strong> {watchStateWords(watch, trueNasApp)}
           </p>
           <p className="muted" style={{ margin: 0, fontSize: 13 }}>
-            <strong>Phone alerts:</strong> {watchAlertWords(watch.alertChannel, watch.alertDeliveryProved === true)}
+            <strong>Phone alerts:</strong> {watchAlertWords(watch.alertChannel, watch.alertDeliveryProved === true, watch.sources, trueNasApp)}
             {watch.alertChannel !== "none" && watch.alertDeliveryProved !== true ? ". This changes to Connected once a real outage alert has been delivered." : ""}
           </p>
+          {webhookActiveAlongsideNtfy && watch.sources && (
+            <p className="muted" style={{ margin: 0, fontSize: 13 }} data-testid="updater-watch-webhook">
+              <strong>Outside webhook:</strong> Set ({sourceDetail(watch.sources.webhook, trueNasApp)})
+            </p>
+          )}
           <p className="muted" style={{ margin: 0, fontSize: 13 }} data-testid="updater-watch-heartbeat">
-            <strong>Outside heartbeat:</strong> {watch.heartbeatConfigured ? "Set" : "Not set"}
+            <strong>Outside heartbeat:</strong> {watchHeartbeatWords(watch, trueNasApp)}
           </p>
           <p className="muted" style={{ margin: 0, fontSize: 13 }}>
-            {watch.heartbeatConfigured
-              ? "The updater runs inside Docker, so a stuck Docker daemon or a dead host is not covered without an outside heartbeat — your outside heartbeat is set."
-              : "The updater runs inside Docker, so a stuck Docker daemon or a dead host is not covered without an outside heartbeat. To add one, set HEARTBEAT_URL in images.env and re-run the start command (installs made before this release must download the newer docker-compose.images.yml from the release page first)."}
+            {!watch.enabled || watch.state === "paused"
+              ? "The server watch is off, so Boss Man sends no heartbeat pings and no outage alerts."
+              : watch.heartbeatConfigured
+                ? "If Docker stops or this machine goes down, Boss Man's pings stop, and your outside monitoring service should alert you."
+                : trueNasApp
+                  ? 'If Docker stops or this machine goes down, Boss Man can\'t tell you, because its updater stops too. To be told, add an outside heartbeat: open "Outside heartbeat and alert addresses" below.'
+                  : 'If Docker stops or this machine goes down, Boss Man can\'t tell you, because its updater stops too. To be told, add an outside heartbeat: open "Outside heartbeat and alert addresses" below, or set HEARTBEAT_URL in images.env.'}
           </p>
+          <WatchConfigForm
+            saved={savedWatchConfig}
+            watch={watch}
+            trueNasApp={trueNasApp}
+            onSave={saveWatchConfig}
+            defaultOpen={watchConfigOpen}
+          />
           {watch.configWarnings && watch.configWarnings.length > 0 && (
             <div
               data-testid="updater-watch-warnings"
@@ -246,7 +657,14 @@ export function ReleaseNoticeBody({ v, busy, set, install, dismiss, extra }: { v
               }}
             >
               <p style={{ margin: "0 0 4px" }}>
-                <strong>Watch setting warning:</strong> Boss Man started normally, but one or more optional watch settings in <code>images.env</code> were ignored or reset to their defaults:
+                <strong>Watch setting warning:</strong>{" "}
+                {trueNasApp
+                  ? "Boss Man started normally, but one or more optional watch settings in the app's YAML were ignored or reset to their defaults:"
+                  : (
+                    <>
+                      Boss Man started normally, but one or more optional watch settings in <code>images.env</code> were ignored or reset to their defaults:
+                    </>
+                  )}
               </p>
               <ul style={{ margin: 0, paddingLeft: 18 }}>
                 {watch.configWarnings.map((msg, idx) => (
@@ -271,30 +689,42 @@ export function ReleaseNoticeBody({ v, busy, set, install, dismiss, extra }: { v
             fontSize: 13,
           }}
         >
-          <p style={{ margin: 0 }}>
-            <strong>Container log limit missing ({uncappedLogCaps.join(", ")}):</strong> These containers on your older install have no log limit, so Docker keeps their logs until the disk fills. To give each one a {logCapCeilingMb} MB limit, download the newer <code>docker-compose.images.yml</code> from the{" "}
-            <a href="https://github.com/Leonfinn/Boss_Man/releases" target="_blank" rel="noreferrer">
-              release page
-            </a>{" "}
-            into your install folder and run this command there once:
-          </p>
-          <pre
-            style={{
-              margin: 0,
-              padding: "8px 10px",
-              borderRadius: 6,
-              overflowX: "auto",
-              maxWidth: "100%",
-              whiteSpace: "pre-wrap",
-              overflowWrap: "anywhere",
-              fontSize: 12,
-            }}
-          >
-            <code>docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy</code>
-          </pre>
-          <p style={{ margin: 0 }}>
-            <strong>It restarts the database, so Boss Man is offline while that happens</strong>, usually under a minute. Pick a quiet moment. Your database volume and backups are untouched. This notice clears by itself about 5 minutes later.
-          </p>
+          {trueNasApp ? (
+            <p style={{ margin: 0 }}>
+              <strong>Container log limit missing ({uncappedLogCaps.join(", ")}):</strong> Docker keeps these logs until the disk fills, because the YAML your TrueNAS app was made from sets no limit. To limit each log to {logCapCeilingMb} MB, open <code>docker-compose.truenas.yml</code> from the newest release on the{" "}
+              <a href="https://github.com/Leonfinn/Boss_Man/releases" target="_blank" rel="noreferrer">
+                release page
+              </a>
+              . In TrueNAS, open the boss-man app, press Edit, and copy the <code>logging:</code> lines of each service named above from the new file into the same service in yours. Then press Save. TrueNAS stops and starts Boss Man, so pick a quiet moment, and not during an update. Your data and keys stay. These steps are not yet confirmed on a real TrueNAS machine. This notice clears by itself about 5 minutes later.
+            </p>
+          ) : (
+            <>
+              <p style={{ margin: 0 }}>
+                <strong>Container log limit missing ({uncappedLogCaps.join(", ")}):</strong> These containers on your older install have no log limit, so Docker keeps their logs until the disk fills. To give each one a {logCapCeilingMb} MB limit, download the newer <code>docker-compose.images.yml</code> from the{" "}
+                <a href="https://github.com/Leonfinn/Boss_Man/releases" target="_blank" rel="noreferrer">
+                  release page
+                </a>{" "}
+                into your install folder and run this command there once:
+              </p>
+              <pre
+                style={{
+                  margin: 0,
+                  padding: "8px 10px",
+                  borderRadius: 6,
+                  overflowX: "auto",
+                  maxWidth: "100%",
+                  whiteSpace: "pre-wrap",
+                  overflowWrap: "anywhere",
+                  fontSize: 12,
+                }}
+              >
+                <code>docker compose --env-file images.env -f docker-compose.images.yml up -d db backup proxy</code>
+              </pre>
+              <p style={{ margin: 0 }}>
+                <strong>It restarts the database, so Boss Man is offline while that happens</strong>, usually under a minute. Pick a quiet moment. Your database volume and backups are untouched. This notice clears by itself about 5 minutes later.
+              </p>
+            </>
+          )}
         </div>
       )}
       {act.view}

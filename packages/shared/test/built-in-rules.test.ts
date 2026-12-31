@@ -1,15 +1,26 @@
 import { describe, expect, it } from "vitest";
 import { BUILT_IN_RULES } from "../src/built-in-rules.js";
+import { ASK_FOR_ADDRESS, NO_ROUTE_TO_HOST } from "../src/permission-words.mjs";
 
 // BOS-754 / QA BOS-821. The server tests check that a run's prompt contains these lines, but
 // `toContain(rules.join("\n"))` also passes when the list is empty, so the rules are pinned here.
 describe("built-in rules", () => {
   const text = BUILT_IN_RULES.join("\n");
 
-  it("has a heading and the five rules", () => {
-    expect(BUILT_IN_RULES).toHaveLength(6);
+  it("has a heading and the six rules", () => {
+    expect(BUILT_IN_RULES).toHaveLength(7);
     expect(BUILT_IN_RULES[0]).toMatch(/built-in rules/i);
     expect(BUILT_IN_RULES.slice(1).every((l) => l.startsWith("- "))).toBe(true);
+  });
+
+  it("tells agents what No route to host means on a guarded runner and how to ask for an address (BOS-4438)", () => {
+    expect(text).toContain(NO_ROUTE_TO_HOST);
+    // An address that is open can answer the same way when the machine is off or gone, so the rule must not blame the guard alone.
+    expect(text).toMatch(/the guard refused it or, if it is open, the machine is down/);
+    expect(text).toContain(ASK_FOR_ADDRESS);
+    expect(text).toMatch(/decision card/);
+    expect(text).toMatch(/ssh opens what it reaches/);
+    expect(text).toMatch(/port and what a connection to it allows/);
   });
 
   it("forbids writing a token, key or password anywhere", () => {
@@ -45,7 +56,8 @@ describe("built-in rules", () => {
   });
 
   it("stays short and generic: no company, host or path names", () => {
-    expect(text.length).toBeLessThan(1500);
+    // 1800 covers the 6 rules after BOS-5036's scratch clarification and BOS-4438's guard-refusal line.
+    expect(text.length).toBeLessThan(1800);
     expect(text).not.toMatch(/\/home\/|\/tmp\/|github\.com|192\.168/);
   });
 });
