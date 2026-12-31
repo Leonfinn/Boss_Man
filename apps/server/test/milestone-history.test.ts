@@ -398,6 +398,17 @@ describe("existing milestone history backfill (BOS-4925)", () => {
     expect(targetDateFromReviewEntry({ ...entry, text: `| Launch readiness | unknown | ${dayMonth(daysFromToday(6))} |` }, title, true)).toBeNull();
   });
 
+  it("only accepts a unique short subject immediately labelling a target", () => {
+    const title = "Launch readiness: installer";
+    const target = dayMonth(daysFromToday(5));
+    const read = (text: string, unique = true) => targetDateFromReviewEntry({ text, at: at(-4) }, title, unique);
+    expect(read(`- **Launch readiness (${target})**`, false)).toBeNull();
+    expect(read(`See Launch readiness (${target})`)).toBeNull();
+    expect(read(`Launch readiness forecast (${target})`)).toBeNull();
+    expect(read(`Launch readiness (${target} forecast)`)).toBeNull();
+    expect(read(`Launch readiness moved to ${target}`)).toBeNull();
+  });
+
   it("keeps a confirmed move even if the first observation already shows its destination", () => {
     const move = { at: at(-2), oldDate: daysFromToday(5), newDate: daysFromToday(9), reason: "More work" };
     for (const earlier of [[], [{ at: at(-5), targetDate: daysFromToday(3) }]]) {

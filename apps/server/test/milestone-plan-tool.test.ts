@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { issueRunToken } from "../src/mcp.js";
-import { decisions, milestones, milestoneScopes, ticketDependencies, tickets as ticketsTable } from "../src/db/schema.js";
+import { decisions, milestones, milestoneScopes, ticketDependencies, tickets as ticketsTable, wikiPages } from "../src/db/schema.js";
 import { milestoneDateService } from "../src/services/milestone-date.js";
 import { backfillMilestoneHistory } from "../src/services/milestone-history.js";
 import { eq } from "drizzle-orm";
@@ -155,6 +155,45 @@ describe("the CEO's plan for a milestone (BOS-2627)", () => {
       }
       const scopes = await ctx.db.select().from(milestoneScopes).where(eq(milestoneScopes.milestoneId, id));
       expect(scopes.map(s => s.kind)).toEqual(["date_change", "date_change"]);
+    } finally {
+      await c.close();
+    }
+  });
+
+  it("uses the first short bullet before a repeated table target on both reads across restarts", async () => {
+    const date = (offset: number) => new Date(daysFromToday(offset) + "T21:05:00Z");
+    const heading = (offset: number) => date(offset).toUTCString().slice(5, 16) + ", 21:05 UTC";
+    const name = "People find the app in search";
+    const targetDate = daysFromToday(10);
+    const [ms] = await ctx.db.insert(milestones).values({ objectiveId: ctx.objective.id, title: name + ": weekly reports", targetDate }).returning();
+    const [added] = await ctx.db.insert(ticketsTable).values({
+      companyId: ctx.company.id, projectId: ctx.project.id, number: 3, title: "Between reviews",
+      milestoneId: ms!.id, size: 3, createdAt: date(-4), stateChangedAt: date(-4), systemState: "in_progress",
+    }).returning();
+    await ctx.db.insert(wikiPages).values({
+      companyId: ctx.company.id, slug: "product/milestone-review-log", title: "Milestone review log",
+      body: [
+        `### Review 5: ${heading(-5)}`,
+        `- **${name} (${date(10).toUTCString().slice(5, 11)}): realistic, 14 points left.**`,
+        `### Review 6: ${heading(-2)}`,
+        `| ${name} | ${targetDate} | On track |`,
+      ].join("\n"),
+    });
+    const c = await agent();
+    try {
+      for (const applied of [true, false]) {
+        expect((await backfillMilestoneHistory(ctx.db)).applied).toBe(applied);
+        const list = JSON.parse(textOf(await c.callTool({ name: "roadmap", arguments: { action: "list" } })));
+        const page = (await ctx.req("GET", "/api/roadmap")).json()[0].objectives;
+        for (const objectives of [list, page]) {
+          const row = objectives[0].milestones.find((m: { id: string }) => m.id === ms!.id);
+          expect(row.history).toMatchObject({
+            dateSetAt: date(-5).toISOString(), dateSetEstimated: true, firstTargetDate: targetDate, dateChanges: [],
+            scope: { at: date(-5).toISOString(), estimated: true, ticketCount: 0, points: 0 },
+            addedSince: { count: 1, points: 3, tickets: [{ id: added!.id }] },
+          });
+        }
+      }
     } finally {
       await c.close();
     }

@@ -360,14 +360,18 @@ export function parseMilestoneReviewEntries(body: string): Array<{ at: Date; tex
 const normaliseTitle = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 const shortTitle = (title: string) => normaliseTitle(title.split(":")[0]!);
 
+// Older reviews omit everything after the colon. Require the whole cell or
+// bullet subject to match, and only when the name is unique in this company.
+function matchesShortTitle(name: string, title: string, allowShort: boolean) {
+  return allowShort && name.length >= 6 && name === shortTitle(title);
+}
+
 function titleMatches(text: string, title: string, allowShort = false) {
   const full = normaliseTitle(title);
   const base = normaliseTitle(title.replace(/\s*\([^)]*\)\s*$/, ""));
   const words = " " + normaliseTitle(text) + " ";
   if (full && (words.includes(" " + full + " ") || (base.length >= 4 && words.includes(" " + base + " ")))) return true;
-  // Older tables abbreviate long names to the part before the colon. Accept
-  // only an entire cell and only if that name is unique in this company.
-  return allowShort && shortTitle(title).length >= 6 && normaliseTitle(text) === shortTitle(title);
+  return matchesShortTitle(normaliseTitle(text), title, allowShort);
 }
 
 const isoDay = (y: number, m: number, d: number) => `${String(y).padStart(4, "0")}-${String(m + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
@@ -412,7 +416,7 @@ export function targetDateFromReviewEntry(entry: { at: Date; text: string }, tit
     if (name && titleMatches(name, title, allowShort)) return datesOnLine(target ?? "", entry.at)[0]?.date ?? null;
   }
   for (const line of lines) {
-    if (line.trimStart().startsWith("|") || !titleMatches(line, title)) continue;
+    if (line.trimStart().startsWith("|")) continue;
     // A rule or review can date a whole list. Require the milestone itself
     // to label a parenthesised target or be the subject of a dated move.
     const [first, second] = datesOnLine(line, entry.at);
@@ -421,10 +425,12 @@ export function targetDateFromReviewEntry(entry: { at: Date; text: string }, tit
     const name = normaliseTitle(prefix);
     const full = normaliseTitle(title);
     const subject = name.startsWith(full) ? full : normaliseTitle(title.replace(/\s*\([^)]*\)\s*$/, ""));
-    if (!subject || !name.startsWith(subject)) continue;
     // Some entries qualify the roadmap date with a different proposed date.
     const targetEnd = /^\s*(?:\)|on the roadmap\b|,\s*(?:CEO manages|added by the CEO)\b)/i;
-    if (name === subject && /\(\s*$/.test(prefix) && targetEnd.test(line.slice(first.end))) return first.date;
+    const labelledTarget = /\(\s*$/.test(prefix) && targetEnd.test(line.slice(first.end));
+    if (labelledTarget && matchesShortTitle(name, title, allowShort)) return first.date;
+    if (!subject || !name.startsWith(subject) || !titleMatches(line, title)) continue;
+    if (labelledTarget && name === subject) return first.date;
     const clause = name.slice(subject.length);
     if (/^ (?:target(?: date)?|due|(?:was )?move[ds] to)$/.test(clause)) return first.date;
     if (/^ (?:was )?move[ds] from$/.test(clause) && second && normaliseTitle(line.slice(first.end, second.index)) === "to") return second.date;
