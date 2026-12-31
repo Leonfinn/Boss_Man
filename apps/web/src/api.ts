@@ -1,9 +1,9 @@
 // The browser talks to the server's JSON API on the same origin, with the session cookie.
 import { reportAnswered, reportFailure, reportSlow } from "./server-watch";
 import { sharedGet } from "./shared-get";
-import type { CompanyStanding, Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress, PortalShowVerdict, RecurSchedule, ShareStep, StartHold, UncommittedFiles } from "@boss-man/shared";
+import type { CompanyStanding, Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress, PortalShowVerdict, RecurSchedule, ShareStep, StartHold, UncommittedFiles, WorkInHandSummary } from "@boss-man/shared";
 
-export type { StartHold };
+export type { StartHold, WorkInHandSummary };
 
 export type { Criterion, DeviceMeasures, DeviceProfile, DeviceReport, FeatureProgress };
 
@@ -412,7 +412,7 @@ export type UnticketedRun = { id: string; agent: string | null; ticketId: string
 export type OtherProjectRun = { id: string; agent: string | null; purpose: string | null; startedAt: string; ticketId: string; ticketNumber: number | null; ticketTitle: string; projectId: string; projectName: string };
 /** BOS-2497: a board card leaves out the ticket's long text. The plan comes only as yes/no; the description only with `?text=1` (the search box asks for it). */
 export type BoardTicket = Omit<Ticket, "plan"> & { hasPlan: boolean };
-export type Board = { project: Project; workingAgents: number; withoutTicket: UnticketedRun[]; otherProjects?: OtherProjectRun[]; /** All done tickets in the project; the board sends only the newest unless asked for all. */ doneTotal?: number; columns: Array<{ id: string; name: string; systemState: string; wipLimit: number | null; tickets: BoardTicket[] }> };
+export type Board = { project: Project; workingAgents: number; workInHand?: WorkInHandSummary; withoutTicket: UnticketedRun[]; otherProjects?: OtherProjectRun[]; /** All done tickets in the project; the board sends only the newest unless asked for all. */ doneTotal?: number; columns: Array<{ id: string; name: string; systemState: string; wipLimit: number | null; tickets: BoardTicket[] }> };
 
 export type FundingSource = {
   id: string;
