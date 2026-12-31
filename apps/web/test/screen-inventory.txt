@@ -468,9 +468,9 @@ reads:
   - /api/companies/:id/watchdog/backtest
 
 ## #/settings/<company>/work-outside
-sections:
+sections: 
   - Always kept, whatever you set here
-reads:
+reads: 
   - /api/companies/:id/work-kind-positions
   - /api/companies/:id/work-kinds
 
