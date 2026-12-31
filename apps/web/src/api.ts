@@ -742,6 +742,7 @@ export type MilestoneHistory = {
   dateSetEstimated: boolean;
   dateChanges: MilestoneDateChange[];
   doneAt: string | null;
+  lastFinishedAt?: string | null;
   doneEstimated: boolean;
   scope: { at: string; kind: string; ticketCount: number; points: number; estimated: boolean } | null;
   addedSince: { count: number; points: number; tickets: Array<{ id: string; ref: string; title: string; points: number }> } | null;

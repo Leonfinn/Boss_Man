@@ -21,12 +21,14 @@ async function setup() {
   const req = (method: "GET" | "POST" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co", ceo: { name: "Chief", agentKind: "claude", model: "claude-opus-5-5" } })).json() as { company: { id: string }; ceo: { id: string } };
   const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Customer app" })).json() as { id: string };
-  // A milestone that is Late on the read date: its date has passed with work left.
+  // A milestone that is Late on the read date: its date has passed with work left. Both come from the same clock.
+  const today = daysFromToday(0);
+  const targetDate = daysFromToday(-6);
   const objective = (await req("POST", `/api/companies/${company.id}/objectives`, { title: "Ship it", priority: 1 })).json() as { id: string };
-  const milestone = (await req("POST", `/api/objectives/${objective.id}/milestones`, { title: "Launch", targetDate: "2026-10-10" })).json() as { id: string };
+  const milestone = (await req("POST", `/api/objectives/${objective.id}/milestones`, { title: "Launch", targetDate })).json() as { id: string };
   await req("POST", `/api/projects/${project.id}/tickets`, { title: "Done work", milestoneId: milestone.id, state: "done" });
   await req("POST", `/api/projects/${project.id}/tickets`, { title: "Left to build", milestoneId: milestone.id, state: "in_progress" });
-  return { ...built, cookie, base, req, company, ceo, milestone, project };
+  return { ...built, cookie, base, req, company, ceo, milestone, project, targetDate, today };
 }
 
 beforeEach(async () => {
@@ -45,7 +47,7 @@ async function agent() {
   return c;
 }
 
-const readMilestone = async (today = "2026-10-16") => (await ctx.req("GET", `/api/roadmap?today=${today}`)).json()[0].objectives[0].milestones[0] as { status: string; ceoPlan: string | null; ceoManagesRisk: boolean };
+const readMilestone = async (today = ctx.today) => (await ctx.req("GET", `/api/roadmap?today=${today}`)).json()[0].objectives[0].milestones[0] as { status: string; ceoPlan: string | null; ceoManagesRisk: boolean };
 
 describe("the CEO's plan for a milestone (BOS-2627)", () => {
   it("set_plan is refused on a milestone the CEO doesn't manage, so a plan only lands where a wake explains it", async () => {
@@ -80,7 +82,7 @@ describe("the CEO's plan for a milestone (BOS-2627)", () => {
     const listed = JSON.parse(textOf(await c.callTool({ name: "roadmap", arguments: { action: "list" } }))) as Array<{ milestones: Array<{ id: string; history: { dateSetAt: string | null; firstTargetDate: string | null; dateSetEstimated: boolean; scope: { ticketCount: number; points: number; estimated: boolean } | null; addedSince: { count: number; points: number; tickets: Array<{ ref: string; points: number }> } | null } }> }>;
     const m = listed.flatMap((o) => o.milestones).find((x) => x.id === ctx.milestone.id)!;
     expect(m.history.dateSetAt).toEqual(expect.any(String));
-    expect(m.history.firstTargetDate).toBe("2026-10-10");
+    expect(m.history.firstTargetDate).toBe(ctx.targetDate);
     expect(m.history.dateSetEstimated).toBe(false);
     expect(m.history.scope).toMatchObject({ ticketCount: 0, points: 0, estimated: false });
     expect(m.history.addedSince).toMatchObject({ count: 2, points: 6 });

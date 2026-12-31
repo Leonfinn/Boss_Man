@@ -18,10 +18,16 @@ function MilestoneDetail({ m, onChanged }: { m: RoadmapMilestone; onChanged: () 
   const list = usePoll((signal) => api<MilestoneTicketRow[]>(`/api/milestones/${m.id}/tickets`, { signal }), 30_000, m.id);
   const [title, setTitle] = useState(m.title);
   const [date, setDate] = useState(m.targetDate ?? "");
+  const [reason, setReason] = useState("");
   const [error, setError] = useState<string | null>(null);
   const save = (e: FormEvent) => {
     e.preventDefault();
-    void api(`/api/milestones/${m.id}`, { method: "PATCH", body: { title: title.trim(), targetDate: date || null } }).then(onChanged, (err: Error) => setError(err.message));
+    const targetDate = date || null;
+    const dateChanged = targetDate !== (m.targetDate ?? null);
+    void api(`/api/milestones/${m.id}`, {
+      method: "PATCH",
+      body: { title: title.trim(), targetDate, ...(dateChanged && reason.trim() ? { reason: reason.trim() } : {}) },
+    }).then(() => (setReason(""), onChanged()), (err: Error) => setError(err.message));
   };
   return (
     <div className="rm-detail">
@@ -33,6 +39,10 @@ function MilestoneDetail({ m, onChanged }: { m: RoadmapMilestone; onChanged: () 
         <div className="field">
           <label htmlFor={`ms-d-${m.id}`}>Target date</label>
           <input id={`ms-d-${m.id}`} type="date" value={date} onChange={(e) => setDate(e.target.value)} />
+        </div>
+        <div className="field" style={{ flex: "2 1 220px" }}>
+          <label htmlFor={`ms-r-${m.id}`}>Why the date changed (optional)</label>
+          <input id={`ms-r-${m.id}`} maxLength={240} value={reason} onChange={(e) => setReason(e.target.value)} />
         </div>
         <button className="btn" type="submit">
           Save

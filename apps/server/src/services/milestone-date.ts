@@ -43,17 +43,22 @@ export function milestoneDateService(db: Db, deps: { wake: Wake; now?: () => Dat
       const log = (summary: string) => record(db, { companyId, kind: "roadmap", summary: `${summary}: ${ctx.reason}`, at: now() });
 
       if (approve) {
+        const at = now();
+        // BOS-4925: the approved date change and its history are one write, so a failure in either leaves the date unchanged for a retry.
         // Only from the date the card shows, in one statement, so a date the owner sets at the same moment is never overwritten.
-        const [moved] = m
-          ? await db
-              .update(milestones)
-              .set({ targetDate: ctx.targetDate })
-              .where(and(eq(milestones.id, m.id), ctx.oldTargetDate === null ? isNull(milestones.targetDate) : eq(milestones.targetDate, ctx.oldTargetDate)))
-              .returning({ id: milestones.id })
-          : [];
+        const currentMilestone = m;
+        const moved = currentMilestone
+          ? await db.transaction(async (tx) => {
+              const [row] = await tx
+                .update(milestones)
+                .set({ targetDate: ctx.targetDate })
+                .where(and(eq(milestones.id, currentMilestone.id), ctx.oldTargetDate === null ? isNull(milestones.targetDate) : eq(milestones.targetDate, ctx.oldTargetDate)))
+                .returning({ id: milestones.id });
+              if (row) await recordMilestoneDateChange(tx, { milestoneId: currentMilestone.id, oldDate: ctx.oldTargetDate, newDate: ctx.targetDate, at, actor: { kind: "owner" }, reason: ctx.reason });
+              return row;
+            })
+          : undefined;
         if (moved) {
-          // BOS-4925: the approved date change keeps the old and new date, who, when and the reason given.
-          await recordMilestoneDateChange(db, { milestoneId: m!.id, oldDate: ctx.oldTargetDate, newDate: ctx.targetDate, at: now(), actor: { kind: "owner" }, reason: ctx.reason });
           await log(`The owner approved moving the milestone "${title}" from ${oldText} to ${ctx.targetDate}`);
           await tell(card.raisedByAgentId, `The owner approved your proposed date change for the milestone ${name}: its target date is now ${ctx.targetDate} (it was ${oldText}). Boss Man changed it, recorded it in the activity log and there is nothing more for you to do.`);
           return { applied: true };

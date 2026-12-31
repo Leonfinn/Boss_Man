@@ -490,8 +490,9 @@ export const milestones = pgTable("milestones", {
 
 /**
  * BOS-4925: a milestone's record over time. kind is created (the milestone was made), date_set (its first date),
- * date_change (old date, new date, who, when, reason), done (the day it was marked done), joined or left (a ticket
- * entered or left its scope). Backfilled figures carry estimated: true and are never shown as fact.
+ * date_change (old date, new date, who, when, reason), done (the day it was marked done, with last_finished_at kept
+ * apart from it), reopened (it stopped being done), joined or left (a ticket entered or left its scope). Backfilled
+ * figures carry estimated: true and are never shown as fact.
  */
 export const milestoneHistory = pgTable(
   "milestone_history",
@@ -507,6 +508,8 @@ export const milestoneHistory = pgTable(
     actorKind: text("actor_kind").notNull().default("system"),
     agentId: uuid("agent_id").references(() => agents.id, { onDelete: "set null" }),
     reason: text("reason"),
+    /** For a done event: when its last ticket finished; `at` is when the milestone actually became done. */
+    lastFinishedAt: timestamp("last_finished_at", { withTimezone: true }),
     estimated: boolean("estimated").notNull().default(false),
   },
   (t) => [index("milestone_history_ms_at").on(t.milestoneId, t.at)],

@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { activity, features, milestoneHistory, milestoneMembers, milestoneScopes, milestones, objectives, settings, tickets, wikiPages } from "../src/db/schema.js";
+import { activity, decisions, features, milestoneHistory, milestoneMembers, milestoneScopes, milestones, objectives, settings, tickets, wikiPages } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { milestoneDateService } from "../src/services/milestone-date.js";
 import { backfillMilestoneHistory, parseMilestoneReviewEntries } from "../src/services/milestone-history.js";
@@ -17,6 +17,10 @@ import { daysFromToday } from "./helpers/today.js";
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const at = (days: number, hour = 9) => new Date(`${daysFromToday(days)}T${String(hour).padStart(2, "0")}:00:00Z`);
 const reviewHeading = (d: Date) => `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}, ${d.getUTCHours()}:00 UTC`;
+const dayMonth = (iso: string) => {
+  const d = new Date(`${iso}T00:00:00Z`);
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]}`;
+};
 
 let t: TestApp | undefined;
 afterEach(async () => {
@@ -131,6 +135,124 @@ describe("milestone history and scope (BOS-4925)", () => {
     await c.req("PATCH", `/api/tickets/${ticket.id}`, { milestoneId: m2.id });
     expect((await c.history(m.id)).some((e) => e.kind === "left" && e.ticketId === ticket.id)).toBe(true);
     expect((await c.history(m2.id)).some((e) => e.kind === "joined" && e.ticketId === ticket.id)).toBe(true);
+  });
+  it("records a reopening and a second done time at the removal that made it done again, apart from when its last ticket finished", async () => {
+    const c = await setup();
+    const m = await c.milestone("Launch", daysFromToday(20));
+    const oldFinished = at(-5, 10);
+    const first = await c.ticket("Done earlier", { state: "done" });
+    await c.db.update(tickets).set({ stateChangedAt: oldFinished }).where(eq(tickets.id, first.id));
+    // Adding the done ticket to the milestone records it done, with the last finish time distinct from the transition time.
+    const beforeFirst = new Date();
+    expect((await c.req("PATCH", `/api/tickets/${first.id}`, { milestoneId: m.id })).statusCode).toBe(200);
+    const firstDone = (await c.history(m.id)).filter((e) => e.kind === "done");
+    expect(firstDone).toHaveLength(1);
+    expect(firstDone[0]!.at.getTime()).toBeGreaterThanOrEqual(beforeFirst.getTime());
+    expect(firstDone[0]!.lastFinishedAt?.toISOString()).toBe(oldFinished.toISOString());
+
+    // A new open ticket reopens it; taking that open ticket out makes it done again at the removal time.
+    const second = await c.ticket("Open later", { milestoneId: m.id, state: "in_progress" });
+    expect((await c.history(m.id)).some((e) => e.kind === "reopened" && !e.estimated)).toBe(true);
+    const beforeRemove = new Date();
+    expect((await c.req("PATCH", `/api/tickets/${second.id}`, { milestoneId: null })).statusCode).toBe(200);
+    const doneEvents = (await c.history(m.id)).filter((e) => e.kind === "done");
+    expect(doneEvents).toHaveLength(2);
+    expect(doneEvents[1]!.at.getTime()).toBeGreaterThanOrEqual(beforeRemove.getTime());
+    expect(doneEvents[1]!.at.getTime()).toBeGreaterThan(oldFinished.getTime());
+    expect(doneEvents[1]!.lastFinishedAt?.toISOString()).toBe(oldFinished.toISOString());
+    const road = (await c.req("GET", `/api/roadmap?today=${daysFromToday(1)}`)).json() as Array<{ objectives: Array<{ milestones: Array<{ id: string; history: { doneAt: string; lastFinishedAt: string } }> }> }>;
+    const row = road[0]!.objectives[0]!.milestones.find((x) => x.id === m.id)!;
+    expect(row.history.doneAt).toBe(doneEvents[1]!.at.toISOString());
+    expect(row.history.lastFinishedAt).toBe(oldFinished.toISOString());
+  });
+
+  it("deleting a milestone reconciles a fallback milestone's membership and completion at the deletion time", async () => {
+    const c = await setup();
+    const a = await c.milestone("Direct", daysFromToday(20));
+    const b = await c.milestone("Fallback", daysFromToday(40));
+    const feature = (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Search", milestoneId: b.id })).json() as { id: string };
+    const finishedAt = at(-5, 9);
+    const [ticket] = await c.db
+      .insert(tickets)
+      .values({ companyId: c.company.id, projectId: c.project.id, number: 1, title: "Pinned over feature", milestoneId: a.id, featureId: feature.id, size: 3, systemState: "done", outcome: "completed", createdAt: at(-8, 9), stateChangedAt: finishedAt } as never)
+      .returning();
+    expect((await c.history(b.id)).some((e) => e.kind === "joined" && e.ticketId === ticket!.id)).toBe(false);
+
+    const beforeDelete = new Date();
+    expect((await c.req("DELETE", `/api/milestones/${a.id}`)).statusCode).toBe(204);
+    const joined = (await c.history(b.id)).filter((e) => e.kind === "joined" && e.ticketId === ticket!.id);
+    expect(joined).toHaveLength(1);
+    expect(joined[0]).toMatchObject({ estimated: false, actorKind: "owner" });
+    expect(joined[0]!.at.getTime()).toBeGreaterThanOrEqual(beforeDelete.getTime());
+    const done = (await c.history(b.id)).find((e) => e.kind === "done");
+    expect(done).toBeTruthy();
+    expect(done!.at.getTime()).toBeGreaterThanOrEqual(beforeDelete.getTime());
+    expect(done!.lastFinishedAt?.toISOString()).toBe(finishedAt.toISOString());
+  });
+
+  it("a date change rolls back with its history on a failed scope write, and the same date can be retried", async () => {
+    const c = await setup();
+    const oldDate = daysFromToday(30);
+    const newDate = daysFromToday(60);
+    const m = await c.milestone("Launch", oldDate);
+    await c.db.execute(sql.raw(`create function refuse_ms_scope() returns trigger language plpgsql as $$ begin if new.kind = 'date_change' and new.milestone_id = '${m.id}' then raise exception 'scope write failed'; end if; return new; end $$`));
+    await c.db.execute(sql.raw("create trigger refuse_ms_scope before insert on milestone_scopes for each row execute function refuse_ms_scope()"));
+    const failed = await c.req("PATCH", `/api/milestones/${m.id}`, { targetDate: newDate, reason: "Waiting" });
+    expect(failed.statusCode).toBeGreaterThanOrEqual(400);
+    const [still] = await c.db.select().from(milestones).where(eq(milestones.id, m.id));
+    expect(still!.targetDate).toBe(oldDate);
+    expect((await c.history(m.id)).some((e) => e.kind === "date_change")).toBe(false);
+    expect(await c.scopes(m.id)).toHaveLength(1);
+    await c.db.execute(sql.raw("drop trigger refuse_ms_scope on milestone_scopes"));
+    await c.db.execute(sql.raw("drop function refuse_ms_scope()"));
+
+    expect((await c.req("PATCH", `/api/milestones/${m.id}`, { targetDate: newDate, reason: "Waiting" })).statusCode).toBe(200);
+    const [moved] = await c.db.select().from(milestones).where(eq(milestones.id, m.id));
+    expect(moved!.targetDate).toBe(newDate);
+    expect((await c.history(m.id)).filter((e) => e.kind === "date_change")).toMatchObject([{ oldDate, newDate, reason: "Waiting" }]);
+    expect(await c.scopes(m.id)).toHaveLength(2);
+  });
+
+  it("creating a dated milestone rolls back when its date history fails, and a retry records the milestone", async () => {
+    const c = await setup();
+    const targetDate = daysFromToday(30);
+    await c.db.execute(sql.raw(`create function refuse_created_scope() returns trigger language plpgsql as $$ begin if new.kind = 'date_set' and (select title from milestones where id = new.milestone_id) = 'Rollback launch' then raise exception 'scope write failed'; end if; return new; end $$`));
+    await c.db.execute(sql.raw("create trigger refuse_created_scope before insert on milestone_scopes for each row execute function refuse_created_scope()"));
+    const failed = await c.req("POST", `/api/objectives/${c.objective.id}/milestones`, { title: "Rollback launch", targetDate });
+    expect(failed.statusCode).toBeGreaterThanOrEqual(400);
+    expect((await c.db.select().from(milestones).where(eq(milestones.title, "Rollback launch"))).length).toBe(0);
+    await c.db.execute(sql.raw("drop trigger refuse_created_scope on milestone_scopes"));
+    await c.db.execute(sql.raw("drop function refuse_created_scope()"));
+
+    const ok = await c.req("POST", `/api/objectives/${c.objective.id}/milestones`, { title: "Rollback launch", targetDate });
+    expect(ok.statusCode).toBe(201);
+    const created = (ok.json() as { id: string });
+    expect((await c.history(created.id)).some((e) => e.kind === "date_set" && e.newDate === targetDate)).toBe(true);
+    expect(await c.scopes(created.id)).toHaveLength(1);
+  });
+
+  it("an approved date proposal rolls back with its history on a failed scope write, and can be retried", async () => {
+    const c = await setup();
+    const oldDate = daysFromToday(30);
+    const newDate = daysFromToday(60);
+    const m = await c.milestone("Launch", oldDate);
+    const approvedAt = new Date(Date.now() + 60_000);
+    const svc = milestoneDateService(c.db, { wake: async () => undefined, now: () => approvedAt });
+    const ctx = { type: "milestone_date" as const, milestoneId: m.id, targetDate: newDate, oldTargetDate: oldDate, milestoneTitle: "Launch", reason: "Needs a real install" };
+    await c.db.execute(sql.raw(`create function refuse_approval_scope() returns trigger language plpgsql as $$ begin if new.kind = 'date_change' and new.milestone_id = '${m.id}' then raise exception 'scope write failed'; end if; return new; end $$`));
+    await c.db.execute(sql.raw("create trigger refuse_approval_scope before insert on milestone_scopes for each row execute function refuse_approval_scope()"));
+    await expect(svc.answered(ctx, c.company.id, "Approve", { raisedByAgentId: null, question: "Move it?" })).rejects.toThrow();
+    const [still] = await c.db.select().from(milestones).where(eq(milestones.id, m.id));
+    expect(still!.targetDate).toBe(oldDate);
+    expect((await c.history(m.id)).some((e) => e.kind === "date_change")).toBe(false);
+    await c.db.execute(sql.raw("drop trigger refuse_approval_scope on milestone_scopes"));
+    await c.db.execute(sql.raw("drop function refuse_approval_scope()"));
+
+    const retried = await svc.answered(ctx, c.company.id, "Approve", { raisedByAgentId: null, question: "Move it?" });
+    expect(retried.applied).toBe(true);
+    const [moved] = await c.db.select().from(milestones).where(eq(milestones.id, m.id));
+    expect(moved!.targetDate).toBe(newDate);
+    expect((await c.history(m.id)).filter((e) => e.kind === "date_change")).toMatchObject([{ oldDate, newDate, reason: "Needs a real install" }]);
   });
 });
 
@@ -325,5 +447,83 @@ describe("existing milestone history backfill (BOS-4925)", () => {
     const joined = (await c.history(ms!.id)).filter((e) => e.kind === "joined" && e.ticketId === ticket.id);
     expect(joined).toHaveLength(1);
     expect(joined[0]).toMatchObject({ estimated: false, actorKind: "owner" });
+  });
+
+  it("recovers dated targets and a move from two reviews, snapshots each scope and stays a no-op on a second startup", async () => {
+    const c = await setup();
+    const firstTarget = daysFromToday(30);
+    const secondTarget = daysFromToday(50);
+    const firstReview = at(-10, 21);
+    const secondReview = at(-5, 21);
+    const [ms] = await c.db.insert(milestones).values({ objectiveId: c.objective.id, title: "Two-date launch", targetDate: secondTarget }).returning();
+    const [t1] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 1, title: "Before first", milestoneId: ms!.id, size: 3, systemState: "in_progress", createdAt: at(-12, 9), stateChangedAt: at(-12, 9) } as never).returning();
+    const [t2] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 2, title: "Between reviews", milestoneId: ms!.id, size: 5, systemState: "in_progress", createdAt: at(-7, 9), stateChangedAt: at(-7, 9) } as never).returning();
+    const [t3] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 3, title: "After second", milestoneId: ms!.id, size: 2, systemState: "in_progress", createdAt: at(-2, 9), stateChangedAt: at(-2, 9) } as never).returning();
+    await c.db.insert(wikiPages).values({
+      companyId: c.company.id,
+      slug: "product/milestone-review-log",
+      title: "Milestone review log",
+      body: [
+        "# Milestone review log",
+        `### Review 2: ${reviewHeading(secondReview)}`,
+        `| Two-date launch | ${dayMonth(secondTarget)} | On track |`,
+        `### Review 1: ${reviewHeading(firstReview)}`,
+        `| Two-date launch | ${dayMonth(firstTarget)} | On track |`,
+      ].join("\n"),
+    });
+
+    const first = await backfillMilestoneHistory(c.db);
+    expect(first).toMatchObject({ applied: true, milestones: 1 });
+    const events = await c.history(ms!.id);
+    const set = events.find((e) => e.kind === "date_set")!;
+    expect(set).toMatchObject({ newDate: firstTarget, oldDate: null, estimated: true, actorKind: "system" });
+    expect(set.at.toISOString()).toBe(firstReview.toISOString());
+    const move = events.find((e) => e.kind === "date_change")!;
+    expect(move).toMatchObject({ oldDate: firstTarget, newDate: secondTarget, estimated: true, actorKind: "system", reason: null });
+    expect(move.at.toISOString()).toBe(secondReview.toISOString());
+    const scopes = await c.scopes(ms!.id);
+    expect(scopes).toHaveLength(2);
+    expect(scopes[0]).toMatchObject({ kind: "date_set", ticketCount: 1, totalPoints: 3, estimated: true });
+    expect(scopes[1]).toMatchObject({ kind: "date_change", ticketCount: 2, totalPoints: 8, estimated: true });
+    // The latest scope is the moved date, so only the ticket added after it shows as added since.
+    const road = (await c.req("GET", `/api/roadmap?today=${daysFromToday(1)}`)).json() as Array<{ objectives: Array<{ milestones: Array<{ id: string; history: { firstTargetDate: string; dateChanges: Array<Record<string, unknown>>; scope: Record<string, unknown>; addedSince: { count: number; points: number; tickets: Array<{ id: string }> } } }> }> }>;
+    const row = road[0]!.objectives[0]!.milestones.find((x) => x.id === ms!.id)!;
+    expect(row.history.firstTargetDate).toBe(firstTarget);
+    expect(row.history.dateChanges).toMatchObject([{ oldDate: firstTarget, newDate: secondTarget, who: null, reason: null, estimated: true }]);
+    expect(row.history.scope).toMatchObject({ kind: "date_change", ticketCount: 2, points: 8, estimated: true });
+    expect(row.history.addedSince).toMatchObject({ count: 1, points: 2, tickets: [{ id: t3!.id }] });
+    expect(events.filter((e) => e.kind === "joined").map((e) => e.ticketId).sort()).toEqual([t1!.id, t2!.id, t3!.id].sort());
+
+    // A second startup writes nothing more.
+    const second = await backfillMilestoneHistory(c.db);
+    expect(second).toMatchObject({ applied: false, milestones: 0 });
+    expect(await c.history(ms!.id)).toHaveLength(events.length);
+    expect(await c.scopes(ms!.id)).toHaveLength(2);
+  });
+
+  it("recovers a confirmed owner-approved move as fact, with its reason and the scope at that time", async () => {
+    const c = await setup();
+    const oldDate = daysFromToday(30);
+    const newDate = daysFromToday(60);
+    const answeredAt = at(-3, 12);
+    const [ms] = await c.db.insert(milestones).values({ objectiveId: c.objective.id, title: "Approved launch", targetDate: newDate }).returning();
+    await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 1, title: "Work", milestoneId: ms!.id, size: 3, systemState: "in_progress", createdAt: at(-4, 9), stateChangedAt: at(-4, 9) } as never);
+    await c.db.insert(decisions).values({
+      companyId: c.company.id,
+      kind: "approval",
+      question: "Move it?",
+      options: ["Approve", "Keep the old date"],
+      recommendedOption: "Approve",
+      status: "answered",
+      answer: "Approve",
+      answeredAt,
+      context: { type: "milestone_date", milestoneId: ms!.id, targetDate: newDate, oldTargetDate: oldDate, milestoneTitle: "Approved launch", reason: "Needs a real install" },
+    });
+    await backfillMilestoneHistory(c.db);
+    const move = (await c.history(ms!.id)).find((e) => e.kind === "date_change")!;
+    expect(move).toMatchObject({ oldDate, newDate, actorKind: "owner", reason: "Needs a real install", estimated: false });
+    expect(move.at.toISOString()).toBe(answeredAt.toISOString());
+    expect((await c.history(ms!.id)).some((e) => e.kind === "date_set")).toBe(false);
+    expect((await c.scopes(ms!.id)).at(-1)).toMatchObject({ kind: "date_change", at: answeredAt, ticketCount: 1, totalPoints: 3, estimated: true });
   });
 });

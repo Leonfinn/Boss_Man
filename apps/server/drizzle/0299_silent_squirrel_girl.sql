@@ -9,6 +9,7 @@ CREATE TABLE "milestone_history" (
 	"actor_kind" text DEFAULT 'system' NOT NULL,
 	"agent_id" uuid,
 	"reason" text,
+	"last_finished_at" timestamp with time zone,
 	"estimated" boolean DEFAULT false NOT NULL
 );
 --> statement-breakpoint

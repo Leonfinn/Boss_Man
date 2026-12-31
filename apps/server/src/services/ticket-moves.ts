@@ -195,7 +195,7 @@ export async function moveTicket(db: Db, ticketId: string, to: SystemState | nul
     if (ids.length) {
       const actor = milestoneActorFor(opts.by, opts.internal);
       await syncMilestoneMembership(db, ids, at, actor);
-      await syncMilestoneDone(db, ids);
+      await syncMilestoneDone(db, ids, at);
     }
   }
   // A task of the feature started, finished, reopened, moved or was added: the feature's status may need to follow.

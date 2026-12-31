@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // BOS-4925: the Roadmap shows each milestone's date history, the scope when its date was set, and (for open
 // milestones) the tickets and points added since, with estimated figures marked.
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company, MilestoneHistory, MilestoneStatus, RoadmapMilestone } from "../src/api";
 import { Roadmap } from "../src/pages/Roadmap";
@@ -145,6 +145,43 @@ describe("milestone history on the Roadmap (BOS-4925)", () => {
     );
   });
 
+  it("the milestone edit form sends the reason for a date change and the history shows it", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} unobserve() {} });
+    const first = ms("m1", "Launch", "on_track", {
+      targetDate: day(7),
+      history: { ...history, dateChanges: [], scope: { at: stamp(-20), kind: "date_set", ticketCount: 0, points: 0, estimated: false }, addedSince: { count: 0, points: 0, tickets: [] } },
+    });
+    let current = first;
+    const patches: unknown[] = [];
+    stubFetchByUrl({
+      "/api/roadmap/features": [],
+      "/api/roadmap": () => [{ id: "c1", name: "App Co", objectives: [{ id: "o1", title: "Ship it", priority: 1, status: "active", keyResults: [], milestones: [current] }] }],
+      "/api/milestones/m1/tickets": [],
+      "/api/milestones/m1": (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as { title: string; targetDate: string; reason?: string };
+        patches.push(body);
+        current = {
+          ...current,
+          targetDate: body.targetDate,
+          history: {
+            ...current.history!,
+            dateChanges: [...current.history!.dateChanges, { at: new Date().toISOString(), oldDate: day(7), newDate: body.targetDate, who: "the owner", reason: body.reason ?? null, estimated: false }],
+          },
+        };
+        return {};
+      },
+    });
+    render(<Roadmap companies={[company]} tab="timeline" go={() => {}} />);
+    const row = (await screen.findByText("Launch")).closest("li")!;
+    fireEvent.click(within(row).getByRole("button", { expanded: false }));
+    const form = screen.getByLabelText("Target date").closest("form")!;
+    fireEvent.change(within(form).getByLabelText("Target date"), { target: { value: day(21) } });
+    fireEvent.change(within(form).getByLabelText("Why the date changed (optional)"), { target: { value: "Waiting on a real install" } });
+    fireEvent.click(within(form).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(patches).toEqual([{ title: "Launch", targetDate: day(21), reason: "Waiting on a real install" }]));
+    await waitFor(() => expect(screen.getByTestId("rm-history").textContent).toContain(`Reason: Waiting on a real install.`));
+  });
+
   it("reads the history lines in every case: first date, date changes, scope and done", () => {
     // First date: recorded, estimated, not recorded, and no date.
     expect(histOf({}, { dateSetEstimated: false, dateChanges: [], scope: null })).toEqual([
@@ -208,5 +245,9 @@ describe("milestone history on the Roadmap (BOS-4925)", () => {
     expect(histOf({ status: "on_track" }, { dateSetEstimated: false, dateChanges: [], doneAt: stamp(-7, 10), doneEstimated: false })).toContain(
       `It was done on ${s(day(-7))}, but is not done now.`,
     );
+    // Done by a ticket leaving: its last ticket finished earlier than the day it was marked done, so both are shown.
+    const doneByLeaving = histOf({ status: "done" }, { dateSetEstimated: false, dateChanges: [], doneAt: stamp(-5, 10), lastFinishedAt: stamp(-8, 10), doneEstimated: false });
+    expect(doneByLeaving).toContain(`Its last ticket finished on ${s(day(-8))}.`);
+    expect(doneByLeaving).toContain(`It was marked done on ${s(day(-5))}.`);
   });
 });

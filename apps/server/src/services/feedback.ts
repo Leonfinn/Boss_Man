@@ -432,8 +432,9 @@ export function feedbackService(
       if (patch.milestoneId !== undefined && patch.milestoneId !== f.milestoneId) {
         const ids = [...new Set([f.milestoneId, u!.milestoneId].filter((x): x is string => !!x))];
         if (ids.length) {
-          await syncMilestoneMembership(db, ids, now(), { kind: "system" });
-          await syncMilestoneDone(db, ids);
+          const at = now();
+          await syncMilestoneMembership(db, ids, at, { kind: "system" });
+          await syncMilestoneDone(db, ids, at);
         }
       }
       return u!;
@@ -443,8 +444,9 @@ export function feedbackService(
       if (!f) throw new FeedbackError(404, "No such feature.");
       // BOS-4925: its tickets lose the feature, so they leave the feature's milestone that day.
       if (f.milestoneId) {
-        await syncMilestoneMembership(db, [f.milestoneId], now(), { kind: "system" });
-        await syncMilestoneDone(db, [f.milestoneId]);
+        const at = now();
+        await syncMilestoneMembership(db, [f.milestoneId], at, { kind: "system" });
+        await syncMilestoneDone(db, [f.milestoneId], at);
       }
     },
     /** One feature with its score, the feedback behind it, its subfeatures and its tickets. */

@@ -1122,7 +1122,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         if (ids.length) {
           const milestoneActor = milestoneActorFor(patch.byAgentId);
           await syncMilestoneMembership(db, ids, at, milestoneActor);
-          await syncMilestoneDone(db, ids);
+          await syncMilestoneDone(db, ids, at);
         }
       }
       if ((updated!.ownerSetup ?? null) !== (t.ownerSetup ?? null))
@@ -1253,13 +1253,15 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
     },
 
     async addMilestone(objectiveId: string, input: { title: string; targetDate?: string; horizon?: "now" | "next" | "later" }, meta?: { by?: MilestoneActor; reason?: string | null }) {
-      const [m] = await db.insert(milestones).values({ objectiveId, title: input.title, targetDate: input.targetDate ?? null, horizon: input.horizon ?? null }).returning();
       const at = now();
       const actor: MilestoneActor = meta?.by ?? { kind: "owner" };
-      // BOS-4925: the day its date is set, its first target date, and its scope that day.
-      await recordMilestoneCreated(db, m!.id, at, actor);
-      if (input.targetDate) await recordMilestoneDateChange(db, { milestoneId: m!.id, oldDate: null, newDate: input.targetDate, at, actor, reason: meta?.reason ?? "Date set when the milestone was added" });
-      return m!;
+      // BOS-4925: making the milestone and recording its first date and scope are one write, so a failure leaves neither.
+      return db.transaction(async (tx) => {
+        const [m] = await tx.insert(milestones).values({ objectiveId, title: input.title, targetDate: input.targetDate ?? null, horizon: input.horizon ?? null }).returning();
+        await recordMilestoneCreated(tx, m!.id, at, actor);
+        if (input.targetDate) await recordMilestoneDateChange(tx, { milestoneId: m!.id, oldDate: null, newDate: input.targetDate, at, actor, reason: meta?.reason ?? "Date set when the milestone was added" });
+        return m!;
+      });
     },
 
     async objectivesTree(companyId: string) {

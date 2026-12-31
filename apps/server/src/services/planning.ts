@@ -16,7 +16,7 @@ import { heldReadyTickets } from "./agent-wip.js";
 import { readingsFor } from "./key-result-readings.js";
 import { planSaveCheck, planShown } from "./plan-refs.js";
 import { ticketsOfMilestones } from "./milestone-tickets.js";
-import { roadmapMilestoneHistory, recordMilestoneDateChange, type MilestoneActor } from "./milestone-history.js";
+import { roadmapMilestoneHistory, recordMilestoneDateChange, syncMilestoneDone, syncMilestoneMembership, type MilestoneActor } from "./milestone-history.js";
 import { burnupWeeks, paceFromBurnup } from "./roadmap-burnup.js";
 import { resolveRefs } from "./card-refs.js";
 
@@ -339,12 +339,16 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
         const ok = await Promise.all([0, -dayMs, dayMs].map(async (shift) => needsCeoPlan((await milestoneFigures(db, [planned], dateIn(new Date(now.getTime() + shift), "UTC")))(planned).status)));
         if (!ok.some(Boolean)) throw new WorkError(422, "A plan is shown under the reason while the milestone is At risk or Late, and this one isn't. Record it once it is.");
       }
-      const [u] = await db.update(milestones).set(patch).where(eq(milestones.id, id)).returning();
-      // BOS-4925: every later date change records the old and new date, who, when and why, and its scope that day.
-      if (patch.targetDate !== undefined && patch.targetDate !== m.targetDate) {
-        await recordMilestoneDateChange(db, { milestoneId: id, oldDate: m.targetDate, newDate: patch.targetDate, at: new Date(), actor: meta?.by ?? { kind: "owner" }, reason: meta?.reason ?? null });
-      }
-      return u!;
+      const at = new Date();
+      // BOS-4925: the date and its history are one write: a failure in either leaves the date as it was, and a retry records it.
+      return db.transaction(async (tx) => {
+        const [u] = await tx.update(milestones).set(patch).where(eq(milestones.id, id)).returning();
+        // Every later date change records the old and new date, who, when and why, and its scope that day.
+        if (patch.targetDate !== undefined && patch.targetDate !== m.targetDate) {
+          await recordMilestoneDateChange(tx, { milestoneId: id, oldDate: m.targetDate, newDate: patch.targetDate, at, actor: meta?.by ?? { kind: "owner" }, reason: meta?.reason ?? null });
+        }
+        return u!;
+      });
     },
 
     /**
@@ -359,10 +363,25 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       return { changed: rows.length, on };
     },
 
-    /** Deleting a milestone leaves its tickets in place, unscheduled. */
+    /** Deleting a milestone leaves its tickets in place, unscheduled; tickets whose feature sits in another milestone fall back to it. */
     async deleteMilestone(id: string) {
-      const [m] = await db.delete(milestones).where(eq(milestones.id, id)).returning({ id: milestones.id });
-      if (!m) throw new WorkError(404, "No such milestone.");
+      // BOS-4925: a ticket pinned directly to this milestone but whose feature is in another milestone falls back to the feature's
+      // milestone once its own link is cleared by the delete, so reconcile that milestone's membership and completion at this time.
+      const fallbacks = await db
+        .select({ milestoneId: features.milestoneId })
+        .from(tickets)
+        .innerJoin(features, eq(features.id, tickets.featureId))
+        .where(eq(tickets.milestoneId, id));
+      const affected = [...new Set(fallbacks.map((f) => f.milestoneId).filter((mid): mid is string => !!mid && mid !== id))];
+      const at = new Date();
+      await db.transaction(async (tx) => {
+        const [m] = await tx.delete(milestones).where(eq(milestones.id, id)).returning({ id: milestones.id });
+        if (!m) throw new WorkError(404, "No such milestone.");
+        if (affected.length) {
+          await syncMilestoneMembership(tx, affected, at, { kind: "owner" });
+          await syncMilestoneDone(tx, affected, at);
+        }
+      });
     },
 
     /** The company's open tickets, plus everything they wait on, as a laid-out graph. */
