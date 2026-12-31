@@ -385,6 +385,8 @@ export const RunnerCommand = z.discriminatedUnion("type", [
     freshPrompt: z.string().optional(),
     /** No built-in tools (files, shell, web): only the Boss Man MCP tools. For the owner chat. */
     boardToolsOnly: z.boolean().optional(),
+    /** BOS-4870: an owner chat run whose closing text is its reply, so a silent normal end gets one more prompt. Not set for the PA, which answers through pa_reply. */
+    ownerChat: z.boolean().optional(),
     /**
      * BOS-4253 (trim 2 from BOS-3708): whether this run loads the repository's developer hand-in / project
      * instruction files (CLAUDE.md, AGENTS.md, CONTEXT.md). False for non-code roles and review wakes; omitted

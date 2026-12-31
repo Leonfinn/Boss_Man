@@ -78,6 +78,7 @@ import {
   untrusted,
   PLAN_REAL_USE_MISSING,
   PLAN_OUTCOME_APPROVER_CHECK,
+  planRecommendedWhy,
   planSummaryCheck,
   realUseWalkthrough,
   usabilityGated,
@@ -91,8 +92,10 @@ import {
   type OptionNeedFlags,
   actsNext,
   cleanRecommendedWhy,
+  recommendedAnswerText,
   recommendedMissingFromOptions,
   recommendedWhyLine,
+  shortWhyTitle,
   APPROVE_HAND_APPLY,
   APPROVE_HAND_APPLY_AND_RUNNERS,
   DEPLOY,
@@ -360,7 +363,7 @@ export type DecisionContext =
    * The owner's sign-off (R48). `head` and `risk` are what was reviewed when the card was raised; "Approve and merge"
    * by the owner copies them into `signedOff`, so a later round on the same commit reuses it (DR-013).
    */
-  | ({ type: "risk_review"; ticketId: string; reviewer: string; head?: string; risk?: string; signedOff?: { head: string; risk: string | null; at: string; by: "owner" }; /** A real conflict with a branch ahead in the merge queue (BOS-1411): one line, never a hold. */ conflictsBecause?: string } & Partial<SignoffFacts>)
+  | ({ type: "risk_review"; ticketId: string; reviewer: string; head?: string; risk?: string; signedOff?: { head: string; risk: string | null; at: string; by: "owner" }; /** A real conflict with a branch ahead in the merge queue (BOS-1411): one line, never a hold. */ conflictsBecause?: string; /** BOS-3855: the "No agent can review it" card, whose Why line must not claim a reviewer approved it. */ noReviewer?: boolean } & Partial<SignoffFacts>)
   /** The merge check was killed or timed out: the owner's call, not the agent's. */
   | { type: "check_stuck"; ticketId: string; command: string; output: string }
   /** A lesson learned from a sent-back review (R-review-lessons), awaiting the owner's call. */
@@ -426,6 +429,8 @@ export const signoffWords = (noRepo: boolean) => (noRepo ? { approve: APPROVE_WO
 export const MOVE_AFTER_MERGE = "Move these checks to after the merge";
 /** An owner to-do (BOS-122): the approved deploy still needs the owner's own hand. */
 export const TODO_DONE = "Done, it's applied";
+/** BOS-3853 (D4): a card that only reports or asks for steps has no advice to tag: it saves no recommended answer. */
+export const NO_RECOMMENDATION = "";
 export const TODO_FAILED = "A step failed";
 // APPROVE_HAND_APPLY and APPROVE_HAND_APPLY_AND_RUNNERS are defined with the deploy rule in @boss-man/shared and re-exported above.
 /**
@@ -646,6 +651,7 @@ export async function raiseMergeStuck(db: Db, t: { id: string; title: string; co
       question: `"${t.title}" was approved, but its merge didn't finish (${why}). This isn't a problem with the agent's work.${fix}`,
       options: [CHECK_AGAIN, CHECK_SEND_BACK],
       recommendedOption: CHECK_AGAIN,
+      recommendedWhy: "the safe choice. The work isn't sent back or changed; if the check passes this time, it merges",
       // The CEO first, like a stuck check (BOS-1015): it can run the check again or send the work back; skipping the check stays the owner's.
       tier: straight ? "owner" : "ceo",
       dedupeKey: `merge-stuck:${t.id}`,
@@ -713,6 +719,7 @@ export async function raiseOwnerHandBack(
       question: `The owner answered a card ${input.why} and nobody was watching it:\n"${input.question.slice(0, 300)}"\n${said}\nMake a follow-up ticket for what they said, or reply to them on the ticket saying why none is needed, then answer this card. If neither happens within ${HAND_BACK_MINUTES / 60} hours it reaches the owner as an alert.`,
       options: [HAND_BACK_TICKETED, HAND_BACK_NO_TICKET],
       recommendedOption: HAND_BACK_TICKETED,
+      recommendedWhy: `the owner's note on "${shortWhyTitle(input.question, 70)}" has no agent watching it; a follow-up ticket keeps it tracked`,
       tier: "ceo",
       dedupeKey: handBackKey(input.decisionId),
       context: { type: "question", ticketId: input.ticketId ?? undefined, triedFirst: "The owner's note went to nobody: the card has no agent behind it.", ladder: { rung: "ceo", since: at, minutes: HAND_BACK_MINUTES, ticketId: input.ticketId, about: [] as string[], hops: [{ to: "ceo", at, why: "the owner's note on a card nobody watches is the CEO's to act on" }] } } as DecisionContext,
@@ -756,7 +763,8 @@ export async function raiseOwnerTodo(
       kind: "question",
       question: t.question,
       options,
-      recommendedOption: t.quietFirst ? QUIET_FIRST : TODO_DONE,
+      recommendedOption: t.quietFirst ? QUIET_FIRST : NO_RECOMMENDATION,
+      ...(t.quietFirst ? { recommendedWhy: "Boss Man checks free memory, running checks and runs, and tells you when the machine is quiet enough to apply it" } : {}),
       tier: "owner",
       raisedByAgentId: t.raisedByAgentId ?? null,
       dedupeKey: t.key,
@@ -990,7 +998,7 @@ export async function raiseOwnerSetup(db: Db, t: { companyId: string; tickets: {
       kind: "question",
       question: `${heading}\n\n${whyLines}${check.where.length ? `\nWhere: ${check.where.join("; ")}` : ""}\n\n${others.length ? "Steps for them all:" : "Steps:"}\n\n${check.steps.map((x, i) => `${i + 1}. ${x}`).join("\n")}${unknownHost}${overridden}`,
       options: [TODO_DONE, TODO_PARTLY],
-      recommendedOption: TODO_DONE,
+      recommendedOption: NO_RECOMMENDATION,
       tier: "owner",
       dedupeKey: ownerSetupKey(first.ticketId),
       context: { type: "owner_setup", ticketId: first.ticketId, tickets: filledTickets, steps: check.steps, commit: t.commit, ...(check.readbacks.length ? { readbacks: check.readbacks } : {}) } satisfies DecisionContext,
@@ -1847,7 +1855,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           kind: "question",
           question: `${where}. The new lesson is "${text}", from ticket ${ctx.ticketId}. Adding it drops one: which? Judge overlap and value, or answer "${LESSON_DONT_ADD}". Give a one-line reason as the note.`,
           options: [...unique.map((l, i) => replaceOption(i, l)), LESSON_DONT_ADD],
-          recommendedOption: replaceOption(0, unique[0]!),
+          recommendedOption: LESSON_DONT_ADD,
+          recommendedWhy: `the list is full (${LESSONS_CAP}), so adding this one removes another; leaving it out removes none`,
           tier: "ceo",
           dedupeKey: ctx.company ? `company-lesson-replace:${d.companyId}:${text}` : `lesson-replace:${ctx.projectId}:${text}`,
           context: { type: "lesson_replace", projectId: ctx.projectId, projectName: ctx.projectName, lesson: text, ...(ctx.company ? { company: true } : {}) } satisfies DecisionContext,
@@ -1877,6 +1886,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           question: `${where} (${LESSONS_CAP}). The new lesson is "${ctx.lesson}". The owner was asked which line it replaces and answered in their own words: ${answer}\n\nPick the line their words point to, or "${LESSON_DONT_ADD}" if they ask for something else (then ask the owner).`,
           options: [...unique.map((l, i) => replaceOption(i, l)), LESSON_DONT_ADD],
           recommendedOption: LESSON_DONT_ADD,
+          recommendedWhy: "the owner's answer doesn't name a line exactly; leaving the lesson out removes none",
           tier: "ceo",
           dedupeKey: `lesson-replace-ceo:${d.id}`,
           context: { type: "lesson_replace", projectId: ctx.projectId, projectName: ctx.projectName, lesson: ctx.lesson, ...(ctx.company ? { company: true } : {}) } satisfies DecisionContext,
@@ -1987,13 +1997,19 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
   async function settleSecondOpinion(decisionId: string, r: SecondOpinionResult) {
     const note: SecondNote = "failed" in r ? { state: "failed", reason: r.failed } : r.verdict === "deny" ? { state: "deny", reason: r.reason } : { state: "allow" };
     const suggest = note.state === "deny" ? DENY : ALLOW;
+    const secondWhy =
+      note.state === "allow"
+        ? "Boss Man's rules count this as safe, and a second check agreed"
+        : note.state === "deny"
+          ? "the safe choice. A second check advised against it; Deny means it isn't run"
+          : "Boss Man's rules count this as safe; the second check didn't answer";
     await db
       .update(decisions)
       .set({
         context: sql`jsonb_set(${decisions.context}, '{judge,second}', ${JSON.stringify(note)}::jsonb)`,
         recommendedOption: sql`CASE WHEN ${decisions.status} = 'open' AND ${decisions.context} #>> '{judge,mode}' = 'advise' THEN ${suggest} ELSE ${decisions.recommendedOption} END`,
-        // BOS-3849: the answer may have just changed, so a reason saved for the old one goes with it.
-        recommendedWhy: sql`CASE WHEN ${decisions.status} = 'open' AND ${decisions.context} #>> '{judge,mode}' = 'advise' THEN NULL ELSE ${decisions.recommendedWhy} END`,
+        // BOS-3849/BOS-3855: the answer may have just changed, so the Why line changes with it (never cleared).
+        recommendedWhy: sql`CASE WHEN ${decisions.status} = 'open' AND ${decisions.context} #>> '{judge,mode}' = 'advise' THEN ${secondWhy} ELSE ${decisions.recommendedWhy} END`,
       })
       .where(and(eq(decisions.id, decisionId), sql`${decisions.context} #>> '{judge,second,state}' = 'pending'`));
     if (note.state === "failed") log(`second opinion for decision ${decisionId} failed (${note.reason}); the rules judge decided alone`);
@@ -2225,15 +2241,17 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     if (t && fallback) await record(db, { companyId: t.companyId, kind: "review_fallback", summary: fallback, ticketId: t.id });
     const since = now().toISOString();
     const ladder: Ladder | undefined = ceoId ? { rung: "ceo", since, minutes: CEO_HANDOVER_MINUTES, ticketId: t?.id ?? null, about: run?.agentId ? [run.agentId] : [], hops: [{ to: "ceo", at: since, why: "the plan is the CEO's to approve" }] } : undefined;
+    const planMissingWalkthrough = !!t && usabilityGated(t) && !realUseWalkthrough(plan);
     const [row] = await db
       .insert(decisions)
       .values({
         companyId: runner.companyId,
         kind: "approval",
         // BOS-1571 & BOS-4428: a gated ticket's plan without a real-use walk-through, or an outcome that only reports a problem, says so on the card itself.
-        question: t ? `Approve ${agent?.name ?? "An agent"}'s plan for "${t.title}"?${amendsText(t.planApprovedAt)}${usabilityGated(t) && !realUseWalkthrough(plan) ? `\n\n${PLAN_REAL_USE_MISSING}` : ""}${summary.outcomeWarning ? `\n\n${summary.outcomeWarning}` : ""}` : `${agent?.name ?? "An agent"} has a plan and wants to start building. Approve it?${summary.outcomeWarning ? `\n\n${summary.outcomeWarning}` : ""}`,
+        question: t ? `Approve ${agent?.name ?? "An agent"}'s plan for "${t.title}"?${amendsText(t.planApprovedAt)}${planMissingWalkthrough ? `\n\n${PLAN_REAL_USE_MISSING}` : ""}${summary.outcomeWarning ? `\n\n${summary.outcomeWarning}` : ""}` : `${agent?.name ?? "An agent"} has a plan and wants to start building. Approve it?${summary.outcomeWarning ? `\n\n${summary.outcomeWarning}` : ""}`,
         options: [APPROVE_PLAN, KEEP_PLANNING],
-        recommendedOption: APPROVE_PLAN,
+        recommendedOption: planMissingWalkthrough ? KEEP_PLANNING : APPROVE_PLAN,
+        recommendedWhy: planRecommendedWhy({ missingWalkthrough: planMissingWalkthrough, outcomeWarning: summary.outcomeWarning }),
         raisedByAgentId: run?.agentId ?? null,
         tier,
         forAgentId,
@@ -2647,6 +2665,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             question: `Policy ${outcome === "allow" ? "allowed" : "denied"}: ${typeof (judged.rawInput as { command?: unknown } | null)?.command === "string" ? (judged.rawInput as { command: string }).command : (judged.title ?? "a tool")}`,
             options: [ALLOW, DENY],
             recommendedOption: outcome === "allow" ? ALLOW : DENY,
+            recommendedWhy: `${outcome === "allow" ? "Boss Man's rule allowed it" : "Boss Man's rule denied it"}; the runner was offline, so this record goes out when it reconnects`,
             status: "answered",
             answer: outcome === "allow" ? ALLOW : DENY,
             answeredAt: now(),
@@ -2724,6 +2743,13 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       const context: DecisionContext = { type: "permission", runnerId: runner.id, runId: event.runId, requestId: event.requestId, ...(judged.toolCallId ? { toolCallId: judged.toolCallId } : {}), toolTitle: judged.title, toolInput: inputFingerprint(judged.rawInput), explain, ...(judge ? { judge } : {}), ...(always.length ? { always, ...(run?.agentId ? { alwaysAgent: { id: run.agentId, name: agent?.name ?? "This agent" } } : {}) } : {}) };
       // workingCopy stays when it falls to the owner (CEO paused), so the card and the audit still say so.
       const stored = { ...context, rule, ...(workingCopy ? { workingCopy } : {}), ...(ladder ? { ...(rule === TEMP_CLEANUP_RULE ? { tempCleanup: true } : {}), ladder } : {}) };
+      const permissionVerdict = judge?.mode === "advise" ? (judge.second?.state === "pending" ? "deny" : judge.verdict) : recommendedVerdict(info);
+      const permissionWhy =
+        judge?.mode === "advise" && judge.second?.state === "pending"
+          ? "the safe choice. Boss Man's rules count it as safe, but a second check is still running; Deny means it isn't run"
+          : permissionVerdict === "allow"
+            ? "Boss Man's rules count this as safe"
+            : "Boss Man's rules don't count this as safe; Deny means it isn't run";
       const [row] = await db
         .insert(decisions)
         .values({
@@ -2737,7 +2763,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           // The same allow-list as everywhere else: build output is Allow, source or anything else is
           // Deny, so the CEO is never handed a pre-selected Allow for rm -rf src (adversarial review).
           // While the second opinion is pending the card suggests Deny: it is advised Allow only once both judges allow (or the model fails, and the rules judge decides alone).
-          recommendedOption: (judge?.mode === "advise" ? (judge.second?.state === "pending" ? "deny" : judge.verdict) : recommendedVerdict(info)) === "allow" ? ALLOW : DENY,
+          recommendedOption: permissionVerdict === "allow" ? ALLOW : DENY,
+          recommendedWhy: permissionWhy,
           raisedByAgentId: run?.agentId ?? null,
           tier,
           dedupeKey: `permission:${event.requestId}`,
@@ -2887,6 +2914,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       // one after another and the first one stored reads as the repeat.
       let raced = false;
       if (input.agentId) raced = await lockWaiterExists(db, input.agentId).catch(() => false);
+      const [raiserRow] = input.agentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, input.agentId)).limit(1) : [];
+      const whyView = input.agentId && !input.plan && raiserRow?.name ? raiserRow.name : undefined;
       const raised = await db.transaction(async (tx) => {
         if (!input.plan && input.agentId) {
           await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`decision-raise:${input.agentId}`}))`);
@@ -2912,7 +2941,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             recommendedWhy: cleanRecommendedWhy(input.why),
             raisedByAgentId: input.agentId,
             ...(route.tier === "ceo" ? { tier: "ceo" as const } : {}),
-            context: { type: "question", ...(input.ownerOnly ? { ownerOnly: input.ownerOnly, ...(input.ownerOnlyWhy?.trim() ? { ownerOnlyWhy: input.ownerOnlyWhy.trim().slice(0, 200) } : {}) } : {}), ...(input.hostConfirm ? { hostConfirm: input.hostConfirm } : {}), ...(route.tier === "ceo" ? { ladder: { rung: "ceo", since: now().toISOString(), minutes: CEO_QUESTION_HANDOVER_MINUTES, ticketId: input.blocksTicketId ?? null, about: input.agentId ? [input.agentId] : [], ...(input.hostConfirm ? { topRung: "ceo" as const } : {}), hops: [{ to: "ceo", at: now().toISOString(), why: route.why }] } } : {}), ...(input.blocksTicketId ? { ticketId: input.blocksTicketId } : {}), ...(input.blocksTicketId && input.holdsMerge ? { holdsMerge: true as const } : {}), ...(input.criterionIndexes?.length ? { criterionIndexes: input.criterionIndexes } : {}), ...(input.criterionIndexes?.length && input.optionVerdicts ? { optionVerdicts: input.optionVerdicts } : {}), ...(input.triedFirst ? { triedFirst: input.triedFirst } : {}), ...(input.steps?.length ? { steps: input.steps, ...(input.stepSources?.length ? { stepSources: input.stepSources } : {}) } : {}), ...(input.stillNeeded ? { stillNeeded: input.stillNeeded } : {}), ...(input.opening ? { opening: input.opening } : {}), ...(input.ownerMustDo ? { ownerMustDo: true as const } : {}), ...(input.approveSummary ? { approveSummary: input.approveSummary } : {}), ...(input.lint ? { lint: input.lint } : {}), ...(input.plan ? { plan: true, planText: input.plan, ...(input.ownerSummary ? { ownerSummary: input.ownerSummary } : {}), ...(input.outcomeLine ? { outcomeLine: input.outcomeLine } : {}), ...(input.outcomeWarning ? { outcomeWarning: input.outcomeWarning } : {}) } : {}), ...(input.goLive ? { goLive: true as const, ...(input.releasesCommit ? { releasesCommit: input.releasesCommit } : {}) } : {}), ...(input.attachOptions?.some((o) => input.options.includes(o)) ? { attachOptions: input.attachOptions.filter((o) => input.options.includes(o)) } : {}), ...(input.noteOptions?.some((o) => input.options.includes(o)) ? { noteOptions: input.noteOptions.filter((o) => input.options.includes(o)) } : {}),
+            context: { type: "question", ...(whyView ? { whyView } : {}), ...(input.hostConfirm ? { hostConfirm: input.hostConfirm } : {}), ...(input.ownerOnly ? { ownerOnly: input.ownerOnly, ...(input.ownerOnlyWhy?.trim() ? { ownerOnlyWhy: input.ownerOnlyWhy.trim().slice(0, 200) } : {}) } : {}), ...(route.tier === "ceo" ? { ladder: { rung: "ceo", since: now().toISOString(), minutes: CEO_QUESTION_HANDOVER_MINUTES, ticketId: input.blocksTicketId ?? null, about: input.agentId ? [input.agentId] : [], ...(input.hostConfirm ? { topRung: "ceo" as const } : {}), hops: [{ to: "ceo", at: now().toISOString(), why: route.why }] } } : {}), ...(input.blocksTicketId ? { ticketId: input.blocksTicketId } : {}), ...(input.blocksTicketId && input.holdsMerge ? { holdsMerge: true as const } : {}), ...(input.criterionIndexes?.length ? { criterionIndexes: input.criterionIndexes } : {}), ...(input.criterionIndexes?.length && input.optionVerdicts ? { optionVerdicts: input.optionVerdicts } : {}), ...(input.triedFirst ? { triedFirst: input.triedFirst } : {}), ...(input.steps?.length ? { steps: input.steps, ...(input.stepSources?.length ? { stepSources: input.stepSources } : {}) } : {}), ...(input.stillNeeded ? { stillNeeded: input.stillNeeded } : {}), ...(input.opening ? { opening: input.opening } : {}), ...(input.ownerMustDo ? { ownerMustDo: true as const } : {}), ...(input.approveSummary ? { approveSummary: input.approveSummary } : {}), ...(input.lint ? { lint: input.lint } : {}), ...(input.plan ? { plan: true, planText: input.plan, ...(input.ownerSummary ? { ownerSummary: input.ownerSummary } : {}), ...(input.outcomeLine ? { outcomeLine: input.outcomeLine } : {}), ...(input.outcomeWarning ? { outcomeWarning: input.outcomeWarning } : {}) } : {}), ...(input.goLive ? { goLive: true as const, ...(input.releasesCommit ? { releasesCommit: input.releasesCommit } : {}) } : {}), ...(input.attachOptions?.some((o) => input.options.includes(o)) ? { attachOptions: input.attachOptions.filter((o) => input.options.includes(o)) } : {}), ...(input.noteOptions?.some((o) => input.options.includes(o)) ? { noteOptions: input.noteOptions.filter((o) => input.options.includes(o)) } : {}),
               // BOS-3513: the other tickets one answer released with blocksTicketId (BOS-1591). Kept so a take-back can
               // refuse a card whose answer freed several tickets (the dependency rows are gone once it is answered).
               ...(input.alsoBlocksTicketIds?.length ? { alsoBlockedTicketIds: input.alsoBlocksTicketIds } : {}),
@@ -3153,6 +3182,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
     async raiseMilestoneDate(input: { companyId: string; agentId: string | null; milestoneId: string; milestoneTitle: string; oldTargetDate: string | null; targetDate: string; question: string; reason: string }, dbc: Db = db) {
       const dedupeKey = `milestone_date:${input.milestoneId}`;
       const at = now();
+      const [proposer] = input.agentId ? await dbc.select({ name: agents.name }).from(agents).where(eq(agents.id, input.agentId)) : [];
+      const proposerName = proposer?.name ?? "An agent";
       const options = [APPROVE_MILESTONE_DATE, KEEP_MILESTONE_DATE];
       const row = await dbc.transaction(async (tx) => {
         // The card this replaces: closed as superseded, its key freed so this one can take it.
@@ -3170,6 +3201,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             question: input.question,
             options,
             recommendedOption: APPROVE_MILESTONE_DATE,
+            recommendedWhy: cleanRecommendedWhy(`${proposerName} asked for this; their reason is above`),
             raisedByAgentId: input.agentId,
             dedupeKey,
             context: { type: "milestone_date", milestoneId: input.milestoneId, milestoneTitle: input.milestoneTitle, oldTargetDate: input.oldTargetDate, targetDate: input.targetDate, reason: input.reason } satisfies Extract<DecisionContext, { type: "milestone_date" }>,
@@ -3200,9 +3232,10 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       ].join("\n\n");
       // A card that ended (kept, removed, withdrawn) must not block asking about the same skills again.
       await db.update(decisions).set({ dedupeKey: null }).where(and(eq(decisions.dedupeKey, dedupeKey), ne(decisions.status, "open")));
+      const reason = input.why.replace(/\s+/g, " ").trim();
       const [row] = await db
         .insert(decisions)
-        .values({ companyId: input.companyId, kind: "approval", tier: "owner", question, options: [SKILL_REMOVE, SKILL_KEEP], recommendedOption: SKILL_REMOVE, raisedByAgentId: input.agentId, dedupeKey, context: { type: "skill_removal", skills: input.skills, why: input.why, byAgentId: input.agentId, ...(input.ticketId ? { ticketId: input.ticketId } : {}) } })
+        .values({ companyId: input.companyId, kind: "approval", tier: "owner", question, options: [SKILL_REMOVE, SKILL_KEEP], recommendedOption: reason ? SKILL_REMOVE : NO_RECOMMENDATION, ...(reason ? { recommendedWhy: "the CEO asked for this; their reason is above" } : {}), raisedByAgentId: input.agentId, dedupeKey, context: { type: "skill_removal", skills: input.skills, why: input.why, byAgentId: input.agentId, ...(input.ticketId ? { ticketId: input.ticketId } : {}) } })
         .onConflictDoNothing()
         .returning({ id: decisions.id });
       if (row) return { id: row.id, existing: false };
@@ -3215,12 +3248,12 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
      * without installing (answered after a crash, withdrawn or expired) keeps its dedupe key
      * only while it is open, so the same proposal can be put in front of the owner again.
      */
-    async raiseSkill(input: { companyId: string; proposalId: string; agentId: string | null; question: string; options: string[]; recommended: string }, dbc: Db = db) {
+    async raiseSkill(input: { companyId: string; proposalId: string; agentId: string | null; question: string; options: string[]; recommended: string; recommendedWhy?: string }, dbc: Db = db) {
       const dedupeKey = `skill:${input.proposalId}`;
       await dbc.update(decisions).set({ dedupeKey: null }).where(and(eq(decisions.dedupeKey, dedupeKey), ne(decisions.status, "open")));
       const [row] = await dbc
         .insert(decisions)
-        .values({ companyId: input.companyId, kind: "skill", tier: "owner", question: input.question, options: input.options, recommendedOption: input.recommended, raisedByAgentId: input.agentId, dedupeKey, context: { type: "skill", proposalId: input.proposalId } })
+        .values({ companyId: input.companyId, kind: "skill", tier: "owner", question: input.question, options: input.options, recommendedOption: input.recommended, recommendedWhy: cleanRecommendedWhy(input.recommendedWhy), raisedByAgentId: input.agentId, dedupeKey, context: { type: "skill", proposalId: input.proposalId } })
         .onConflictDoNothing()
         .returning();
       if (row) return row;
@@ -3759,7 +3792,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       const signoffFactsOf = new Map<string, SignoffFacts>();
       for (const { d } of open) {
         const c = d.context as DecisionContext;
-        if (c.type === "risk_review" && c.ticketId) signoffFactsOf.set(d.id, await signoffFacts(db, c.ticketId, typeof c.files === "number" ? c.files : null));
+        if (c.type === "risk_review" && c.ticketId) signoffFactsOf.set(d.id, await signoffFacts(db, c.ticketId, typeof c.files === "number" ? c.files : null, c.head ?? null));
       }
       // BOS-2085 (R54): a go-live card shows the high or critical repo alerts open now, read on every view (once per company).
       const openAlertsOf = new Map<string, string>();
@@ -3942,7 +3975,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
       const [held] = ticketId
         ? await db.select({ ticketId: tickets.id, title: tickets.title }).from(tickets).where(eq(tickets.id, ticketId))
         : [dependency];
-      const why = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy });
+      const why = recommendedWhyLine({ options: Array.isArray(d.options) ? (d.options as string[]) : [], recommendedOption: d.recommendedOption, recommendedWhy: d.recommendedWhy, context: d.context });
       const lines = permission
         ? [
             "The owner asked for your advice on a permission request. It stays open and the owner can still answer it.",
@@ -3950,7 +3983,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             `Command: ${permission.explain?.command ?? "the request didn't include one"}`,
             `Boss Man's plain reading: ${permission.explain?.summary ?? "Boss Man couldn't read this request"}`,
             ...(permission.explain?.reason ? [`The agent says it is for: ${permission.explain.reason}`] : []),
-            `Options: ${(d.options as string[]).join(" | ") || "none"} (recommended: ${d.recommendedOption})`,
+            `Options: ${(d.options as string[]).join(" | ") || "none"} (recommended: ${recommendedAnswerText(d.recommendedOption)})`,
             ...(why ? [untrusted("decision card why", why)] : []),
             ...(held ? [`The ticket it belongs to: "${held.title}" (${held.ticketId}).`] : []),
             note ? `What's unclear, in the owner's words: ${note}` : "The owner wants to know what the command does and whether to allow it.",
@@ -3959,7 +3992,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
         : [
             "The owner asked for your advice on a decision that arrived without enough detail. It stays open and the owner can still answer it.",
             `Decision ${d.id}: ${d.question}`,
-            `Options: ${(d.options as string[]).join(" | ") || "none"} (recommended: ${d.recommendedOption})`,
+            `Options: ${(d.options as string[]).join(" | ") || "none"} (recommended: ${recommendedAnswerText(d.recommendedOption)})`,
             ...(why ? [untrusted("decision card why", why)] : []),
             ...(ctx.type === "question" && ctx.triedFirst ? [`What was tried first: ${ctx.triedFirst}`] : []),
             ...(ctx.type === "question" && ctx.steps?.length ? [`Steps given: ${ctx.steps.join(" / ")}`] : []),
@@ -3977,7 +4010,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
      * blocked onto it and closes the original without an answer; "handled" settles it (never an owner-only kind).
      * Returns null when the owner answered first.
      */
-    async advise(input: { id: string; companyId: string; agentId: string | null; outcome: "reissue"; runId?: string; question: string; options: string[]; recommended: string; triedFirst: string; steps?: string[]; stepSources?: Array<StepSource | null>; /** BOS-1660: the opening of a card with steps. */ opening?: CardOpening; lint?: CardLint; /** What each new option means for the criteria the card settles (BOS-1155); needed when the card is linked to criteria. */ optionVerdicts?: Record<string, string>; /** The owner must act now (BOS-1110): stored as the card's urgent mark, so it also reaches their phone. */ urgentWhy?: string; /** DR-078 (BOS-2798): new options that need an attachment or a note; each must be one of the options. */ attachOptions?: string[]; noteOptions?: string[] } | { id: string; companyId: string; agentId: string | null; outcome: "handled"; runId?: string; summary: string; answer?: string } | { id: string; companyId: string; agentId: string | null; outcome: "advice"; runId?: string; what?: string; needed?: string; recommendation?: "allow" | "deny"; why: string }) {
+    async advise(input: { id: string; companyId: string; agentId: string | null; outcome: "reissue"; runId?: string; question: string; options: string[]; recommended: string; triedFirst: string; recommendedWhy?: string; steps?: string[]; stepSources?: Array<StepSource | null>; /** BOS-1660: the opening of a card with steps. */ opening?: CardOpening; lint?: CardLint; /** What each new option means for the criteria the card settles (BOS-1155); needed when the card is linked to criteria. */ optionVerdicts?: Record<string, string>; /** The owner must act now (BOS-1110): stored as the card's urgent mark, so it also reaches their phone. */ urgentWhy?: string; /** DR-078 (BOS-2798): new options that need an attachment or a note; each must be one of the options. */ attachOptions?: string[]; noteOptions?: string[] } | { id: string; companyId: string; agentId: string | null; outcome: "handled"; runId?: string; summary: string; answer?: string } | { id: string; companyId: string; agentId: string | null; outcome: "advice"; runId?: string; what?: string; needed?: string; recommendation?: "allow" | "deny"; why: string }) {
       const via = input.runId ? ` (CEO run ${input.runId})` : "";
       const [d] = await db.select().from(decisions).where(and(eq(decisions.id, input.id), eq(decisions.companyId, input.companyId)));
       if (!d) throw new AnswerError("No decision with that id.");
@@ -4077,6 +4110,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           const refusal = optionVerdictsRefusal(input.options, input.optionVerdicts);
           if (refusal) throw new AnswerError(refusal);
         }
+        const oldWhy = (d.context as { whyView?: string } | null)?.whyView;
+        const reissuedWhy = input.recommendedWhy !== undefined ? cleanRecommendedWhy(input.recommendedWhy) : input.recommended === d.recommendedOption ? d.recommendedWhy : null;
+        if (input.options.length >= 2 && !reissuedWhy) throw new AnswerError(`This card has ${input.options.length} buttons, so give recommendedWhy: one line saying why you recommend "${input.recommended}".`);
+        const [ceoName] = input.recommendedWhy !== undefined && input.agentId ? await db.select({ name: agents.name }).from(agents).where(eq(agents.id, input.agentId)).limit(1) : [];
+        const reissuedWhyView = input.recommendedWhy !== undefined ? ceoName?.name : oldWhy;
         const newId = randomUUID();
         const made = await db.transaction(async (tx) => {
           const [claimed] = await tx
@@ -4093,10 +4131,11 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             question: input.question,
             options: input.options,
             recommendedOption: input.recommended,
+            recommendedWhy: reissuedWhy,
             raisedByAgentId: d.raisedByAgentId,
             // The card says the CEO wrote it and points back at the original (advice.replaces).
             // A card that held its ticket's merge still does once reworded (BOS-1078): the hold moves with the link below.
-            context: { type: "question", ...(linked?.length ? { criterionIndexes: linked, optionVerdicts: input.optionVerdicts as OptionVerdicts } : {}), triedFirst: input.triedFirst.trim(), ...urgentMark, ...(needFlags.attachOptions?.length ? { attachOptions: needFlags.attachOptions } : {}), ...(needFlags.noteOptions?.length ? { noteOptions: needFlags.noteOptions } : {}),...(input.steps?.length ? { steps: input.steps, ...(input.stepSources?.length ? { stepSources: input.stepSources } : {}), ...(input.opening ? { opening: input.opening } : {}) } : {}), ...(input.lint ? { lint: input.lint } : {}), ...((d.context as { holdsMerge?: boolean } | null)?.holdsMerge ? { holdsMerge: true as const, ...((d.context as { ticketId?: string }).ticketId ? { ticketId: (d.context as { ticketId?: string }).ticketId } : {}) } : {}), advice: { state: "replacement", replaces: d.id, at } satisfies Advice },
+            context: { type: "question", ...(reissuedWhyView ? { whyView: reissuedWhyView } : {}), ...(linked?.length ? { criterionIndexes: linked, optionVerdicts: input.optionVerdicts as OptionVerdicts } : {}), triedFirst: input.triedFirst.trim(), ...urgentMark, ...(needFlags.attachOptions?.length ? { attachOptions: needFlags.attachOptions } : {}), ...(needFlags.noteOptions?.length ? { noteOptions: needFlags.noteOptions } : {}),...(input.steps?.length ? { steps: input.steps, ...(input.stepSources?.length ? { stepSources: input.stepSources } : {}), ...(input.opening ? { opening: input.opening } : {}) } : {}), ...(input.lint ? { lint: input.lint } : {}), ...((d.context as { holdsMerge?: boolean } | null)?.holdsMerge ? { holdsMerge: true as const, ...((d.context as { ticketId?: string }).ticketId ? { ticketId: (d.context as { ticketId?: string }).ticketId } : {}) } : {}), advice: { state: "replacement", replaces: d.id, at } satisfies Advice },
           });
           await tx.update(ticketDependencies).set({ blockerDecisionId: newId }).where(eq(ticketDependencies.blockerDecisionId, d.id));
           return true;

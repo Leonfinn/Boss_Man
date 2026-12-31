@@ -624,7 +624,7 @@ const textOf = (r: unknown) => ((r as { content: Array<{ text: string }> }).cont
 const isError = (r: unknown) => (r as { isError?: boolean }).isError === true;
 
 describe("raise_decision checks the owner's steps", () => {
-  const card = (steps: string[], extra: Record<string, unknown> = {}) => ({ question: "Move Boss Man to the new host?", options: ["Done", "It failed"], recommended: "Done", triedFirst: TRIED, why: "The new host runs Boss Man once these steps are done.", minutes: 10, ownerMustDo: true, steps, ...extra });
+  const card = (steps: string[], extra: Record<string, unknown> = {}) => ({ question: "Move Boss Man to the new host?", options: ["Done", "It failed"], recommended: "Done", recommendedWhy: "the new host runs Boss Man once these steps are done", triedFirst: TRIED, why: "The new host runs Boss Man once these steps are done.", minutes: 10, ownerMustDo: true, steps, ...extra });
 
   it("refuses an agent's card that says follow docs/06 or uses an unset variable, and raises nothing", async () => {
     const c = (ctx = await setup());
@@ -768,6 +768,7 @@ describe("raise_decision checks the owner's steps", () => {
         question: "Set up the spare box?",
         options: ["Done", "It failed"],
         recommended: "Done",
+        recommendedWhy: "the spare box is set up once these steps are done",
         triedFirst: TRIED,
         openingWhy: "The spare box is set up once these steps are done.",
         minutes: 10,

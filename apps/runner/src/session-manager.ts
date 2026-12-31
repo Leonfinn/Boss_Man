@@ -1010,6 +1010,9 @@ export class SetupDeadline extends Error {}
 /** BOS-3731: how long an atNextStep message waits for the agent's open tool calls to end before the turn is cancelled anyway. */
 export const AT_NEXT_STEP_WAIT_MS = 120_000;
 
+/** BOS-4870: the one extra prompt an owner chat run gets after a normal end_turn with no message text. */
+export const SILENT_OWNER_CHAT_PROMPT = "You ended without writing your reply to the owner. Write it now: what you found and what you changed.";
+
 /**
  * Stops an adapter and everything it started: SIGTERM, then SIGKILL after the grace to what is left. With the run's mark
  * (BOS-4084) that includes the commands that left the adapter's process group (a shell command in a session of its own);
@@ -2001,6 +2004,11 @@ export class SessionManager {
       if (cmd.model && !CLAUDE_ALIASES.has(cmd.model)) {
         // ACP refuses unlisted models; pinning the alias at launch works (spike S2).
         env.ANTHROPIC_DEFAULT_OPUS_MODEL = cmd.model;
+        // BOS-4668: Claude Code falls back to 32,000 max output tokens for models absent from its
+        // built-in list (e.g. claude-opus-5-6 on 2.1.316). Set 128000 unless a granted value is
+        // already set; Claude Code clamps lower-cap helpers (claude-haiku-4-5 -> 64000) and keeps
+        // the same autocompact threshold.
+        if (!env.CLAUDE_CODE_MAX_OUTPUT_TOKENS?.trim()) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = "128000";
       }
     }
     if (cmd.agentKind === "codex") {
@@ -3541,22 +3549,35 @@ export class SessionManager {
       // the agent reads a queued message. Checked again after each later turn below.
       this.workspaceGone(cmd.runId, state);
       // Messages that arrived during the turn continue the same session (R37).
-      while (state.queued.length && this.runs.has(cmd.runId)) {
-        const held = state.queued.splice(0);
-        const text = [...(state.planCut && state.lapsedPlans.size ? [PLAN_STILL_WAITING] : []), ...held].join("\n\n");
-        state.planCut = false;
+      let askedSilent = false;
+      const nextTurn = (): { text: string; held: string[] } | null => {
+        if (state.queued.length) {
+          const held = state.queued.splice(0);
+          const text = [...(state.planCut && state.lapsedPlans.size ? [PLAN_STILL_WAITING] : []), ...held].join("\n\n");
+          state.planCut = false;
+          return { text, held };
+        }
+        if (cmd.ownerChat && result.stopReason === "end_turn" && !askedSilent && !message.update()) {
+          askedSilent = true;
+          return { text: SILENT_OWNER_CHAT_PROMPT, held: [] };
+        }
+        return null;
+      };
+      while (this.runs.has(cmd.runId)) {
+        const turn = nextTurn();
+        if (!turn) break;
         if (state.leavePlan && cmd.agentKind === "claude") await setMode("default");
         state.leavePlan = false;
         // The step shown on the ticket's feed is short (the full text is in the conversation anyway),
         // but a long owner message should still be recognisable rather than cut after a couple of lines.
         // One report per message (BOS-3656): a joined one is cut, and the chat would answer a message past the cut again.
-        for (const m of held) emit({ type: "run.update", runId: cmd.runId, update: { kind: "message_delivered", text: m.slice(0, 4000), fullLength: m.length } });
+        for (const m of turn.held) emit({ type: "run.update", runId: cmd.runId, update: { kind: "message_delivered", text: m.slice(0, 4000), fullLength: m.length } });
         message.split();
         codexAdapterChunks.length = 0;
         lastCodexInfoError = null;
         promptSent = true;
         turnOpen = true;
-        result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text }] });
+        result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text: turn.text }] });
         turnEnded();
         await countTokens(result);
         await checkpoint("after a turn");

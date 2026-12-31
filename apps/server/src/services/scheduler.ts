@@ -4,7 +4,7 @@
 // and holds low-priority work while a subscription window is nearly used up (R33).
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
-import { isShareHeldReason, SHARE_HELD_LIKE } from "@boss-man/shared";
+import { isShareHeldReason, SHARE_HELD_LIKE, shortWhyTitle } from "@boss-man/shared";
 import { CARRY_ON_MINUTES, CHATGPT_PLAN_AUTH_FEATURE, CHATGPT_PLAN_FORBIDDEN_ENGAGEMENT, CHATGPT_PLAN_FORBIDDEN_PORTAL, CHATGPT_PLAN_OLD_RUNNER, CHATGPT_RENEWAL_WAIT, CHATGPT_SIGNIN_NEEDED, chatgptPlanForbidsWork, countsOnMeter, REAL_USE_LABEL, OUTGOING_LINE, OWNER_SUMMARY_LABEL, OWNER_SUMMARY_MAX_SENTENCES, OUTCOME_LABEL, OUTCOME_SKILL, SINGLE_DESIGN_LABEL, harnessLoadsSkills, currentReportSamples, agentIdentity, builtInRulesFor, formatDate, isDaemonOnlySecret, isInfiniteModel, nextWorkingStart, parkedOnPurpose, SCRATCH_TICKET_CEILING_BYTES, WORKING_HOURS_REASON, planningGuidance, quietHoursEnd, sinceHours, sourceServesModel, stateNoteLine, ticketRef, UNTRUSTED_NOTE, untrusted, windowHasReset, windowLabel, type QuietHours, type StepDown } from "@boss-man/shared";
 import { chatgptWords } from "./chatgpt-signin.js";
 import type { ChapterLaunch } from "./chapters.js";
@@ -1862,6 +1862,8 @@ export function schedulerService(
       cwd: chat ? chat.cwd(w.companyId, w.agentId) : runFolder(workspaceRoot, agent.id, { ticketId: workTicketId, reply }),
       // A PA never gets Claude's own shell, file or web tools, however it was woken (R87).
       ...(caps.boardToolsOnly ? { boardToolsOnly: true } : {}),
+      // BOS-4870: an owner chat run whose closing text is the reply; a PA answers through pa_reply instead.
+      ...(chat && agent.duty !== "assistant" ? { ownerChat: true } : {}),
       ...(!projectInstructions ? { projectInstructions: false } : {}),
       // A ticket in a project with a repo works in its own worktree and branch (R38).
       // A plan-first ticket starts in plan mode until its plan is approved (R40). Plan mode is the assignee's: a reviewer is never put in it (BOS-371),
@@ -1926,7 +1928,8 @@ export function schedulerService(
         kind: "budget",
         question: `${named} used ${usd(status.usedMicros)} of a ${usd(status.limitMicros)} budget ${window}. Work carries on, because this limit only asks. Raise it by half, make it a hard stop, or leave it as it is?`,
         options: [RAISE_BUDGET, HARD_STOP, LEAVE_BUDGET],
-        recommendedOption: RAISE_BUDGET,
+        recommendedOption: LEAVE_BUDGET,
+        recommendedWhy: `the safe choice. The budget stays at ${usd(status.limitMicros)} and still only asks, so work and spending carry on`,
         dedupeKey: `budget-ask:${policy.id}:${status.bounds.start?.toISOString() ?? "all"}:${policy.limitMicros}`,
         context: { type: "budget_limit", policyId: policy.id },
       })
@@ -3726,6 +3729,7 @@ export function schedulerService(
                 question: `${wt.projectName} reached its monthly cap of $${(wt.monthlyCap / 1e6).toFixed(2)} ($${(spent / 1e6).toFixed(2)} spent this month). Raise the cap by half, or keep it paused until next month?`,
                 options: ["Raise the cap by half", "Keep it paused"],
                 recommendedOption: "Keep it paused",
+                recommendedWhy: `the safe choice. ${wt.projectName} stays paused until next month and spends no more`,
                 dedupeKey: `project-cap:${wt.projectId}:${month.toISOString().slice(0, 7)}:${wt.monthlyCap}`,
                 context: { type: "project_cap", projectId: wt.projectId },
               })
@@ -3755,6 +3759,7 @@ export function schedulerService(
                 question: `"${wt!.title}" has used $${(total / 1e6).toFixed(2)} of its $${(ticketCap / 1e6).toFixed(2)} cap across all its runs. Raise the cap by half, or stop work on it?`,
                 options: ["Raise the cap by half", "Stop work on it"],
                 recommendedOption: "Stop work on it",
+                recommendedWhy: `the safe choice. "${shortWhyTitle(wt!.title)}" stops here and spends no more; other work carries on`,
                 dedupeKey: `ticket-cap:${w.ticketId}:${ticketCap}`,
                 context: { type: "ticket_cap", ticketId: w.ticketId },
               })

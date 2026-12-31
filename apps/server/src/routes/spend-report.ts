@@ -13,8 +13,8 @@ const Query = z.object({
   tz: z.string().max(64).optional(),
 });
 
-export function spendReportRoutes(owner: FastifyInstance, db: Db, deps: { now?: () => Date }) {
-  fundingSharesRoutes(owner, db);
+export function spendReportRoutes(owner: FastifyInstance, db: Db, deps: { now?: () => Date; onSharesSaved?: () => Promise<unknown> }) {
+  fundingSharesRoutes(owner, db, deps.onSharesSaved);
   owner.get("/api/companies/:id/spend-report", async (req, reply) => {
     const { id } = Params.parse(req.params);
     const q = Query.parse(req.query);

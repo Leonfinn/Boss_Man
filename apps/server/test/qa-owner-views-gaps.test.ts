@@ -128,7 +128,7 @@ describe("a CEO-reissued after-merge card (BOS-1155)", () => {
     expect((await c.req("POST", `/api/decisions/${d!.id}/ask-advice`, { note: "What does yes mean?" })).statusCode).toBe(200);
     return { t, d: d! };
   }
-  const reissue = { outcome: "reissue", question: "Does the live host answer on its Tailscale name?", options: ["Answers fine", "Does not answer", "Cannot tell yet"], recommended: "Answers fine", triedFirst: "Read the card and the ticket; only the owner can reach their own host." };
+  const reissue = { outcome: "reissue", question: "Does the live host answer on its Tailscale name?", options: ["Answers fine", "Does not answer", "Cannot tell yet"], recommended: "Answers fine", recommendedWhy: "the mapped answers record the check the card settles", triedFirst: "Read the card and the ticket; only the owner can reach their own host." };
 
   it("is refused without an option map, and the original card is left open", async () => {
     const c = (ctx = await setup());

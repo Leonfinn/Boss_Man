@@ -6,7 +6,7 @@
 // - stalled reviews: a review whose reviewer was woken but never gave a verdict.
 // Rows that no longer apply are withdrawn, so the queue only shows live problems.
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, like, lte, max, ne, notInArray, or, sql } from "drizzle-orm";
-import { ageWords, boardLane, describeRecurSchedule, failedAfterMerge, goLiveWaitWords, isInfiniteModel, MERGE_MISSED_AFTER_MS, nextRecurDue, parkedOnPurpose, parseRecurSchedule, readCriteria, stateWords, stateWordsInSentence, unreportedAfterMerge, ticketRef, untrusted } from "@boss-man/shared";
+import { ageWords, boardLane, cleanRecommendedWhy, describeRecurSchedule, failedAfterMerge, goLiveWaitWords, isInfiniteModel, MERGE_MISSED_AFTER_MS, nextRecurDue, parkedOnPurpose, parseRecurSchedule, readCriteria, shortWhyTitle, stateWords, stateWordsInSentence, unreportedAfterMerge, ticketRef, untrusted } from "@boss-man/shared";
 import { moveTicket } from "./ticket-moves.js";
 import { systemMoveTicket } from "./ticket-transition.js";
 import { attributeLegacyHoldLinks, releaseLeftOverlapHolds, settleHeldBeforeReview } from "./overlap-hold.js";
@@ -427,6 +427,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       idle: number;
       options: string[];
       recommended: string;
+      why: string;
       companyId: string;
       ctx: Extract<DecisionContext, { type: "stale_blocker" }>;
     };
@@ -560,6 +561,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         const who = b.assignee ? `assigned to ${b.assignee}` : b.t.assignedToOwner ? "assigned to the owner" : "unassigned";
         // The CEO answers these, and Chase wakes agents only, so it reaches nobody on the owner's own ticket.
         const ownerHeld = !b.assignee && b.t.assignedToOwner;
+        const recommended = ownerHeld ? LEAVE_IT : b.t.assigneeAgentId ? CHASE : REASSIGN;
         stale.set(key, {
           kind: "ticket",
           header: `"${b.t.title}" (${who}) has blocked`,
@@ -567,7 +569,13 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
           idle,
           options: ownerHeld ? [REASSIGN, LEAVE_IT, DROP] : [CHASE, REASSIGN, LEAVE_IT, DROP],
           // Nobody to chase means it needs an agent.
-          recommended: ownerHeld ? LEAVE_IT : b.t.assigneeAgentId ? CHASE : REASSIGN,
+          recommended,
+          why:
+            recommended === LEAVE_IT
+              ? `the safe choice. "${shortWhyTitle(b.t.title)}" is with the owner, so nothing changes and the work behind it keeps waiting`
+              : recommended === CHASE
+                ? `${b.assignee ?? "The assignee"} hasn't moved the blocking ticket for ${ago(idle)}; a nudge may restart it and changes nothing else`
+                : `nobody is assigned to the blocking ticket, so reassigning gives it someone to act`,
           companyId: blocked.companyId,
           ctx: { ...ctx, blockedTicketIds: [blocked.id] },
         });
@@ -585,13 +593,18 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
           one.titles.push(blocked.title);
           continue;
         }
+        const recommended = e.status === "rejected" ? DROP : CHASE;
         stale.set(key, {
           kind: "engagement",
           header: `The engagement "${e.title}" (${e.status.replace("_", " ")}) has blocked`,
           titles: [blocked.title],
           idle,
           options: [CHASE, LEAVE_IT, DROP],
-          recommended: e.status === "rejected" ? DROP : CHASE,
+          recommended,
+          why:
+            recommended === DROP
+              ? `"${shortWhyTitle(e.title)}" was rejected, so it won't be finished; dropping the link lets the waiting work carry on`
+              : `"${shortWhyTitle(e.title)}" has had no activity for ${ago(idle)}; a nudge may get it moving`,
           companyId: blocked.companyId,
           ctx: { ...ctx, blockedTicketIds: [blocked.id] },
         });
@@ -629,12 +642,12 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
       fresh.delete(key);
       const existingLadder = (d.context as { ladder?: Ladder } | null)?.ladder;
       const needsLadder = !existingLadder || existingLadder.rung !== "ceo" || existingLadder.topRung !== "ceo";
-      if (d.question !== e.question || JSON.stringify(d.options) !== JSON.stringify(e.options) || d.recommendedOption !== e.recommended || needsLadder) {
+      const why = cleanRecommendedWhy(e.why);
+      if (d.question !== e.question || JSON.stringify(d.options) !== JSON.stringify(e.options) || d.recommendedOption !== e.recommended || d.recommendedWhy !== why || needsLadder) {
         const ladder: Ladder = existingLadder ? { ...existingLadder, rung: "ceo", topRung: "ceo" } : e.ctx.ladder!;
-        // BOS-3849: a changed recommended answer leaves the old reason about the wrong answer, so it goes.
         await db
           .update(decisions)
-          .set({ tier: "ceo", question: e.question, options: e.options, recommendedOption: e.recommended, context: { ...e.ctx, ladder }, ...(d.recommendedOption !== e.recommended ? { recommendedWhy: null } : {}) })
+          .set({ tier: "ceo", question: e.question, options: e.options, recommendedOption: e.recommended, recommendedWhy: why, context: { ...e.ctx, ladder } })
           .where(and(eq(decisions.id, d.id), eq(decisions.status, "open")));
       }
     }
@@ -642,7 +655,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     for (const [key, e] of fresh) {
       const [row] = await db
         .insert(decisions)
-        .values({ companyId: e.companyId, kind: "stale_blocker", question: e.question, options: e.options, recommendedOption: e.recommended, dedupeKey: key, tier: "ceo", context: e.ctx })
+        .values({ companyId: e.companyId, kind: "stale_blocker", question: e.question, options: e.options, recommendedOption: e.recommended, recommendedWhy: cleanRecommendedWhy(e.why), dedupeKey: key, tier: "ceo", context: e.ctx })
         .onConflictDoNothing()
         .returning({ id: decisions.id });
       if (!row) continue;
@@ -920,6 +933,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
             question: `${r.agentName ?? "An agent"} has sent nothing for ${ago(r.idle)}${r.ticketTitle ? ` while working on "${r.ticketTitle}"` : ""}. ${busy.get(runId) ? `It is still inside ${busy.get(runId)}, so it may just be a long command.` : "It may be stuck, or busy with a long command."}`,
             options: [KEEP_WAITING, CANCEL_RUN],
             recommended: KEEP_WAITING,
+            recommendedWhy: "the safe choice. The run isn't stopped now, and if it is only busy, cancelling would cut its work short",
             from: "scrum_master",
             duty: true,
             ticketId: r.run.ticketId,
@@ -1211,6 +1225,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
             question: `"${ticket.title}" is waiting for ${reviewer.name}'s ${r.kind} review. ${reviewer.name} was woken about it this round ${recent.length} times without giving a verdict. What should happen to the review?`,
             options: [TAKE_REVIEW, REASSIGN_REVIEW, SEND_BACK_FOR_MERGE, WAIT_ANOTHER_HOUR],
             recommended: WAIT_ANOTHER_HOUR,
+            recommendedWhy: `the safe choice. ${reviewer.name}'s ${r.kind} review stays as it is for one more hour; nothing is lost`,
             from: "ceo",
             ticketId: ticket.id,
             about: [agentId],
@@ -1784,6 +1799,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         question: `The plan for "${ticket.title}" had a deadline of ${planAt.toISOString().slice(0, 16).replace("T", " ")} UTC and it has passed. The ticket is ${stateWordsInSentence(ticket.systemState)}${agent ? `, assigned to ${agent}` : ""}. The plan was: ${(ticket.ceoPlan ?? "").slice(0, 300)}${planLive}`,
         options: [REASSIGN, "Got it"],
         recommended: "Got it",
+        recommendedWhy: `the safe choice. "${shortWhyTitle(ticket.title)}" stays as it is for now; work elsewhere carries on`,
         dedupeKey: `missed:${ticket.id}:plan:${planAt.getTime()}`,
         clearWhen: [{ kind: "ticketDone", ticketId: ticket.id }],
       });
@@ -1870,6 +1886,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
             question: `The plan for "${ticket.title}" had a deadline of ${planAt.toISOString().slice(0, 16).replace("T", " ")} UTC and it has passed with nothing moving. ${agent} was woken about it ${recent.length} times in the last day and nothing is running on it. The plan was: ${(ticket.ceoPlan ?? "").slice(0, 300)}${planLive}`,
             options: [REASSIGN, "Got it"],
             recommended: REASSIGN,
+            recommendedWhy: `${agent} was woken ${recent.length} times in the last day with nothing moving, so reassigning gives it to someone else`,
             dedupeKey: `missed:${ticket.id}:plan:${planAt.getTime()}`,
             clearWhen: [{ kind: "ticketDone", ticketId: ticket.id }],
           });
@@ -1897,6 +1914,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
             question: `"${ticket.title}" looks stuck. ${agent} was woken about it ${recent.length} times in the last day and nothing is running on it; it was last active ${ago(t.getTime() - lastActive.getTime())} ago.${reassign ? ` ${agent} has run on it ${empty} times with no new commit, state change or review, so reassign it (assign_ticket).` : " Look into it, or reassign it."}`,
             options: reassign ? [REASSIGN, "Got it"] : ["Got it"],
             recommended: reassign ? REASSIGN : "Got it",
+            ...(reassign ? { recommendedWhy: `${agent} has run on it ${empty} times with no new commit or move, so reassigning gives it to someone else` } : {}),
             dedupeKey: key,
             clearWhen: [{ kind: "ticketDone", ticketId: ticket.id }],
           });

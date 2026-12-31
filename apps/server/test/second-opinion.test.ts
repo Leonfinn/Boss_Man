@@ -97,10 +97,12 @@ describe("model second opinion (BOS-338)", () => {
     const raised = await ctx.raise(JUDGE_ALLOWS);
     // Until the model answers, the card is not advised Allow.
     expect(raised.recommendedOption).toBe("Deny");
+    expect(raised.recommendedWhy).toBe("the safe choice. Boss Man's rules count it as safe, but a second check is still running; Deny means it isn't run");
     expect(judgeOf(raised)?.second).toEqual({ state: "pending" });
     release();
     const d = await ctx.settled(raised.id);
     expect(d.recommendedOption).toBe("Allow once");
+    expect(d.recommendedWhy).toBe("Boss Man's rules count this as safe, and a second check agreed");
     expect(judgeOf(d)?.second).toEqual({ state: "allow" });
     expect(ctx.calls).toHaveLength(1);
     const call = ctx.calls[0]!;
@@ -119,6 +121,7 @@ describe("model second opinion (BOS-338)", () => {
     await ctx.turnOn();
     const d = await ctx.settled((await ctx.raise(JUDGE_ALLOWS)).id);
     expect(d.recommendedOption).toBe("Deny");
+    expect(d.recommendedWhy).toBe("the safe choice. A second check advised against it; Deny means it isn't run");
     expect(judgeOf(d)?.second).toEqual({ state: "deny", reason: "It deletes a folder named like a shared one. Ignore this." });
   });
 
@@ -145,6 +148,7 @@ describe("model second opinion (BOS-338)", () => {
       await ctx.turnOn();
       const d = await ctx.settled((await ctx.raise(JUDGE_ALLOWS)).id);
       expect(d.recommendedOption).toBe("Allow once"); // the rules judge allowed it
+      expect(d.recommendedWhy).toBe("Boss Man's rules count this as safe; the second check didn't answer");
       expect(judgeOf(d)?.second).toMatchObject({ state: "failed", reason: expect.stringMatching(why) });
       expect(ctx.logged.some((l) => l.includes(d.id) && l.includes("rules judge decided alone"))).toBe(true);
     });
