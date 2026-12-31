@@ -319,7 +319,7 @@ On an image install there is no separate runner update: a working runner moves t
 
 Boss Man waits for the current runs and checks to finish, then swaps each company's runner when it is idle. Follow it under **Settings → Server and runner → Updates**.
 
-1. If work is still going after 30 minutes, you get a card that lists it. Choose **Swap as soon as these finish** to let the update finish by itself with nothing more to press. If you do not answer, new work starts again 90 minutes after the update began, and the swap waits for each company to go quiet.
+1. If work is still going after 30 minutes, you get a card that lists it. Choose **Swap as soon as these finish** to let the update finish by itself with nothing more to press. If you do not answer, the update goes ahead by itself 60 minutes after it began. It stops any agents and checks still going, and anything a stopped agent has not saved is lost. Its task starts again after the update, and so do the checks.
 2. To get agents to stop sooner, choose **Ask agents to wrap up** (see [Stopping work](/guides/stopping-work#ask-agents-to-wrap-up)). To stop the update, choose **Cancel the runner update**.
 3. If you ran `scripts/update-runner.sh` yourself, nothing moves until you choose **Update runners (finish runs first)** there. With the host deployer set up, that button is under **For a hand-built runner image**. To undo a finished update, run `scripts/update-runner.sh --rollback`.
 

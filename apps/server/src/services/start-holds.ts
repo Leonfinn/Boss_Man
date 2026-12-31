@@ -13,7 +13,7 @@ import { HELD_AGENT, HELD_ALL_COMPANIES, HELD_BACKGROUND, HELD_CHAT, HELD_COMPAN
 import { agentHold, FENCE_HELD, fenceUnavailableKey, GUARD_HELD, guardUnavailableKey, REPORT_STALE_MS, UNPROVEN_HELD } from "./fence-default.js";
 import { getHold, HOLD_REASON, HOLD_RELEASED_REASON, holdBlocksStarts, WRAPUP_HOLD_REASON } from "./maintenance.js";
 import { openBlockersForTickets } from "./ticket-links.js";
-import { HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT } from "./wake-reasons.js";
+import { HELD_ASSIGNED_TICKET, HELD_CHECK_RESULT, NO_PLAN_REASON } from "./wake-reasons.js";
 
 export type StartHoldDeps = { isConnected: (runnerId: string) => boolean; requireProof: boolean; now: Date };
 
@@ -39,6 +39,7 @@ export function holdFromWakeReason(reason: string | null | undefined): StartHold
   if (r === UNPROVEN_HELD) return "unproven";
   if (r === "company paused") return "company_paused";
   if (r === "agent paused") return "agent_paused";
+  if (r === NO_PLAN_REASON) return "account";
   if (r === HOLD_REASON) return "update";
   if (r === WRAPUP_HOLD_REASON) return "wrapup";
   if (r === "quiet hours") return "quiet_hours";
@@ -238,7 +239,7 @@ export async function ticketStartHolds(db: Db, companyId: string, rows: TicketRo
     const wakeCode = holdFromWakeReason(wake.statusReason);
     // A stored gate reason can outlive the state it named (an owner's choice or a working fence clears the gate at once,
     // before the scheduler rewrites the wake): the live company answer above wins, so show the task starting instead.
-    const gateCodes: StartHoldCode[] = ["fence", "guard", "unproven", "all_paused", "company_paused", "agent_paused", "update", "wrapup", "claude_code"];
+    const gateCodes: StartHoldCode[] = ["fence", "guard", "unproven", "all_paused", "company_paused", "agent_paused", "account", "update", "wrapup", "claude_code"];
     if (wakeCode && gateCodes.includes(wakeCode)) {
       out.set(t.id, hold("starting"));
       continue;

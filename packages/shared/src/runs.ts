@@ -160,7 +160,11 @@ const HELD_MEANING: Record<string, string> = {
 /** Every stored reason runHeldWords knows, for the tests that walk each one fair-share.ts writes. */
 export const RUN_HELD_REASONS: readonly string[] = Object.keys(HELD_MEANING);
 
+/** True when a wake's stored reason says its hold has lifted and it is starting, so the Runs page must not call it held. */
+export const isWakeReleaseReason = (statusReason: string | null | undefined): boolean => !!statusReason && /^released:\s/i.test(statusReason);
+
 export function runHeldWords(statusReason: string): string {
   const held = HELD_MEANING[statusReason];
-  return held ? `waiting for a slot: ${held}` : statusReason;
+  if (held) return `waiting for a slot: ${held}`;
+  return statusReason.replace(/^held:\s*/i, "").replace(/^holding while\s+/i, "while ");
 }

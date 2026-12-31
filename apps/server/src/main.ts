@@ -3,6 +3,7 @@ import { databaseUrl } from "./database-url.js";
 import { openPglite, openPostgres } from "./db/client.js";
 import { buildApp } from "./app.js";
 import { createLeader } from "./leader.js";
+import { createRoleMemory } from "./role-memory.js";
 import { movedAwayReason } from "./services/moved-away.js";
 import { createBackground } from "./background.js";
 import { buildPortalApp } from "./portal.js";
@@ -46,10 +47,11 @@ const master = (() => {
 const { db, close } = env.DATABASE_URL ? await openPostgres(env.DATABASE_URL, { migrate: env.BOSSMAN_MIGRATE_ON_START !== "0" }) : await openPglite(env.BOSSMAN_PGLITE_DIR ?? "./data/pglite");
 
 // Who is in charge (leader.ts). BOSSMAN_LEADER_LOCK=0 turns the lock off; PGlite has none. Both mean "always the leader".
+const roleMemory = createRoleMemory(env, (m) => console.warn(m));
 const leader = createLeader({
   url: env.DATABASE_URL,
   enabled: env.BOSSMAN_LEADER_LOCK !== "0",
-  role: env.BOSSMAN_ROLE === "standby" ? "standby" : "auto",
+  role: roleMemory.startRole(),
   // Heartbeats in a row with no reply before stepping down (BOS-432). 1 = the old step-down-at-once behaviour.
   maxMisses: Number(env.BOSSMAN_LEADER_MISSES) >= 1 ? Number(env.BOSSMAN_LEADER_MISSES) : 2,
   // BOS-4041: a copy the move guide marked "moved away" never contests the lock.
@@ -71,6 +73,8 @@ const { app, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, rele
   leader,
   // DR-049 point 1: an agent run starts only when its runner has proven the fence and the network guard (or the owner chose otherwise).
   requireRunnerProof: true,
+  // BOS-5187: no wake starts a run for an agent with no account connected; it waits until an AI plan is connected.
+  holdNoPlan: true,
   logger: true,
   webDir: env.BOSSMAN_WEB_DIR,
   deployerDir: env.BOSSMAN_DEPLOYER_DIR,
@@ -99,6 +103,7 @@ const checkLimit = checkLimitReconciler({
   companies: async () => readCompanyNeeds(db, scheduler.limits),
   // BOS-4032: one card while the runners and other containers are promised more memory than the machine has.
   onBudget: runnerBudgetWatch(db, {
+    imageInstall: env.BOSSMAN_IMAGE_INSTALL === "1",
     homeCompany: () => serverCompany(db, { notify: (n) => notes.notify(n) }),
     raise: async (input) => {
       const r = await alerts.raise(input);
@@ -289,8 +294,12 @@ leader.onPromote(async () => {
 });
 leader.onDemote(() => bg.stopBackground());
 // Host signals only (no HTTP endpoint changes the role): SIGUSR1 = hand over, SIGUSR2 = take over.
-process.on("SIGUSR1", () => void leader.demote());
+process.on("SIGUSR1", () => {
+  roleMemory.save("standby");
+  void leader.demote();
+});
 process.on("SIGUSR2", () => {
+  roleMemory.save("leader");
   signalled = true;
   void leader.promote().finally(() => (signalled = false));
 });
@@ -329,6 +338,6 @@ if (env.BOSSMAN_PORTAL_PORT) {
   // BOSSMAN_PORTAL_CLIENT_HEADER: which header names the visitor; default X-Forwarded-For, cf-connecting-ip only for Cloudflare.
   const portalHeader = parseClientHeader(env.BOSSMAN_PORTAL_CLIENT_HEADER);
   if (portalHeader.bad) console.warn(`BOSSMAN_PORTAL_CLIENT_HEADER: "${portalHeader.bad}" is not x-forwarded-for or cf-connecting-ip, using x-forwarded-for`);
-  const portal = await buildPortalApp({ feedback, webDir: env.BOSSMAN_WEB_DIR, secureCookies: env.BOSSMAN_INSECURE_COOKIES !== "1" && !trustedProxies.length, logger: true, trustedProxies: (env.BOSSMAN_PORTAL_TRUSTED_PROXY ?? "").split(/[\s,]+/).filter(Boolean), clientHeader: portalHeader.header, mailer, portalUrl: env.BOSSMAN_PORTAL_URL });
+  const portal = await buildPortalApp({ feedback, webDir: env.BOSSMAN_WEB_DIR, secureCookies: env.BOSSMAN_INSECURE_COOKIES !== "1" && !trustedProxies.length, logger: true, trustedProxies: (env.BOSSMAN_PORTAL_TRUSTED_PROXY ?? "").split(/[\s,]+/).filter(Boolean), clientHeader: portalHeader.header, mailer, portalUrl: env.BOSSMAN_PORTAL_URL, leader });
   await portal.listen({ host: env.HOST ?? "0.0.0.0", port: Number(env.BOSSMAN_PORTAL_PORT) });
 }

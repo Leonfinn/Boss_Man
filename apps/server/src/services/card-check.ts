@@ -177,8 +177,10 @@ export type OwnerOnlyKind = (typeof OWNER_ONLY_KINDS)[number];
  * with none of those it goes to the CEO first, who answers with the reading or passes it on; only the owner's own
  * answer records a verdict on the criterion.
  */
-export function routeAgentCard(c: { ownerOnly?: OwnerOnlyKind; ownerMustDo?: boolean; steps?: string[]; setsUp?: unknown; criterionIndexes?: number[]; raiserRole: string | null; ceoAvailable: boolean; recordSays?: boolean }): { tier: "owner" | "ceo"; why: string } {
+export function routeAgentCard(c: { ownerOnly?: OwnerOnlyKind; ownerMustDo?: boolean; steps?: string[]; setsUp?: unknown; criterionIndexes?: number[]; raiserRole: string | null; ceoAvailable: boolean; recordSays?: boolean; straightToOwner?: boolean }): { tier: "owner" | "ceo"; why: string } {
   if (c.ownerOnly) return { tier: "owner", why: `owner-only: ${c.ownerOnly}` };
+  // BOS-5039: "Cards and your answers" set to "Straight to me": new cards start with the owner and no CEO run starts.
+  if (c.straightToOwner) return { tier: "owner", why: "cards and your answers is set to “Straight to me”" };
   // BOS-1797: the card asks something Boss Man's record has a value for (raised anyway with stillNeeded, or the record
   // is stale). The CEO checks it against the record first, even when it has steps, so the owner isn't asked what
   // Boss Man may know. Not an after-merge check: only the owner's answer may record that.

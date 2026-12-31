@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Company } from "../src/api";
 import { Runs, waitingFor } from "../src/pages/Runs";
+import { stubFetchByUrl } from "./stub-fetch";
 
 beforeEach(() => localStorage.clear());
 afterEach(() => {
@@ -43,6 +44,59 @@ describe("Runs page: Waiting to start (BOS-2320)", () => {
     expect(screen.getByText("waiting 12 min")).toBeTruthy();
     expect(screen.getByText(/Held: quiet hours until/)).toBeTruthy();
     expect(screen.queryByText("No agents are waiting to start.")).toBeNull();
+  });
+
+  it("shows why a queued wake with a reason is held, including before an AI account is connected (BOS-5187)", async () => {
+    stubFetchByUrl({
+      "/api/runs": [],
+      "/api/runs/recent": [],
+      "/api/runs/reasons": [],
+      "/api/companies/co-1/wakes/waiting": [
+        {
+          id: "w1",
+          agentId: "a1",
+          agent: "CEO",
+          ticketId: null,
+          ticket: null,
+          ticketRef: null,
+          reason: "host warning",
+          status: "queued",
+          statusReason: "waiting for an AI account to be connected",
+          notBefore: null,
+          createdAt: ago(3),
+        },
+      ],
+    });
+    render(<Runs companies={companies} />);
+    expect(await screen.findByText("Held: waiting for an AI account to be connected")).toBeTruthy();
+  });
+
+  it("does not call a queued wake held once its update hold has been released (BOS-5187)", async () => {
+    const released = "released: the runner update waited 60 minutes with work still going, so new runs are no longer held for it";
+    stubFetchByUrl({
+      "/api/runs": [],
+      "/api/runs/recent": [],
+      "/api/runs/reasons": [],
+      "/api/companies/co-1/wakes/waiting": [
+        {
+          id: "w1",
+          agentId: "a1",
+          agent: "CEO",
+          ticketId: null,
+          ticket: null,
+          ticketRef: null,
+          reason: "host warning",
+          status: "queued",
+          statusReason: released,
+          notBefore: null,
+          createdAt: ago(3),
+        },
+      ],
+    });
+    render(<Runs companies={companies} />);
+    expect(await screen.findByText("CEO")).toBeTruthy();
+    expect(document.body.textContent).not.toContain("Held:");
+    expect(document.body.textContent).not.toContain(released);
   });
 
   const wake = { id: "w1", agentId: "a1", agent: "Ada", ticketId: null, ticket: null, ticketRef: null, reason: "chat", status: "queued", statusReason: null, notBefore: null, createdAt: ago(3) };

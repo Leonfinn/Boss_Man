@@ -51,7 +51,7 @@ const MIN = 60_000;
 const DAY_MS = 86_400_000;
 
 /** One tool call of the run, folded from its start and update events. */
-export type ToolCall = { id: string; title: string | null; toolKind: string | null; input: string | null; status: string | null; result: string | null; firstAt: number; lastAt: number };
+export type ToolCall = { id: string; title: string | null; toolKind: string | null; input: string | null; inputHash?: string | null; status: string | null; result: string | null; firstAt: number; lastAt: number };
 
 export type RunFacts = {
   now: number;
@@ -115,7 +115,9 @@ export function evaluateRun(f: RunFacts): RepeatFindings | null {
   for (const c of counted) {
     const what = [c.title, c.input].filter(Boolean).join(": ");
     if (!what) continue;
-    const key = `${c.toolKind ?? ""}\u0000${c.title ?? ""}\u0000${c.input ?? ""}`;
+    // The input digest covers the whole raw input (BOS-4739), so different edits of one file are different calls;
+    // an older runner that sends none falls back to the short input summary as before.
+    const key = `${c.toolKind ?? ""}\u0000${c.title ?? ""}\u0000${c.inputHash ?? c.input ?? ""}`;
     const e = byInput.get(key) ?? { what, count: 0 };
     e.count++;
     byInput.set(key, e);
@@ -199,6 +201,7 @@ async function toolCalls(db: Db, runId: string): Promise<ToolCall[]> {
       toolKind: sql<string | null>`${runnerEvents.payload}->'update'->>'toolKind'`,
       status: sql<string | null>`${runnerEvents.payload}->'update'->>'status'`,
       input: sql<string | null>`${runnerEvents.payload}->'update'->>'inputSummary'`,
+      inputHash: sql<string | null>`${runnerEvents.payload}->'update'->>'inputHash'`,
       result: sql<string | null>`${runnerEvents.payload}->'update'->>'resultSummary'`,
       at: runnerEvents.occurredAt,
     })
@@ -210,10 +213,11 @@ async function toolCalls(db: Db, runId: string): Promise<ToolCall[]> {
   for (const r of rows) {
     if (!r.id) continue;
     const at = new Date(r.at).getTime();
-    const c = calls.get(r.id) ?? { id: r.id, title: null, toolKind: null, input: null, status: null, result: null, firstAt: at, lastAt: at };
+    const c = calls.get(r.id) ?? { id: r.id, title: null, toolKind: null, input: null, inputHash: null, status: null, result: null, firstAt: at, lastAt: at };
     c.title = r.title || c.title;
     c.toolKind = r.toolKind || c.toolKind;
     c.input = r.input || c.input;
+    c.inputHash = r.inputHash || c.inputHash;
     c.status = r.status || c.status;
     c.result = r.result || c.result;
     c.lastAt = at;

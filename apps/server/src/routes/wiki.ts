@@ -3,12 +3,23 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { z } from "zod";
 import type { wikiSemanticService } from "../services/wiki-semantic.js";
-import { cleanFolder, HISTORY_PAGE_MAX, MAX_BODY, pageSlug, WikiError, type wikiService } from "../services/wiki.js";
+import { cleanFolder, COMPANY_LESSONS_SLUG, HISTORY_PAGE_MAX, MAX_BODY, normalSlug, pageSlug, WikiError, type CompanyLessonEntry, type wikiService } from "../services/wiki.js";
 
 const Uuid = z.string().uuid();
 const IdParam = z.object({ id: Uuid });
 
-export function wikiRoutes(owner: FastifyInstance, deps: { wiki: ReturnType<typeof wikiService>; semantic: ReturnType<typeof wikiSemanticService>; ownerAnswersNow?: () => unknown; ticketMeaningNow?: () => unknown }) {
+export function wikiRoutes(
+  owner: FastifyInstance,
+  deps: {
+    wiki: ReturnType<typeof wikiService>;
+    semantic: ReturnType<typeof wikiSemanticService>;
+    /** BOS-3517: the company's company-wide lessons with their approval dates, and the owner's remove. */
+    companyLessons: (companyId: string) => Promise<CompanyLessonEntry[]>;
+    removeCompanyLesson: (companyId: string, text: string) => Promise<boolean>;
+    ownerAnswersNow?: () => unknown;
+    ticketMeaningNow?: () => unknown;
+  },
+) {
   const { wiki, semantic } = deps;
   const wikiErrors = (reply: FastifyReply) => (err: unknown) => {
     if (err instanceof WikiError) return reply.code(err.status).send({ error: "wiki", message: err.message });
@@ -35,6 +46,15 @@ export function wikiRoutes(owner: FastifyInstance, deps: { wiki: ReturnType<type
   });
   owner.get("/api/companies/:id/wiki/*", async (req, reply) => {
     const { id, slug } = SlugParams.parse(req.params);
+    // BOS-3517: the reserved address is the owner's company-wide lessons screen, not an editable page.
+    if (normalSlug(slug) === COMPANY_LESSONS_SLUG) {
+      try {
+        const p = await wiki.companyLessonsPage(id);
+        return { ...p, companyLessons: await deps.companyLessons(id) };
+      } catch (err) {
+        return wikiErrors(reply)(err);
+      }
+    }
     // versions=1 lists every saved version of the page, newest first, in pages: the history
     // screen uses it to reach versions past the newest 100 the page itself carries (BOS-496).
     if ((req.query as Record<string, string | undefined>).versions === "1") {
@@ -54,6 +74,16 @@ export function wikiRoutes(owner: FastifyInstance, deps: { wiki: ReturnType<type
   owner.delete("/api/companies/:id/wiki/*", async (req, reply) => {
     const { id, slug } = SlugParams.parse(req.params);
     return wiki.remove(id, slug).then(() => reply.code(204).send(), wikiErrors(reply));
+  });
+  // BOS-3517: the owner's list of company-wide lessons (with approval dates) and the owner-only Remove control.
+  // Agents have no route to either: these live in the owner scope, and the wiki write/delete guards refuse them too.
+  owner.get("/api/companies/:id/company-lessons", async (req) => ({ lessons: await deps.companyLessons(IdParam.parse(req.params).id) }));
+  owner.delete("/api/companies/:id/company-lessons", async (req, reply) => {
+    const { id } = IdParam.parse(req.params);
+    const b = z.object({ text: z.string().trim().min(1).max(500) }).parse(req.body);
+    const removed = await deps.removeCompanyLesson(id, b.text);
+    if (!removed) return reply.code(404).send({ error: "not_found", message: "That lesson is no longer in the list. Reload to see the current lessons." });
+    return { lessons: await deps.companyLessons(id) };
   });
   // The whole wiki's missing-page links and pages nothing links to: the page list's "Link health" fold (BOS-2395).
   owner.get("/api/companies/:id/wiki-link-health", async (req) => wiki.linkHealth(IdParam.parse(req.params).id));

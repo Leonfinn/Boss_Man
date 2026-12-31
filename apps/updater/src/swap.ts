@@ -146,13 +146,34 @@ export async function flipAlias(d: SwapDeps, to: Colour, from: Colour): Promise<
   await docker.connect(front, fromName, [frontAlias(from)]);
 }
 
-/** Leaves the live colour leading again after a failed handover or a restart in the middle of one. */
-async function ensureLeader(d: SwapDeps, colour: Colour): Promise<boolean> {
-  const host = frontAlias(colour);
-  const r = await probeOf(d)(host);
-  if (r?.ok && r.role === "leader") return true;
-  await d.docker.signal(await colourRefOf(d, colour), "SIGUSR2").catch(() => undefined);
-  return waitReady(d, host, "leader", null, sw(d).handoverSeconds);
+/**
+ * Says who does what until it holds (BOS-4810): checks `served` first and returns at once when it already leads; otherwise waits
+ * until `served` answers healthy (at `commit`, when given), then stands `other` down if it is not already standby and tells
+ * `served` to take charge, resent until it answers as leader. Only a healthy answering copy is promoted, so a running leader is
+ * never stood down for a copy that is down or unhealthy. It has the boot time to answer, then the ordinary hand-over time to take
+ * charge, and every telling is followed by another look.
+ */
+export async function ensureLeader(d: SwapDeps, served: Colour, other: Colour, commit: string | null = null): Promise<boolean> {
+  const clock = clockOf(d);
+  const cols = await findColours(d.docker);
+  let end = clock.now() + sw(d).readySeconds * 1000;
+  let answered = false;
+  for (;;) {
+    const r = await probeOf(d)(frontAlias(served));
+    if (r?.ok && r.role === "leader" && (commit === null || r.commit === commit)) return true;
+    const ready = !!r && r.ok && (commit === null || r.commit === commit);
+    if (ready && !answered) {
+      answered = true;
+      end = clock.now() + sw(d).handoverSeconds * 1000;
+    }
+    if (clock.now() >= end) return false;
+    if (ready) {
+      const o = await probeOf(d)(frontAlias(other));
+      if (o && o.role !== "standby") await d.docker.signal(colourRef(d.cfg, cols, other), "SIGUSR1").catch(() => undefined);
+      await d.docker.signal(colourRef(d.cfg, cols, served), "SIGUSR2").catch(() => undefined);
+    }
+    await clock.sleep(sw(d).pollSeconds * 1000);
+  }
 }
 
 /** Removes the colour the move made (and the migrate one-shot). Never touches the live colour. */
@@ -168,14 +189,17 @@ export async function removeNewColour(d: SwapDeps, colour: Colour): Promise<void
 export async function switchBack(d: SwapDeps, to: Colour, from: Colour): Promise<boolean> {
   const docker = d.docker;
   try {
+    // Persist before touching any container (BOS-4810): a restart mid-rollback must finish going back, never promote `from`.
+    if (!d.state.get().switchingBack) d.state.update({ switchingBack: true });
     const cols = await findColours(docker);
     const toName = colourRef(d.cfg, cols, to);
     const fromName = colourRef(d.cfg, cols, from);
     if (!cols[to]?.State.Running) await docker.start(toName);
-    await docker.signal(fromName, "SIGUSR1").catch(() => undefined);
-    await docker.signal(toName, "SIGUSR2");
-    if (!(await waitReady(d, frontAlias(to), "leader", null, sw(d).handoverSeconds))) return false;
-    await flipAlias(d, to, from);
+    // A hung copy holds the lock without answering, and `ensureLeader` only tells one that answers.
+    if (cols[from]?.State.Running) await docker.signal(fromName, "SIGUSR1").catch(() => undefined);
+    if (!(await ensureLeader(d, to, from))) return false;
+    const hasLive = (c: ContainerInfo | undefined) => (c?.NetworkSettings?.Networks?.[sw(d).frontNetwork]?.Aliases ?? []).includes(LIVE_ALIAS);
+    if (!hasLive(cols[to]) || hasLive(cols[from])) await flipAlias(d, to, from);
     await docker.stop(fromName, sw(d).stopGraceSeconds).catch(() => undefined);
     return true;
   } catch {
@@ -261,7 +285,7 @@ export async function bringUp(d: SwapDeps, live: Colour, idle: Colour, release: 
   if (!why) await docker.signal(idleName, "SIGUSR2").catch(() => (why = PLAIN_MESSAGES.notToldToTakeOver));
   if (!why && !(await waitReady(d, frontAlias(idle), "leader", commit, sw(d).handoverSeconds))) why = PLAIN_MESSAGES.didNotTakeOver;
   if (why) {
-    await ensureLeader(d, live);
+    await ensureLeader(d, live, idle);
     await removeOrStopNew(d, idle, restore);
     return fail("handover_failed", PLAIN_MESSAGES.handoverFailed(why));
   }
