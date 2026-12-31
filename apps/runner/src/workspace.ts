@@ -434,8 +434,10 @@ export class Workspaces {
 
   /** When each shared repo last fetched, or a trial merge last tried to, by repo folder (BOS-4470): a trial merge skips a fresh one. In memory: a restart costs one more fetch. */
   private lastFetchAt = new Map<string, number>();
-  // BOS-5053: when a landed check last fetched origin, kept apart from other fetches so one pass reuses its own fetch.
-  private landedFetchAt = new Map<string, number>();
+  /** When each shared repo last fetched successfully (BOS-5053): a landed check reuses any recent fetch, including a merge's or a run start's. */
+  private lastFetchOkAt = new Map<string, number>();
+  /** A landed check's recent failed fetch, cached briefly so a stalled remote isn't retried under the repo lock for every ticket (BOS-5053). */
+  private landedFetchFailed = new Map<string, { at: number; reason: string }>();
 
   /** BOS-4840: last repo address confirmed in both .url and the bare repo's config, keyed by repo folder. */
   private syncedOriginUrl = new Map<string, { url: string; hash: string | null }>();
@@ -550,8 +552,10 @@ export class Workspaces {
     const prev = existsSync(file) ? readFileSync(file, "utf8") : null;
     if (prev !== url) {
       writeFileSync(file, url);
-      // A new upstream invalidates the cached fetch time so the next trial merge fetches from it.
+      // A new upstream invalidates the cached fetch times so the next fetch comes from it.
       if (prev !== null) this.lastFetchAt.delete(repo);
+      this.lastFetchOkAt.delete(repo);
+      this.landedFetchFailed.delete(repo);
     }
     const configPath = path.join(repo, "config");
     const hash = this.configFingerprint(configPath);
@@ -607,7 +611,10 @@ export class Workspaces {
    */
   private async fetchOrigin(repo: string, auth: Record<string, string>, timeoutMs: number, tags = false) {
     await this.git(["fetch", "--quiet", "--prune", await this.remoteUrl(repo), "+refs/heads/*:refs/remotes/origin/*", ...(tags ? ["+refs/tags/*:refs/tags/*"] : [])], { cwd: repo, env: auth, timeoutMs });
-    this.lastFetchAt.set(repo, Date.now());
+    const now = Date.now();
+    this.lastFetchAt.set(repo, now);
+    this.lastFetchOkAt.set(repo, now);
+    this.landedFetchFailed.delete(repo);
     // Every fetch keeps the agents' view current; a failure there never fails the caller (a merge, a check).
     await this.writeOriginView(repo).catch((err: unknown) => console.warn(`[runner] couldn't update ${repo}'s origin view (BOS-853): ${firstLine(err)}`));
   }
@@ -1312,9 +1319,10 @@ export class Workspaces {
   /**
    * BOS-5053: whether the ticket's branch head is already in the fetched default branch, and if so the commit that
    * brought it in and the files of a merge commit. Read-only: no reopen, syncBranch, status, add or diff, so it never
-   * rebuilds a released copy or waits on a full diff; a recent fetch of the repo is reused. The fetch runs under the
-   * repo lock with a short timeout; the comparison and landedOn run outside it. A failure comes back as staleBase,
-   * never as "not landed".
+   * rebuilds a released copy or waits on a full diff; a recent successful fetch of the repo (from any operation) is
+   * reused, and a failed fetch is cached briefly so a stalled remote isn't retried for every ticket. The fetch runs
+   * under the repo lock with a short timeout; the comparison and landedOn run outside it. A failure comes back as
+   * staleBase, never as "not landed".
    */
   async landed(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, baseRef: string, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceLanded> {
     const repo = this.repoDir(spec.projectId);
@@ -1324,18 +1332,32 @@ export class Workspaces {
       const dir = this.ticketDir(spec.ticketId);
       const opts = existsSync(path.join(dir, ".git")) ? { cwd: dir, repo } : { cwd: repo };
       step = "fetching origin";
+      const now = Date.now();
+      const failed = this.landedFetchFailed.get(repo);
+      if (failed && now - failed.at <= LANDED_FETCH_FRESH_MS) {
+        return { head, inDefaultBranch: false, staleBase: `${step}: ${failed.reason}`.slice(0, 300) };
+      }
       let tip: string;
-      if (Date.now() - (this.landedFetchAt.get(repo) ?? 0) <= LANDED_FETCH_FRESH_MS) {
+      if (now - (this.lastFetchOkAt.get(repo) ?? 0) <= LANDED_FETCH_FRESH_MS) {
         tip = await this.git(["rev-parse", "--verify", `refs/remotes/origin/${baseRef}^{commit}`], { cwd: repo });
       } else {
         tip = await this.withRepoLock(spec.projectId, async () => {
-          await this.fetchOrigin(repo, gitAuthEnv(secrets), Math.min(this.fetchTimeoutMs, LANDED_FETCH_TIMEOUT_MS));
-          this.landedFetchAt.set(repo, Date.now());
+          const attemptAt = Date.now();
+          try {
+            await this.fetchOrigin(repo, gitAuthEnv(secrets), Math.min(this.fetchTimeoutMs, LANDED_FETCH_TIMEOUT_MS));
+          } catch (err) {
+            this.landedFetchFailed.set(repo, { at: attemptAt, reason: firstLine(err) });
+            throw err;
+          }
           return this.git(["rev-parse", "--verify", `refs/remotes/origin/${baseRef}^{commit}`], { cwd: repo });
         });
       }
       step = `comparing head with origin/${baseRef}`;
-      if ((await this.gitCode(["merge-base", "--is-ancestor", head, tip], opts)).code !== 0) return { head, inDefaultBranch: false };
+      const ancestor = await this.gitCode(["merge-base", "--is-ancestor", head, tip], opts);
+      if (ancestor.code === 1) return { head, inDefaultBranch: false };
+      if (ancestor.code !== 0) {
+        return { head, inDefaultBranch: false, staleBase: `${step}: git merge-base failed (exit ${ancestor.code}): ${firstLine(ancestor.stderr)}`.slice(0, 300) };
+      }
       const mergedInto = await this.landedOn(repo, dir, head, tip);
       return { head, inDefaultBranch: true, ...(mergedInto ? { mergedInto } : {}) };
     } catch (err) {

@@ -30,39 +30,46 @@ async function setup(features: string[] = ["carried-check"]) {
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
   const req = (method: "GET" | "POST" | "PUT" | "PATCH", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
-  const { company } = (await req("POST", "/api/companies", { name: "App Co" })).json();
-  const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json();
-  const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Customer app" })).json();
-  await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/Leonfinn/customer-app.git" });
-  const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json();
-  const [runner] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
-  const sent: RunnerCommand[] = [];
-  const state = { diff: LANDED as object, landed: { head: HEAD, inDefaultBranch: true, mergedInto: { commit: MERGE, files: ["src/a.ts"] } } as object, diffDelayMs: 0 };
-  built.runners.connect(reg.runnerId, (c) => {
-    sent.push(c);
-    const requestId = (c as { requestId: string }).requestId;
-    const ok = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId, ok: true, data }));
-    if (c.type === "workspace.diff") {
-      if (state.diffDelayMs > 0) setTimeout(() => built.runners.resolveReply({ requestId, ok: true, data: state.diff }), state.diffDelayMs);
-      else ok(state.diff);
-    }
-    if (c.type === "workspace.landed") ok(state.landed);
-    if (c.type === "workspace.carried") ok({ carried: [] });
-    if (c.type === "workspace.migrations") ok({ needed: false, reason: "none" });
-    if (c.type === "workspace.verify") ok({ ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 1 });
-    if (c.type === "workspace.merge") ok({ status: "merged", commit: "c".repeat(40) });
-    return true;
-  }, features);
-  /** A ticket whose review passed on HEAD, in the given state. */
-  const approved = async (systemState: string) => {
-    const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Add rate limiting", assigneeAgentId: worker.id })).json() as { id: string };
-    await db.update(tickets).set({ branch: `bossman/${t.id}`, systemState: systemState as "review" }).where(eq(tickets.id, t.id));
-    await db.insert(reviewRequests).values({ ticketId: t.id, kind: "code", reviewerAgentId: worker.id, round: 1, seq: 0, status: "approved", decidedAt: new Date(Date.now() - 60 * 60_000), head: HEAD });
-    return t;
+  const makeCompany = async (name: string, companyFeatures: string[]) => {
+    const { company } = (await req("POST", "/api/companies", { name })).json();
+    const worker = (await req("POST", `/api/companies/${company.id}/agents`, { name: "Engineer" })).json();
+    const project = (await req("POST", `/api/companies/${company.id}/projects`, { name: "Customer app" })).json();
+    await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/Leonfinn/customer-app.git" });
+    const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json();
+    const [runner] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
+    const sent: RunnerCommand[] = [];
+    const state = { diff: LANDED as object, landed: { head: HEAD, inDefaultBranch: true, mergedInto: { commit: MERGE, files: ["src/a.ts"] } } as object, diffDelayMs: 0, landedFail: false };
+    built.runners.connect(reg.runnerId, (c) => {
+      sent.push(c);
+      const requestId = (c as { requestId: string }).requestId;
+      const ok = (data: unknown) => queueMicrotask(() => built.runners.resolveReply({ requestId, ok: true, data }));
+      if (c.type === "workspace.diff") {
+        if (state.diffDelayMs > 0) setTimeout(() => built.runners.resolveReply({ requestId, ok: true, data: state.diff }), state.diffDelayMs);
+        else ok(state.diff);
+      }
+      if (c.type === "workspace.landed") {
+        if (state.landedFail) queueMicrotask(() => built.runners.resolveReply({ requestId, ok: false, error: "runner timed out" }));
+        else ok(state.landed);
+      }
+      if (c.type === "workspace.carried") ok({ carried: [] });
+      if (c.type === "workspace.migrations") ok({ needed: false, reason: "none" });
+      if (c.type === "workspace.verify") ok({ ok: true, exitCode: 0, timedOut: false, output: "ok", ms: 1 });
+      if (c.type === "workspace.merge") ok({ status: "merged", commit: "c".repeat(40) });
+      return true;
+    }, companyFeatures);
+    /** A ticket whose review passed on HEAD, in the given state. */
+    const approved = async (systemState: string) => {
+      const t = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Add rate limiting", assigneeAgentId: worker.id })).json() as { id: string };
+      await db.update(tickets).set({ branch: `bossman/${t.id}`, systemState: systemState as "review" }).where(eq(tickets.id, t.id));
+      await db.insert(reviewRequests).values({ ticketId: t.id, kind: "code", reviewerAgentId: worker.id, round: 1, seq: 0, status: "approved", decidedAt: new Date(Date.now() - 60 * 60_000), head: HEAD });
+      return t;
+    };
+    const row = async (id: string) => (await db.select().from(tickets).where(eq(tickets.id, id)))[0]!;
+    const asked = (type: string) => sent.filter((x) => x.type === type).length;
+    return { company, worker, project, runner: runner!, sent, state, approved, row, asked };
   };
-  const row = async (id: string) => (await db.select().from(tickets).where(eq(tickets.id, id)))[0]!;
-  const asked = (type: string) => sent.filter((x) => x.type === type).length;
-  return { db, built, runner: runner!, sent, state, approved, row, asked };
+  const first = await makeCompany("App Co", features);
+  return { db, built, ...first, makeCompany };
 }
 
 describe("a landed push that was never recorded (BOS-1647)", () => {
@@ -153,5 +160,34 @@ describe("a landed push that was never recorded (BOS-1647)", () => {
     expect((await c.row(t.id)).mergeCommit).toBe(MERGE);
     expect(c.asked("workspace.landed")).toBe(2);
     expect(c.asked("workspace.diff")).toBe(0);
+  });
+
+  // BOS-5053 review: one stalled fetch must not be retried for every ticket in the same project in one pass.
+  it("skips the rest of a project in the same pass when its fetch is stale", async () => {
+    const c = await setup(["landed-check"]);
+    c.state.landed = { head: "", inDefaultBranch: false, staleBase: "fetching origin: remote timed out" };
+    const tickets = [await c.approved("blocked"), await c.approved("blocked"), await c.approved("ready")];
+    const pass = await c.built.sweeps.run();
+    expect(pass.failedSteps).not.toContain("landed unrecorded");
+    expect(c.asked("workspace.landed")).toBe(1);
+    for (const t of tickets) expect((await c.row(t.id)).mergeCommit).toBeNull();
+  });
+
+  // BOS-5053 review: a failing runner in one company must not stop other companies' landed lookups in the same pass.
+  it("does not let one company's failing runner starve another company's landed lookup", async () => {
+    const c = await setup(["landed-check"]);
+    const bad = await c.makeCompany("Bad Co", ["landed-check"]);
+    const good = await c.makeCompany("Good Co", ["landed-check"]);
+    bad.state.landedFail = true;
+    const badTicket = await bad.approved("blocked");
+    const goodTicket = await good.approved("blocked");
+    // Put the failing company's ticket first, so a `break` would starve the other company.
+    await c.db.update(tickets).set({ createdAt: new Date(Date.now() - 60_000) }).where(eq(tickets.id, badTicket.id));
+    await c.db.update(tickets).set({ createdAt: new Date() }).where(eq(tickets.id, goodTicket.id));
+    await c.built.sweeps.run();
+    expect((await c.row(goodTicket.id)).mergeCommit).toBe(MERGE);
+    expect((await c.row(badTicket.id)).mergeCommit).toBeNull();
+    expect(bad.asked("workspace.landed")).toBe(1);
+    expect(good.asked("workspace.landed")).toBe(1);
   });
 });

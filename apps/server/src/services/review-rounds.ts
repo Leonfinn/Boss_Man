@@ -170,17 +170,18 @@ export async function head(this: ReviewSelf, ctx: ReviewCtx, ticketId: string): 
  * rebuild, sync or diff. Null when there is nothing to ask or the runner can't answer (no repo, branch or runner, a
  * runner without "landed-check"); a runner error is thrown for the sweep to log rather than read as "not landed".
  */
-export async function landedCheck(this: ReviewSelf, ctx: ReviewCtx, ticketId: string): Promise<WorkspaceLanded | null> {
+export async function landedCheck(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, timeoutMs = RUNNER_LANDED_REQUEST_TIMEOUT_MS): Promise<WorkspaceLanded | null> {
   const { db, deps, ticketWithRepo } = ctx;
   const { t, repoUrl, defaultBranch } = await ticketWithRepo(ticketId);
   if (!repoUrl || !t.branch) return null;
   const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
   if (!runner || !deps.runners.isConnected(runner.id) || !deps.runners.can(runner.id, "landed-check")) return null;
+  const cap = Math.max(1, Math.min(timeoutMs, RUNNER_LANDED_REQUEST_TIMEOUT_MS));
   try {
     return await deps.runners.request<WorkspaceLanded>(
       runner.id,
       (requestId) => ({ type: "workspace.landed", requestId, projectId: t.projectId, ticketId, baseRef: defaultBranch }),
-      RUNNER_LANDED_REQUEST_TIMEOUT_MS,
+      cap,
     );
   } catch (err) {
     throw new ReviewError(409, (err as Error).message);
