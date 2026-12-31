@@ -319,7 +319,7 @@ export function workflowService(db: Db, deps: { now?: () => Date } = {}) {
       const answeredRows = await db
         .select({ agentId: decisions.raisedByAgentId, answer: decisions.answer, recommended: decisions.recommendedOption })
         .from(decisions)
-        .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "answered"), isNotNull(decisions.raisedByAgentId), gte(decisions.answeredAt, since), lte(decisions.answeredAt, t)));
+        .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "answered"), isNotNull(decisions.raisedByAgentId), ne(decisions.recommendedOption, ""), gte(decisions.answeredAt, since), lte(decisions.answeredAt, t)));
 
       const rowFor = (key: (agentId: string) => string | null) => {
         const keys = new Set<string>();

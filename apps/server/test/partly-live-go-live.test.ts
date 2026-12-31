@@ -89,7 +89,7 @@ async function setup(opts: { own?: boolean } = {}) {
 
 const textOf = (r: unknown) => ((r as { content: Array<{ text: string }> }).content[0]?.text ?? "");
 const ask = (c: Client, args: Record<string, unknown>) =>
-  c.callTool({ name: "raise_decision", arguments: { options: ["Yes", "No"], recommended: "Yes", triedFirst: "Looked at the page myself; only the owner can see their server.", ...args } });
+  c.callTool({ name: "raise_decision", arguments: { options: ["Yes", "No"], recommended: "Yes", recommendedWhy: "Yes settles the after-go-live question using the available evidence.", triedFirst: "Looked at the page myself; only the owner can see their server.", ...args } });
 
 describe("partly live: after-go-live owner steps are not clear (BOS-3681)", () => {
   it("holds an after-merge criterion card and marks another card not live while later commits are unmerged, and lets both go through once the branch is merged", async () => {

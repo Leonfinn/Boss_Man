@@ -91,10 +91,8 @@ export async function ceoHandledCardsLast14Days(db: Db, companyId: string, at: D
  */
 export async function raiseStraightCard(
   db: Db,
-  input: { companyId: string; question: string; dedupeKey?: string; options?: string[]; recommendedOption?: string; at?: Date },
+  input: { companyId: string; question: string; dedupeKey?: string; at?: Date },
 ): Promise<string | null> {
-  const options = input.options ?? ["Got it"];
-  const recommendedOption = input.recommendedOption ?? options[0] ?? "Got it";
   if (input.dedupeKey) await releaseAnsweredKey(db, input.dedupeKey, REPEAT_AFTER_MS, input.at ?? new Date());
   const [row] = await db
     .insert(decisions)
@@ -102,8 +100,8 @@ export async function raiseStraightCard(
       companyId: input.companyId,
       kind: "question",
       question: input.question,
-      options,
-      recommendedOption,
+      options: ["Got it"],
+      recommendedOption: "Got it",
       tier: "owner",
       ...(input.dedupeKey ? { dedupeKey: input.dedupeKey } : {}),
       context: { type: "question", ownerOnly: "owner_choice", ownerOnlyWhy: "you chose “Straight to me” for this kind of alert" },

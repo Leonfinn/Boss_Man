@@ -8,7 +8,7 @@ import path from "node:path";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { infraEngineer } from "./stuck-ledger.js";
 import { z } from "zod";
-import { deploysNothing, DEPLOY_RULE, LEAVE_FOR_NOW, recommendDeploy, ticketRef, type DeployRuleFacts, type DeployRuleResult, type DeployRunnerNeedState } from "@boss-man/shared";
+import { cleanRecommendedWhy, deploysNothing, DEPLOY_RULE, LEAVE_FOR_NOW, recommendDeploy, ticketRef, type DeployRuleFacts, type DeployRuleResult, type DeployRunnerNeedState } from "@boss-man/shared";
 import { wakeUpdateWatchers, wakeWatchers } from "./watch-triggers.js";
 import { noteTrial } from "./update-stages.js";
 import type { Db } from "../db/client.js";
@@ -19,7 +19,7 @@ import { releaseClearedKey } from "./card-keys.js";
 import { notifyCeoPlansCardClosed } from "./plan-refs.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
 import { priorityGroup } from "./priority-group.js";
-import { AnswerError, APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, DEPLOY, DEPLOY_AND_RUNNERS, NOT_NOW, QUIET_FIRST, TODO_DONE, TODO_FAILED, UPDATE_RUNNERS,clearOwnerTodo, fixesLiveHeading, markDecisionNotificationRead, raiseHandApplyTodo, raiseOwnerTodo, readyHeading, reraiseHeldHandApply, vetOwnerTodoSteps, type DecisionContext, type DeployUpdate, type DeployUrgent, type LiveFix } from "./decisions.js";
+import { AnswerError, APPROVE_HAND_APPLY, APPROVE_HAND_APPLY_AND_RUNNERS, DEPLOY, DEPLOY_AND_RUNNERS, NO_RECOMMENDATION, NOT_NOW, QUIET_FIRST, TODO_DONE, TODO_FAILED, UPDATE_RUNNERS,clearOwnerTodo, fixesLiveHeading, markDecisionNotificationRead, raiseHandApplyTodo, raiseOwnerTodo, readyHeading, reraiseHeldHandApply, vetOwnerTodoSteps, type DecisionContext, type DeployUpdate, type DeployUrgent, type LiveFix } from "./decisions.js";
 import type { NotifyInput } from "./notifications.js";
 import { currentHold, endHold, FAILED_UPDATE_REASON, heldFor, holdCardLead, holdMinutes, holdStamp, linkNewDiagnosis, markWoken, openHold, pickupOf, pickupWords, PICKUP_CHASE_MS, timeOutHolds, type HoldSubject, type OwnerHold } from "./owner-holds.js";
 import { atWords, leaveClosedNotice, liveNotice, newerNotice, replacedNotice, NOTICE_MS, type ClosedNotice } from "./closed-notice.js";
@@ -1258,8 +1258,9 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     // DR-042 point 5: the runner card names the live tickets whose only step is the runner update, kept as a list.
     const runnerTickets = target === "runner" ? (await runnerOnlyTickets(db, repo, commit)).map((t) => ({ ticketId: t.ticketId, title: t.title })) : [];
     // The button still raises its card when no runner update is needed (the owner may know of a runner fault), but says
-    // so in the one answer's words (BOS-1648), and says "can't tell" with its reason when that is the answer.
-    const need = target === "runner" && requested ? await runnerNeed(a) : null;
+    // so in the one answer's words (BOS-1648), and says "can't tell" with its reason when that is the answer. An
+    // automatic runner card can also be raised on "can't tell", so ask for the answer on every runner card.
+    const need = target === "runner" ? await runnerNeed(a) : null;
     const alreadyRun = need?.state === "not_needed" ? `${need.words} Nothing to do, unless you know of a fault in the runners.\n\n` : need?.state === "unknown" ? `${need.words}\n\n` : "";
     const infra = target === "server" && (a?.infraPaths.length ?? 0) > 0;
     // Merge commits only repeat the ticket's title; the commits under them say what changed.
@@ -1473,8 +1474,18 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
         kind: "approval",
         question: question + handLine + (target === "server" && !infra ? await stagingLine(commit, !!urgent) : ""),
         options,
-        recommendedOption: deployRule ? deployRule.rule.button : held?.notNow ? NOT_NOW : options[0]!,
-        ...(deployRule ? { recommendedWhy: deployRule.rule.why } : {}),
+        recommendedOption: deployRule ? deployRule.rule.button : held?.notNow ? NOT_NOW : target === "runner" && need?.state === "not_needed" ? NOT_NOW : options[0]!,
+        recommendedWhy: deployRule
+          ? deployRule.rule.why
+          : cleanRecommendedWhy(
+              held?.notNow
+                ? "the last update did not finish, so leaving this one for now lets you check before another goes out"
+                : need?.state === "not_needed"
+                  ? "the runners are already up to date, so they would come back with the same code"
+                  : need?.state === "needed"
+                    ? "the runners are on older code; the new image is checked first"
+                    : "Boss Man can't tell if the runners are up to date; updating puts them on the version the server runs",
+            ),
         // BOS-2554: after a hold the commit is often the one whose (answered) card still holds the plain key, so that
         // key would silently drop the offer. Each hold and outcome gets a key of its own: the card appears once, and an
         // owner's "Not now" on it still sticks.
@@ -2508,7 +2519,7 @@ export function selfDeployService(db: Db, deps: { dir?: string; notify: (n: Noti
     if (!steps) return { left, e, needs };
     const { quiet: _quiet, ...kept } = row.ctx;
     const ctx: TodoCtx = { ...kept, steps, check: c.check, handLeft: left, handProgress: p, ...(!row.ctx.rollback && c.rollback ? { rollback: c.rollback } : {}) };
-    await db.update(decisions).set({ question, context: ctx, options, recommendedOption: TODO_DONE }).where(and(eq(decisions.id, row.id), eq(decisions.status, "open")));
+    await db.update(decisions).set({ question, context: ctx, options, recommendedOption: NO_RECOMMENDATION, recommendedWhy: null }).where(and(eq(decisions.id, row.id), eq(decisions.status, "open")));
     return { left, e, needs };
   }
 
