@@ -240,7 +240,7 @@ const countOf = (n: number, one: string, many: string) => `${n} ${n === 1 ? one 
 const ADDED_TICKETS_SHOWN = 6;
 
 const addedSincePhrase = (h: NonNullable<RoadmapMilestone["history"]>): string | null => {
-  if (!h.scope) return null;
+  if (!h.scope) return h.addedSince?.partial ? "since tracking began" : null;
   const when = shortDay(h.scope.at);
   const est = estimated(h.scope.estimated);
   return h.scope.kind === "date_change" ? `since its date last changed on ${when}${est}` : `since its date was set on ${when}${est}`;
@@ -251,21 +251,22 @@ const ticketWithPoints = (t: { ref: string; points: number }) => `${t.ref} (${t.
 export function addedSinceText(m: RoadmapMilestone, open = false): string | null {
   const h = m.history;
   const since = h ? addedSincePhrase(h) : null;
-  if (!h?.scope || !h.addedSince || !since) return null;
+  if (!h?.addedSince || !since) return null;
+  const warning = h.addedSince.partial ? "Records are incomplete. " : "";
   if (h.addedSince.count === 0) return `No tickets added ${since}`;
   const tickets = countOf(h.addedSince.count, "ticket", "tickets");
   const points = h.addedSince.points > 0 ? ` (${countOf(h.addedSince.points, "point", "points")})` : "";
   // A backfilled milestone can have many added tickets; point to the expanded list rather than repeat it in the row.
-  if (h.addedSince.count > ADDED_TICKETS_SHOWN) return `${tickets}${points} added ${since}${open ? "." : ". Open this milestone to see the list."}`;
+  if (h.addedSince.count > ADDED_TICKETS_SHOWN) return `${warning}${tickets}${points} added ${since}${open ? "." : ". Open this milestone to see the list."}`;
   const list = h.addedSince.tickets.map(ticketWithPoints).join(", ");
-  return `${tickets}${points} added ${since}: ${list}`;
+  return `${warning}${tickets}${points} added ${since}: ${list}`;
 }
 
 /** BOS-4925: the full added list on expansion when the summary could not show it, so every added ticket and its points can be read once. */
 export function AddedSinceAll({ m }: { m: RoadmapMilestone }) {
   const h = m.history;
   const since = h ? addedSincePhrase(h) : null;
-  if (!h?.scope || !h.addedSince || !since || h.addedSince.count <= ADDED_TICKETS_SHOWN) return null;
+  if (!h?.addedSince || !since || h.addedSince.count <= ADDED_TICKETS_SHOWN) return null;
   return (
     <div className="rm-added-all" data-testid="rm-added-all">
       <h4>Added tickets</h4>

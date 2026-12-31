@@ -640,6 +640,33 @@ describe("existing milestone history backfill (BOS-4925)", () => {
     expect(joined[0]).toMatchObject({ estimated: false, actorKind: "owner" });
   });
 
+  it("keeps one target and scope when a later list dates the owner's rule", async () => {
+    const c = await setup();
+    const title = "Coherence1 and Efficiency1 live";
+    const targetDate = daysFromToday(-10);
+    const [ms] = await c.db.insert(milestones).values({ objectiveId: c.objective.id, title, targetDate }).returning();
+    const rule = dayMonth(daysFromToday(-1));
+    await c.db.insert(wikiPages).values({
+      companyId: c.company.id, slug: "product/milestone-review-log", title: "Milestone review log",
+      body: [
+        `### Review 5: ${reviewHeading(at(-12))}`,
+        `- **${title} (${dayMonth(targetDate)}): at risk, 23 points left.**`,
+        `### Review 9: ${reviewHeading(at(-1))}`,
+        `**Finished milestones (owner's rule, ${rule}):** no open tickets in "Other", "${title}" or "Another".`,
+      ].join("\n"),
+    });
+    expect((await backfillMilestoneHistory(c.db)).applied).toBe(true);
+    expect((await backfillMilestoneHistory(c.db)).applied).toBe(false);
+    expect(await c.history(ms!.id)).toMatchObject([{ kind: "date_set", newDate: targetDate, at: at(-12), estimated: true }]);
+    expect(await c.scopes(ms!.id)).toMatchObject([{ kind: "date_set", at: at(-12), estimated: true }]);
+    const read = (text: string) => targetDateFromReviewEntry({ text, at: at(-1) }, title);
+    expect(read(`${title} reviewed on ${rule}. Other moved to ${rule}.`)).toBeNull();
+    expect(read(`${title} moved from ${rule} to ${targetDate}.`)).toBe(targetDate);
+    expect(read(`- **${title} (${targetDate} on the roadmap; the CEO's plan says ${rule})**`)).toBe(targetDate);
+    expect(read(`- **${title} (${targetDate}, CEO manages): late.**`)).toBe(targetDate);
+    expect(read(`- **${title} (${rule} review): late.**`)).toBeNull();
+  });
+
   it("recovers dated targets and a move from two reviews, snapshots each scope and stays a no-op on a second startup", async () => {
     const c = await setup();
     const firstTarget = daysFromToday(30);

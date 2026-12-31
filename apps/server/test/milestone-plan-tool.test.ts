@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { issueRunToken } from "../src/mcp.js";
-import { decisions, ticketDependencies, tickets as ticketsTable } from "../src/db/schema.js";
+import { decisions, milestones, ticketDependencies, tickets as ticketsTable } from "../src/db/schema.js";
+import { backfillMilestoneHistory } from "../src/services/milestone-history.js";
 import { eq } from "drizzle-orm";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 import { daysFromToday } from "./helpers/today.js";
@@ -28,7 +29,7 @@ async function setup() {
   const milestone = (await req("POST", `/api/objectives/${objective.id}/milestones`, { title: "Launch", targetDate })).json() as { id: string };
   await req("POST", `/api/projects/${project.id}/tickets`, { title: "Done work", milestoneId: milestone.id, state: "done" });
   await req("POST", `/api/projects/${project.id}/tickets`, { title: "Left to build", milestoneId: milestone.id, state: "in_progress" });
-  return { ...built, cookie, base, req, company, ceo, milestone, project, targetDate, today };
+  return { ...built, cookie, base, req, company, ceo, objective, milestone, project, targetDate, today };
 }
 
 beforeEach(async () => {
@@ -74,6 +75,35 @@ describe("the CEO's plan for a milestone (BOS-2627)", () => {
     expect(cleared.isError).not.toBe(true);
     expect((await readMilestone()).ceoPlan).toBeNull();
     await c.close();
+  });
+
+  it.each(["before", "after"])("lists confirmed additions %s recovery until departure or a date reset", async (when) => {
+    const [ms] = await ctx.db.insert(milestones).values({ objectiveId: ctx.objective.id, title: "Earlier launch", targetDate: daysFromToday(30) }).returning();
+    if (when === "after") await backfillMilestoneHistory(ctx.db);
+    const ticket = (await ctx.req("POST", `/api/projects/${ctx.project.id}/tickets`, { title: "New work", milestoneId: ms!.id, size: 3 })).json();
+    await backfillMilestoneHistory(ctx.db);
+    const c = await agent();
+    const check = async (expected: object) => {
+      const list = JSON.parse(textOf(await c.callTool({ name: "roadmap", arguments: { action: "list" } })));
+      const page = (await ctx.req("GET", "/api/roadmap")).json()[0].objectives;
+      for (const objectives of [list, page]) {
+        expect(objectives[0].milestones).toContainEqual(expect.objectContaining({ id: ms!.id, history: expect.objectContaining(expected) }));
+      }
+    };
+    try {
+      const unknown = { dateSetAt: null, firstTargetDate: null, scope: null };
+      const addition = { ...unknown, addedSince: expect.objectContaining({ partial: true, count: 1, points: 3, tickets: [expect.objectContaining({ id: ticket.id })] }) };
+      await check(addition);
+      const move = (milestoneId: string | null) => ctx.req("PATCH", `/api/tickets/${ticket.id}`, { milestoneId });
+      await move(null);
+      await check({ ...unknown, addedSince: null });
+      await move(ms!.id);
+      await check(addition);
+      await ctx.req("PATCH", `/api/milestones/${ms!.id}`, { targetDate: daysFromToday(40) });
+      await check({ scope: expect.objectContaining({ ticketCount: 1, points: 3 }), addedSince: { count: 0, points: 0, tickets: [] } });
+    } finally {
+      await c.close();
+    }
   });
 
   it("BOS-4925: roadmap list shows each milestone's history, its scope at date set and the tickets and points added since", async () => {

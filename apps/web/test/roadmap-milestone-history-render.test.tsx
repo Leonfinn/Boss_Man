@@ -55,9 +55,13 @@ const openTwo = milestone("m2", "Your server stays up with the new history line"
 }), { reason: "Late: its date passed 2 days ago and 8 points are not built and live yet." });
 const doneOne = milestone("m3", "Finished milestone", "done", history({ doneAt: hoursAgo(24 * 7), doneEstimated: true, addedSince: { count: 0, points: 0, tickets: [] } }), { targetDate: day(-7), finishedAt: hoursAgo(24 * 7), total: 3, done: 3 });
 
+const partial = milestone("m4", "Work already under way", "on_track", history({
+  dateSetAt: null, firstTargetDate: null, dateSetEstimated: false, dateChanges: [], scope: null,
+  addedSince: { partial: true, count: 1, points: 3, tickets: [{ id: "t9", ref: "BOS-109", title: "New work", points: 3 }] },
+}), { targetDate: day(20) });
 const api: Record<string, unknown> = {
   ...API,
-  "/api/roadmap": [{ id: "c1", name: "Fernleaf Studio", objectives: [{ id: "o1", title: "Ready for anyone to install", priority: 1, status: "active", keyResults: [], milestones: [openOne, openTwo, doneOne] }] }],
+  "/api/roadmap": [{ id: "c1", name: "Fernleaf Studio", objectives: [{ id: "o1", title: "Ready for anyone to install", priority: 1, status: "active", keyResults: [], milestones: [openOne, openTwo, partial, doneOne] }] }],
   "/api/roadmap/features": [],
 };
 
@@ -108,7 +112,7 @@ const overlap = (boxes: Box[]) => {
 };
 
 describe.skipIf(!browser || !vite)("Roadmap milestone history (BOS-4925)", () => {
-  for (const width of [724, 1667, 390]) {
+  for (const width of [724, 1667, 1550, 390]) {
     it(`${width} px: history and added-since lines stay inside the card, wrap, and show the figures`, async () => {
       const page = await browser!.newPage({ viewport: { width, height: width === 724 ? 724 : 900 } });
       try {
@@ -144,7 +148,8 @@ describe.skipIf(!browser || !vite)("Roadmap milestone history (BOS-4925)", () =>
           "BOS-107 (3 points)",
           "BOS-108 (2 points)",
         ]);
-        expect(got.added[1]).toContain("No tickets added");
+        expect(got.added).toContainEqual(expect.stringContaining("No tickets added"));
+        expect(got.added).toContain("Records are incomplete. 1 ticket (3 points) added since tracking began: BOS-109 (3 points)");
         expect(got.hist.join(" ")).toContain("First target date");
         expect(got.hist.join(" ")).toContain("date moved from");
         expect(got.hist.join(" ")).toContain("when its date last changed");

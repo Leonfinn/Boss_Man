@@ -61,6 +61,22 @@ const addedLine = (extra: Partial<MilestoneHistory>) => addedSinceText(ms("m1", 
 const histOf = (extra: Partial<RoadmapMilestone> = {}, h: Partial<MilestoneHistory> = {}) => historyLines(ms("m1", "Launch", "on_track", { history: { ...history, ...h }, ...extra }));
 
 describe("milestone history on the Roadmap (BOS-4925)", () => {
+  it("shows only confirmed additions until they leave or the date changes", async () => {
+    const unknown = { ...history, dateSetAt: null, firstTargetDate: null, dateSetEstimated: false, dateChanges: [], scope: null };
+    const tickets = Array.from({ length: 8 }, (_, i) => ({ id: String(i), ref: `BOS-${i + 1}`, title: "New work", points: 1 }));
+    const joined = { ...unknown, addedSince: { partial: true as const, count: 8, points: 8, tickets } };
+    stub([ms("m1", "Launch", "on_track", { history: joined })]);
+    render(<Roadmap companies={[company]} tab="timeline" go={() => {}} />);
+    expect((await screen.findByTestId("rm-added")).textContent).toBe("Records are incomplete. 8 tickets (8 points) added since tracking began. Open this milestone to see the list.");
+    const row = screen.getByText("Launch").closest("li")!;
+    fireEvent.click(within(row).getByRole("button", { expanded: false }));
+    expect(within(row).getByTestId("rm-history").textContent).toContain("When its first target date was set is not recorded.");
+    expect(within(row).getByTestId("rm-added-all").querySelectorAll("li")).toHaveLength(8);
+    expect(addedLine({ ...unknown, addedSince: null })).toBeNull();
+    expect(addedLine({ ...unknown, scope: { kind: "date_change", at: stamp(-1), ticketCount: 8, points: 8, estimated: false },
+      addedSince: { count: 0, points: 0, tickets: [] } })).toBe(`No tickets added since its date last changed on ${s(day(-1))}`);
+  });
+
   it("shows the tickets and points added since the date was set on each open milestone, with estimated marked", async () => {
     stub([ms("m1", "Ready for anyone to install", "on_track")]);
     render(<Roadmap companies={[company]} tab="timeline" go={() => {}} />);

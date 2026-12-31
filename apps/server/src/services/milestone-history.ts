@@ -29,6 +29,8 @@ export type MilestoneChange = {
 export type MilestoneScopeAtDate = { at: string; kind: string; ticketCount: number; points: number; estimated: boolean };
 
 export type AddedSinceDateSet = {
+  /** Only confirmed joins are known because the original scope is missing. */
+  partial?: true;
   count: number;
   points: number;
   tickets: Array<{ id: string; ref: string; title: string; points: number }>;
@@ -47,7 +49,7 @@ export type MilestoneHistoryView = {
   doneEstimated: boolean;
   /** The latest scope recorded, the day its date was set or last changed. */
   scope: MilestoneScopeAtDate | null;
-  /** Tickets and points added since that scope; null when no date has been set yet. */
+  /** Without a scope, report only known additions to an already dated milestone. */
   addedSince: AddedSinceDateSet | null;
 };
 
@@ -293,10 +295,14 @@ export async function roadmapMilestoneHistory(db: Db, ms: Array<{ id: string; ta
     const latestScope = scopes.filter((s) => s.milestoneId === m.id).at(-1);
     const current = members.get(m.id) ?? [];
     let addedSince: AddedSinceDateSet | null = null;
-    if (latestScope) {
-      const before = new Set((latestScope.tickets ?? []).map((t) => t.id));
-      const added = current.filter((t) => !before.has(t.id));
+    // A dated legacy milestone may have been empty at startup. Count only
+    // confirmed joins still present, never infer an empty original scope.
+    const before = new Set(latestScope?.tickets?.map((t) => t.id));
+    const joined = new Set(mine.filter(e => e.kind === "joined" && !e.estimated).map(e => e.ticketId));
+    const added = current.filter(t => latestScope ? !before.has(t.id) : joined.has(t.id));
+    if (latestScope || (m.targetDate && added.length)) {
       addedSince = {
+        ...(!latestScope && { partial: true as const }),
         count: added.length,
         points: added.reduce((n, t) => n + milestonePoints(t.size), 0),
         tickets: added.map((t) => ({ id: t.id, ref: t.ref, title: t.title, points: milestonePoints(t.size) })),
@@ -363,14 +369,14 @@ function titleMatches(text: string, title: string, allowShort = false) {
 const isoDay = (y: number, m: number, d: number) => `${String(y).padStart(4, "0")}-${String(m + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
 
 /** Every dated day on a line, with where it starts, resolving a bare day and month against the entry's year. */
-function datesOnLine(line: string, entryAt: Date): Array<{ index: number; date: string }> {
-  const out: Array<{ index: number; date: string }> = [];
+function datesOnLine(line: string, entryAt: Date) {
+  const out: Array<{ index: number; end: number; date: string }> = [];
   for (const m of line.matchAll(/\b(\d{4})-(\d{2})-(\d{2})\b/g)) {
     const y = Number(m[1]);
     const mo = Number(m[2]) - 1;
     const d = Number(m[3]);
     const probe = new Date(Date.UTC(y, mo, d));
-    if (probe.getUTCFullYear() === y && probe.getUTCMonth() === mo && probe.getUTCDate() === d) out.push({ index: m.index ?? 0, date: isoDay(y, mo, d) });
+    if (probe.getUTCFullYear() === y && probe.getUTCMonth() === mo && probe.getUTCDate() === d) out.push({ index: m.index, end: m.index + m[0].length, date: isoDay(y, mo, d) });
   }
   const year = entryAt.getUTCFullYear();
   for (const m of line.matchAll(/\b(\d{1,2})\s+([A-Za-z]{3,9})\.?(?:\s+(\d{4}))?\b/g)) {
@@ -386,7 +392,7 @@ function datesOnLine(line: string, entryAt: Date): Array<{ index: number; date: 
     }
     const probe = new Date(Date.UTC(y, mo, d));
     if (probe.getUTCFullYear() !== y || probe.getUTCMonth() !== mo || probe.getUTCDate() !== d) continue;
-    out.push({ index: m.index ?? 0, date: isoDay(y, mo, d) });
+    out.push({ index: m.index, end: m.index + m[0].length, date: isoDay(y, mo, d) });
   }
   return out.sort((a, b) => a.index - b.index);
 }
@@ -403,14 +409,21 @@ export function targetDateFromReviewEntry(entry: { at: Date; text: string }, tit
   }
   for (const line of lines) {
     if (line.trimStart().startsWith("|") || !titleMatches(line, title)) continue;
-    const dates = datesOnLine(line, entry.at);
-    if (!dates.length) continue;
-    const movedTo = /\b(?:moved?|moves?|move)\b[^|]*?\bto\b/i.exec(line);
-    if (movedTo) {
-      const after = dates.find((d) => d.index > movedTo.index + movedTo[0].length - 3);
-      if (after) return after.date;
-    }
-    return dates[0]!.date;
+    // A rule or review can date a whole list. Require the milestone itself
+    // to label a parenthesised target or be the subject of a dated move.
+    const [first, second] = datesOnLine(line, entry.at);
+    if (!first) continue;
+    const prefix = line.slice(0, first.index);
+    const name = normaliseTitle(prefix);
+    const full = normaliseTitle(title);
+    const subject = name.startsWith(full) ? full : normaliseTitle(title.replace(/\s*\([^)]*\)\s*$/, ""));
+    if (!subject || !name.startsWith(subject)) continue;
+    // Some entries qualify the roadmap date with a different proposed date.
+    const targetEnd = /^\s*(?:\)|on the roadmap\b|,\s*(?:CEO manages|added by the CEO)\b)/i;
+    if (name === subject && /\(\s*$/.test(prefix) && targetEnd.test(line.slice(first.end))) return first.date;
+    const clause = name.slice(subject.length);
+    if (/^ (?:target(?: date)?|due|(?:was )?move[ds] to)$/.test(clause)) return first.date;
+    if (/^ (?:was )?move[ds] from$/.test(clause) && second && normaliseTitle(line.slice(first.end, second.index)) === "to") return second.date;
   }
   return null;
 }
