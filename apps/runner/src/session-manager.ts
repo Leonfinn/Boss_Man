@@ -2004,6 +2004,11 @@ export class SessionManager {
       if (cmd.model && !CLAUDE_ALIASES.has(cmd.model)) {
         // ACP refuses unlisted models; pinning the alias at launch works (spike S2).
         env.ANTHROPIC_DEFAULT_OPUS_MODEL = cmd.model;
+        // BOS-4668: Claude Code falls back to 32,000 max output tokens for models absent from its
+        // built-in list (e.g. claude-opus-5-6 on 2.1.316). Set 128000 unless a granted value is
+        // already set; Claude Code clamps lower-cap helpers (claude-haiku-4-5 -> 64000) and keeps
+        // the same autocompact threshold.
+        if (!env.CLAUDE_CODE_MAX_OUTPUT_TOKENS?.trim()) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = "128000";
       }
     }
     if (cmd.agentKind === "codex") {
