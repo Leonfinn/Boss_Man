@@ -148,7 +148,7 @@ describe("OpenCode runner handling of projectInstructions (BOS-4253)", () => {
     put(path.join(cwd, "AGENTS.md"), "Developer hand-in notes.\n");
     const bin = path.join(dir, "stand-in.mjs");
     const seen = path.join(dir, "seen.json");
-    writeFileSync(bin, `#!/usr/bin/env node\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(seen)}, process.env.OPENCODE_CONFIG_CONTENT);\n`);
+    writeFileSync(bin, `#!/usr/bin/env node\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(seen)}, JSON.stringify({ config: JSON.parse(process.env.OPENCODE_CONFIG_CONTENT), skipNotes: process.env.BOSSMAN_SKIP_PROJECT_NOTES }));\n`);
     chmodSync(bin, 0o755);
     let done!: () => void;
     const ended = new Promise<void>((r) => (done = r));
@@ -175,32 +175,37 @@ describe("OpenCode runner handling of projectInstructions (BOS-4253)", () => {
     } as never);
     await ended;
     manager.shutdown();
-    return { cwd, config: JSON.parse(readFileSync(seen, "utf8")) as { instructions?: string[] } };
+    const seenRun = JSON.parse(readFileSync(seen, "utf8")) as { config: { instructions?: string[]; plugin?: string[] }; skipNotes?: string };
+    return { cwd, ...seenRun };
   }
 
   it("omits repo AGENTS.md when projectInstructions is false, keeping owner instructions", async () => {
-    const { config } = await runOpenCode(false);
+    const { config, skipNotes } = await runOpenCode(false);
     expect(config.instructions).toEqual(["/owner/notes.md"]);
+    expect(config.plugin).toEqual([expect.stringContaining("opencode-notes-plugin.mjs")]);
+    expect(skipNotes).toBe("1");
   });
 
   it("includes repo AGENTS.md when projectInstructions is omitted or true", async () => {
     for (const flag of [undefined, true]) {
-      const { cwd, config } = await runOpenCode(flag);
-      expect(config.instructions).toEqual(["/owner/notes.md", path.join(cwd, "AGENTS.md")]);
+      const { cwd, config, skipNotes } = await runOpenCode(flag);
+      expect(config.instructions?.[0]).toBe("/owner/notes.md");
+      expect(config.instructions?.[1]).toMatch(/bossman-notes-/);
+      expect(config.instructions?.[1]).not.toBe(path.join(cwd, "AGENTS.md"));
+      expect(skipNotes).toBe("0");
     }
   });
 });
 
 describe("Codex runner handling of projectInstructions (BOS-4253)", () => {
-  it("skips AGENTS.md in codex-untrusted-hook when BOSSMAN_SKIP_PROJECT_NOTES=1 and keeps it otherwise", () => {
+  it("never injects AGENTS.md as Codex developer instructions", () => {
     const dir = mkdtempSync(path.join(root, "codex-hook-"));
     const cwd = path.join(dir, "repo");
     mkdirSync(cwd, { recursive: true });
     execFileSync("git", ["-C", cwd, "init", "-q"], { stdio: "pipe" });
     put(path.join(cwd, "AGENTS.md"), "SENTINEL_CODEX_HANDIN_4253\n");
     const probe = path.join(dir, "adapter.mjs");
-    // Mirrors codex-acp's patched sites (same shape as project-config-codex.test.ts) so the hook loads cleanly
-    // and exercises the real patched `...globalThis.__bossmanProjectNotes(projectPath, this.config)` call.
+    // Mirrors codex-acp's patched sites so the hook loads cleanly.
     writeFileSync(
       probe,
       [
@@ -227,13 +232,13 @@ describe("Codex runner handling of projectInstructions (BOS-4253)", () => {
     );
 
     const withNotes = JSON.parse(execFileSync(process.execPath, ["--import", HOOK, probe, cwd], { encoding: "utf8", env: { PATH: process.env.PATH } })) as { developer_instructions?: string };
-    expect(withNotes.developer_instructions).toContain("SENTINEL_CODEX_HANDIN_4253");
+    expect(withNotes.developer_instructions).toBeUndefined();
 
     const withoutNotes = JSON.parse(execFileSync(process.execPath, ["--import", HOOK, probe, cwd], { encoding: "utf8", env: { PATH: process.env.PATH, BOSSMAN_SKIP_PROJECT_NOTES: "1" } })) as { developer_instructions?: string };
     expect(withoutNotes.developer_instructions).toBeUndefined();
   });
 
-  it("passes BOSSMAN_SKIP_PROJECT_NOTES=1 from SessionManager only when projectInstructions is false (and clears any stray value otherwise)", async () => {
+  it("clears the obsolete Codex hook note flag for every run", async () => {
     async function runCodex(projectInstructions?: boolean) {
       const dir = mkdtempSync(path.join(root, "codex-sm-"));
       const cwd = path.join(dir, "repo");
@@ -269,7 +274,7 @@ describe("Codex runner handling of projectInstructions (BOS-4253)", () => {
       return JSON.parse(readFileSync(seen, "utf8")) as { skip: string | null };
     }
 
-    expect((await runCodex(false)).skip).toBe("1");
+    expect((await runCodex(false)).skip).toBeNull();
     expect((await runCodex(true)).skip).toBeNull();
     expect((await runCodex(undefined)).skip).toBeNull();
   });
