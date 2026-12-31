@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, usd, type BudgetRow, type Company, type FundingSharesView, type FundingSource, type FundingStatus, type TokenBreakdown as Tokens } from "../api";
 import { usePoll } from "../hooks";
-import { agyRealResetDate, breakdown, byCompanyBreakdown, compareAgyWindowKeys, fundingKindLabel, fundingTokensBreakdown, GOOGLE_NO_CREDITS, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, planShareBreakdown, priceText, providerLabel, shareLending, whoUsedItBreakdown, windowHasReset, windowLabel, WORK_KIND_ORDER, WORK_KINDS, type Breakdown, type CompanyStanding, type ShareStanding, type ShareStep, type WorkKindSpend } from "@boss-man/shared";
+import { agyRealResetDate, breakdown, byCompanyBreakdown, compareAgyWindowKeys, fundingKindLabel, fundingTokensBreakdown, GOOGLE_NO_CREDITS, GOOGLE_SIGNIN_COPY_READ, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, planShareBreakdown, priceText, providerLabel, shareLending, whoUsedItBreakdown, windowHasReset, windowLabel, WORK_KIND_ORDER, WORK_KINDS, type Breakdown, type CompanyStanding, type ShareStanding, type ShareStep, type WorkKindSpend } from "@boss-man/shared";
 import { LeftoverLine } from "../components/Breakdown";
 import { ChatgptAccount } from "../components/ChatgptAccount";
 import { ageLabel } from "../age";
@@ -926,7 +926,7 @@ export function GoogleAccount({ source, startLink = null }: { source: FundingSou
       </span>
       <Fold stateKey={fundingFoldKey(source.id, "about-signin")} label="About this sign-in" meta="why, and Google's terms" forceOpen={state !== "signed_in" || !!link}>
         <span style={{ fontSize: 12 }}>
-          Google's tool needs it on the runner. With the agent fence on (Settings → Permissions), Boss Man keeps an agent's commands and file tools away from it, though an agent that tried on purpose might still find a way. With the fence off, an agent can read it, and could use it from elsewhere. It reaches more than Gemini: Google's tool asks for access to the account's Google Cloud projects. Sign in with a Google Account you keep only for this, with no Cloud projects or billing on it.
+          Google's tool needs it on the runner. {GOOGLE_SIGNIN_COPY_READ} The agent fence is set under Settings → Permissions. The sign-in reaches more than Gemini: Google's tool asks for access to the account's Google Cloud projects. Sign in with a Google Account you keep only for this, with no Cloud projects or billing on it.
         </span>
         <span className="muted" style={{ fontSize: 12 }}>
           Agents on this subscription run through Google's own Antigravity tool on your runner, as Google's terms allow; the sign-in stays there and never reaches Boss Man's server. Use a personal Google Account (not Workspace), for your own subscription only. Google uses these conversations to improve its products unless you turn that off in Antigravity's settings (where exactly: not yet confirmed). Boss Man's own model calls stay on your other funding sources.

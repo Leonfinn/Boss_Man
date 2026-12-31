@@ -806,10 +806,14 @@ export const decisions = pgTable("decisions", {
   // The open queue is read on the dashboard, brief and ladder, and the notifications sweep scans status (BOS-407).
   // Every hot read also names the company, so the two go together (BOS-546); status alone still serves the sweeps that cross companies.
   // BOS-4264: a finished ticket's report reads the owner's newest answer on it, scoped to the company and ordered by time.
+  // BOS-4262: shared-gate-fault lookups, probes and own-refusal updates scan only these rows instead of all historical decisions.
   (t) => [
     index("decisions_status").on(t.status),
     index("decisions_company_status").on(t.companyId, t.status),
     index("decisions_company_answered_at").on(t.companyId, t.answeredAt).where(sql`${t.status} = 'answered'`),
+    index("decisions_shared_gate_fault")
+      .on(t.companyId, t.createdAt)
+      .where(sql`(${t.context}->>'decisionsKind') in ('alert:fault', 'alert:fault_owner') and ${t.context}->'fault'->>'kind' = 'shared-gate-fault'`),
   ],
 );
 
@@ -1640,6 +1644,8 @@ export const reviewRequests = pgTable(
     head: text("head"),
     /** The branch head this reviewer's last `review diff` served (BOS-1567). Submit refuses an approval if the branch moved since, so the stamped head is one the reviewer read. Null: no diff read yet, or rows from before. */
     readHead: text("read_head"),
+    /** BOS-4661: hand-written files the reviewer's last `review diff` showed were cut or left out. Null: no diff read recorded, or a row from before this column. */
+    readOmitted: jsonb("read_omitted").$type<string[]>(),
     createdAt: createdAt(),
     decidedAt: timestamp("decided_at", { withTimezone: true }),
   },

@@ -270,6 +270,18 @@ export async function leftLineSince(db: Db, ticketId: string, since: Date): Prom
   return !!row;
 }
 
+/** BOS-4262: when the ticket entered the merge queue: its first "attempt" row since it last left. */
+export async function queueEnteredAt(db: Db, ticketId: string): Promise<Date | null> {
+  const rows = await db
+    .select({ at: activity.at, event: sql<string>`${activity.detail}->>'event'` })
+    .from(activity)
+    .where(and(eq(activity.ticketId, ticketId), eq(activity.kind, MERGE_LINE_KIND), inArray(sql`${activity.detail}->>'event'`, ["attempt", "left"])))
+    .orderBy(activity.at);
+  let entered: Date | null = null;
+  for (const r of rows) entered = r.event === "left" ? null : (entered ?? r.at);
+  return entered;
+}
+
 /** The rows that start a pass through the line (an approval, a merge attempt) or end it unmerged. */
 const PASS_EDGES = ["approved", "attempt", "left"];
 

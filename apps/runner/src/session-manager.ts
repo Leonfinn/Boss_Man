@@ -17,7 +17,7 @@ import { CLAUDE_API_KEY_LOGINS, codexShellPolicy, CommandEnvError, leaveToolLogi
 import { ClaudeAuthTamperError, parseClaudeModelConfig, planClaudeAuth, prepareClaudeRelayLaunchEnv, startClaudeAuthRelay, type ClaudeAuthPlan, type ClaudeAuthSession, type ClaudeAuthSettings } from "./claude-auth.js";
 import { gatedAgyCommand, gateSkips, writeAgyCommandFence } from "./agy-command-fence.js";
 import { agyPermissionGuard } from "./agy-permission-guard.js";
-import { CLAUDE_MD_EXCLUDES, opencodeAddOnRefusal, unloadedSettingsNote, withProjectInstructions } from "./project-config.js";
+import { CLAUDE_MD_EXCLUDES, opencodeAddOnRefusal, opencodeSkippedNotes, prepareOpencodeInstructions, readCodexProjectNotes, skippedNotesNote, unloadedSettingsNote } from "./project-config.js";
 import { refreshSyntheticModels, syntheticModelsRead, type SyntheticModelConfig } from "./synthetic-models.js";
 import { harnessDepthOf, newRunMark, RUN_MARK_ENV, stopRun, type RunRoot } from "./run-procs.js";
 import { prepareOpencodeConfigHome } from "./opencode-config-home.js";
@@ -1085,15 +1085,15 @@ export class SessionManager {
    * so the server can start a recovery run (R42). Call once, before handling commands.
    */
   recoverInterrupted() {
-    // A crash can leave a run's token file behind (BOS-553). Only folders older than 10 minutes go:
-    // the file is deleted seconds after the session opens, and another process sharing this tmp
-    // folder (parallel test files) may own a younger one that is still being read.
+    // A crash can leave a run's token file (BOS-553) or copied project notes (BOS-4716) behind. Only folders older
+    // than 10 minutes go: they are deleted once no longer needed, and another process sharing this tmp folder
+    // (parallel test files) may own a younger one that is still being read.
     try {
       for (const name of readdirSync(tmpdir())) {
-        if (!name.startsWith("bossman-mcp-")) continue;
+        if (!name.startsWith("bossman-mcp-") && !name.startsWith("bossman-notes-")) continue;
         const dir = path.join(tmpdir(), name);
         try {
-          if (Date.now() - statSync(dir).mtimeMs < 600_000) continue;
+          if (Date.now() - lstatSync(dir).mtimeMs < 600_000) continue;
         } catch {
           continue;
         }
@@ -1596,8 +1596,8 @@ export class SessionManager {
         const work = command.range === "last_turn"
           ? ws.lastTurnDiff(spec)
           : command.baseRef
-            ? (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({})).then((secrets) => ws.diff(spec, undefined, command.baseRef, secrets, pin))
-            : ws.diff(spec, undefined, undefined, {}, pin);
+            ? (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({})).then((secrets) => ws.diff(spec, undefined, command.baseRef, secrets, command.path, pin))
+            : ws.diff(spec, undefined, undefined, {}, command.path, pin);
         work.then(
           (data) => reply(command.requestId, { ok: true, data }),
           (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err) }),
@@ -2435,9 +2435,27 @@ export class SessionManager {
     // BOS-4549: the folder with the run's own `bash`, which agy starts its commands with (agy-command-fence.ts).
     let agyCommands = "";
     let agyGrant: { readWrite: string[]; readOnly: string[] } | undefined;
+    // BOS-4716: OpenCode's runner-owned copy of verified project notes (removed when the run ends), already-reported
+    // skipped notes (so mid-run plugin notices don't repeat start-up ones), and Codex's user-level notes text.
+    let notesDir: string | null = null;
+    const reportedSkippedNotes = new Set<string>();
+    let codexNotes: string | null = null;
     let launchArgs = adapterArgs(cmd.agentKind);
     const dropAgy = () => {
       for (const d of [agyDir, agyCommands]) if (d) rmSync(d, { recursive: true, force: true });
+    };
+    const dropNotes = () => notesDir && rmSync(notesDir, { recursive: true, force: true });
+    const emitSkippedNotes = (items: Array<{ file: string; reason: "outside" | "git" }>) => {
+      const fresh = items.filter((item) => {
+        const key = `${item.reason}:${item.file}`;
+        if (reportedSkippedNotes.has(key)) return false;
+        reportedSkippedNotes.add(key);
+        return true;
+      });
+      const skipped = skippedNotesNote(fresh);
+      if (!skipped) return;
+      emit({ type: "run.update", runId: cmd.runId, update: { kind: "project_notes", text: skipped } });
+      emit({ type: "runner.log", level: "warn", message: `Run ${cmd.runId}: ${skipped}` });
     };
     try {
       mkdirSync(cmd.cwd, { recursive: true });
@@ -2449,6 +2467,7 @@ export class SessionManager {
         const blocked = await agy.blocked(AGY_RUN_STOPPED);
         if (this.cancelledEarly.delete(cmd.runId)) {
           dropSkills();
+          dropNotes();
           emit({ type: "run.ended", runId: cmd.runId, stopReason: "cancelled", error: null });
           return;
         }
@@ -2475,23 +2494,25 @@ export class SessionManager {
     } catch (err) {
       dropSkills();
       dropAgy();
+      dropNotes();
       emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: String((err as Error)?.message ?? err) });
       return;
     }
     // The fence (BOS-321): asked for per run. Only a board-tools-only run reaches here on a runner that can't fence
     // (any other was refused at the start, BOS-373); it runs unfenced and says so.
     let launch = { bin, args: launchArgs };
+    let outer: FenceRules | null = null;
     let fenced: boolean | undefined;
     let runTmp: string | null = null;
     let homePrep: Pick<PrepareHomeOp, "home" | "dirs" | "closeOpencodeConfig" | "memoryLink"> | null = null;
     const dropTmp = () => {
       dropAgy();
+      dropNotes();
       if (!runTmp) return;
       rmSync(runTmp, { recursive: true, force: true });
       this.liveTmpNames.delete(path.basename(runTmp));
     };
     try {
-      let outer: FenceRules | null = null;
       if (cmd.fence) {
         fenced = false;
         if (!this.willFence(cmd)) {
@@ -2548,7 +2569,7 @@ export class SessionManager {
           this.closeOpencodeConfigHome(xdg);
         } catch (err) {
           dropSkills();
-          dropAgy();
+          dropTmp();
           emit({ type: "run.ended", runId: cmd.runId, stopReason: null, error: String((err as Error)?.message ?? err).slice(0, 500) });
           return;
         }
@@ -2660,17 +2681,31 @@ export class SessionManager {
     // After the reset, so it judges the project's own reviewed files: an add-on an earlier run planted is gone by now, and
     // would otherwise stop every later run of this ticket until somebody deleted it by hand.
     try {
-      // BOS-4629: OpenCode runs a project's add-ons whatever its settings say, so such a run doesn't start.
+      // BOS-4629 & BOS-4716: OpenCode runs a project's add-ons whatever its settings say, so such a run doesn't start;
+      // accepted project notes are copied once into a runner-owned read-only folder so links cannot be swapped after check.
       if (cmd.agentKind === "opencode") {
         const refusal = opencodeAddOnRefusal(cmd.cwd);
         if (refusal) throw new Error(refusal);
-        // BOS-4253: non-code roles and review wakes skip the repository's developer hand-in / instruction files.
-        if (cmd.projectInstructions !== false) env.OPENCODE_CONFIG_CONTENT = withProjectInstructions(env.OPENCODE_CONFIG_CONTENT!, cmd.cwd);
+        // The guard must also run on review wakes and non-code roles: OpenCode can load subfolder notes on `read`.
+        const includeProjectNotes = cmd.projectInstructions !== false;
+        const prepared = prepareOpencodeInstructions(env.OPENCODE_CONFIG_CONTENT!, cmd.cwd, includeProjectNotes);
+        env.OPENCODE_CONFIG_CONTENT = prepared.settings;
+        env.BOSSMAN_SKIP_PROJECT_NOTES = includeProjectNotes ? "0" : "1";
+        notesDir = prepared.notesDir;
+        if (fenced && outer && notesDir) {
+          outer = { ...outer, ro: [...outer.ro, path.resolve(notesDir)] };
+          launch = fencedCommand(outer, bin, launchArgs);
+        }
+        emitSkippedNotes(prepared.skipped);
       }
-      // BOS-4253: tell the Codex untrusted hook whether to skip injecting AGENTS.md project notes for this run.
       if (cmd.agentKind === "codex") {
-        if (cmd.projectInstructions === false) env.BOSSMAN_SKIP_PROJECT_NOTES = "1";
-        else delete env.BOSSMAN_SKIP_PROJECT_NOTES;
+        // The hook never injects notes as developer instructions. Give verified notes only to developer runs.
+        if (cmd.projectInstructions !== false) {
+          const loaded = readCodexProjectNotes(cmd.cwd);
+          codexNotes = loaded.text;
+          emitSkippedNotes(loaded.skipped);
+        }
+        delete env.BOSSMAN_SKIP_PROJECT_NOTES;
       }
       if (cmd.agentKind === "codex" || cmd.agentKind === "opencode") {
         const note = unloadedSettingsNote(cmd.agentKind, cmd.cwd);
@@ -2770,6 +2805,7 @@ export class SessionManager {
     const child = spawn(noCore.bin, noCore.args, { env, cwd: cmd.cwd, stdio: ["pipe", "pipe", "pipe"], detached: true });
     let stderr = "";
     let gateText = "";
+    let opencodeNoteText = "";
     const readOomRefusal = oomRefusalReader();
     child.stderr?.on("data", (d) => {
       const { rest, refused } = readOomRefusal(String(d));
@@ -2779,6 +2815,17 @@ export class SessionManager {
         this.opts.log?.("agent runs can't be given the first place for the kernel's out-of-memory stop: this host refuses the write to /proc/self/oom_score_adj; the per-agent memory ceiling still applies");
       }
       stderr = hideRunTokens(stderr + rest, env).slice(-4000);
+      if (cmd.agentKind === "opencode") {
+        // BOS-4716: skipped subfolder notes caught dynamically by opencode-notes-plugin.mjs (including links made mid-run).
+        opencodeNoteText += rest;
+        const cut = opencodeNoteText.lastIndexOf("\n");
+        if (cut >= 0) {
+          emitSkippedNotes(opencodeSkippedNotes(opencodeNoteText.slice(0, cut)));
+          opencodeNoteText = opencodeNoteText.slice(cut + 1).slice(-500);
+        } else {
+          opencodeNoteText = opencodeNoteText.slice(-500);
+        }
+      }
       if (!agyDir) return;
       // BOS-4549: what the start gate kept agy from starting, so an owner whose project has hooks or tool servers of its own can see why they don't run.
       gateText += rest;
@@ -3546,7 +3593,19 @@ export class SessionManager {
       lastCodexInfoError = null;
       promptSent = true;
       turnOpen = true;
-      let result = await agent.request(methods.agent.session.prompt, { sessionId: session.sessionId, prompt: [{ type: "text", text: settingsNote ? `${first}\n\n${settingsNote.agent}` : first }] });
+      const firstPrompt = settingsNote ? `${first}\n\n${settingsNote.agent}` : first;
+      // BOS-4716: Codex gets verified project notes at user level in their own content block ahead of Boss Man's prompt,
+      // never as developer instructions, bounded by a per-run random marker so project text cannot forge the end of the notes.
+      let result = await agent.request(methods.agent.session.prompt, {
+        sessionId: session.sessionId,
+        prompt:
+          !session.resumed && cmd.agentKind === "codex" && codexNotes
+            ? [
+                { type: "text", text: codexNotes },
+                { type: "text", text: firstPrompt },
+              ]
+            : [{ type: "text", text: firstPrompt }],
+      });
       turnEnded();
       await countTokens(result);
       await checkpoint("after a turn");

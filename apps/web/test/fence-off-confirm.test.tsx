@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CHATGPT_FENCE_OFF_WARNING, FENCE_OFF_CONSEQUENCE } from "@boss-man/shared";
+import { CHATGPT_FENCE_OFF_WARNING, FENCE_OFF_CONSEQUENCE, FENCE_OFF_ISOLATION } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { FenceSetting } from "../src/pages/Settings";
 
@@ -41,6 +41,8 @@ describe("Agent fence in Settings", () => {
     // BOS-4885: turning it off costs the owner the ChatGPT sign-in, so it is said before, not found out after.
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining(CHATGPT_FENCE_OFF_WARNING));
     expect(FENCE_OFF_CONSEQUENCE).toContain("agents can read the runner's key and this company's git login");
+    expect(FENCE_OFF_CONSEQUENCE).toContain("other agents' keys");
+    expect(FENCE_OFF_ISOLATION).toContain("another run's memory");
     await new Promise((r) => setTimeout(r, 20));
     expect(patches(calls)).toHaveLength(0);
   });
@@ -90,5 +92,6 @@ describe("Agent fence in Settings", () => {
     cleanup();
     render(<FenceSetting company={company({ fenceMode: "off", fenceModeChosenAt: "2026-11-09T10:00:00Z" })} onChanged={() => {}} />);
     expect(await screen.findByText(`You chose Off. ${FENCE_OFF_CONSEQUENCE}`)).toBeTruthy();
+    expect(screen.getByText(FENCE_OFF_ISOLATION)).toBeTruthy();
   });
 });

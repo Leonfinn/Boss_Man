@@ -30,6 +30,8 @@ import { reviewTicketWriteRefusal } from "./skill-proposals.js";
 import { addTicketDependency, checkWaitsOnBuildMerge, doneLinkRefusal, LINK_ORIGIN_MANUAL, linkFinished, openBlockers, remergingBlockers, UNTIL_REASON_MAX, WorkError, type OpenBlocker } from "./ticket-links.js";
 import { moveTicket, staleVersionMessage } from "./ticket-moves.js";
 import { heldTicketIds, holdView, type HoldView } from "./review-holds.js";
+import { heldBeforeReviewLine } from "./overlap-hold.js";
+import type { TrialRunners } from "./trial-clash.js";
 import { activeDeferredFor } from "./ci-preflight.js";
 import { fixesLiveProblem } from "./decisions.js";
 import { keptMarkColumns } from "./kept-mark.js";
@@ -234,6 +236,8 @@ export type WorkHooks = {
   runningMerges?: () => Array<{ ticketId: string; phase?: MergePhase }>;
   /** BOS-3264: a project was added to a company, so a starter regular job that was waiting for a project can be created. A failure here never undoes the project. */
   onProject?: (companyId: string) => Promise<unknown>;
+  /** BOS-4743: a held ticket was marked urgent or as a live fix: re-check its same-files hold now. */
+  reconsiderPriorityHold?: (ticketId: string, trial?: TrialRunners) => Promise<unknown>;
   now?: () => Date;
 };
 
@@ -912,7 +916,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       return true;
     },
 
-    async updateTicket(ticketId: string, patch: TicketPatch, opts: { holdAssignWake?: boolean; deferDependents?: boolean } = {}) {
+    async updateTicket(ticketId: string, patch: TicketPatch, opts: { holdAssignWake?: boolean; deferDependents?: boolean; priorityTrial?: TrialRunners } = {}) {
       const [t] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
       if (!t) throw new WorkError(404, "No such ticket.");
       const expected = patch.expectedVersion;
@@ -1055,6 +1059,10 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           await clearCeoCheckWatch(db, updated.id, "fixesLive");
         }
       }
+      // BOS-4743: marking a held ticket urgent or as a live fix re-checks its same-files hold at once (a fresh trial
+      // merge in overlapHold), so an ordinary ticket ahead waits for it instead of the fix staying held until reviews open.
+      const markedPriority = patch.urgent === true || (patch.fixesLive !== undefined && !!updated!.fixesLive?.trim());
+      if (markedPriority && updated!.systemState === "review" && updated!.reviewHeldAt) await hooks.reconsiderPriorityHold?.(updated!.id, opts.priorityTrial).catch(() => undefined);
       if (dest) {
         const [from] = await db.select({ name: projects.name }).from(projects).where(eq(projects.id, t.projectId));
         for (const k of kids) {

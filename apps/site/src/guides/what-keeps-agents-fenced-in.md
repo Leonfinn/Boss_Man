@@ -52,7 +52,7 @@ Open **Settings → Permissions** and find **Agent fence**. A line says how well
 - "This host fences agents partly", with what is not covered.
 - "The agent fence isn't working on this machine": see [If a lock can't be proven](#if-a-lock-can-t-be-proven) below.
 
-The **Fence** setting below it starts on **Watch** for a new company: agents run inside the fence, and every refusal is logged. **Off** runs agents without the fence, and then they can read the runner's key and your company's git login. If you signed in with ChatGPT, the runner removes that sign-in before anything works outside the fence, so you are signed out. A stricter **Enforce** setting is listed but not available yet.
+The **Fence** setting below it starts on **Watch** for a new company: agents run inside the fence, and every refusal is logged. **Off** runs agents without the fence. {{fenceOffConsequence}} {{fenceOffIsolation}} If you signed in with ChatGPT, the runner removes that sign-in before anything works outside the fence, so you are signed out. A stricter **Enforce** setting is listed but not available yet.
 
 ## The network guard: agents stay off your home network
 
@@ -82,6 +82,17 @@ Two gaps are known. A port that your machine publishes on its own public address
 
 Sometimes agents need a service at home, such as a design tool. Boss Man opens each project's git host and each tool server by itself. For another service at home, such as a NAS or Home Assistant, open Settings → Server and runner → This server → Network guard → Extra addresses for a company, pick the company, type the address and port (for example `192.168.1.20:9001`) and click Add address. It opens for that company only, takes about 15 seconds and needs no file edit or runner rebuild. If every company needs the same address, add it to `BOSSMAN_NETGUARD_ALLOW` in your `.env` file instead, for example `BOSSMAN_NETGUARD_ALLOW="192.168.1.20:9001"`. The full steps are in [`docs/27-netguard.md`](@repo/blob/main/docs/27-netguard.md).
 
+{{addressOpenAllows}} {{addressSshAllows}} {{addressWhileGuardOpen}} {{addressGuardUnproven}}
+
+Under **Settings → Secrets**, the line under each key says who can use it:
+
+- **Most keys** go to the agents they are granted to. {{keyAccessLine}}
+- **Git, code-host and package logins.** {{keyRunnerOnlyLine}}
+- **The GitHub watcher token.** {{keyServerOnlyLine}}
+- **A tool server's login.** {{keyToolServerLine}}
+
+The agents' built-in rules say: {{noRouteToHost}} {{askForAddress}}
+
 ## If a lock can't be proven
 
 The runner tests both locks each time it starts. If either one can't be proven on your machine, Boss Man holds agent work: no task starts. Chat with the CEO still works, because there the CEO is limited to Boss Man's own tools. If the fence is the missing lock, your next chat also signs you out of ChatGPT, if you signed in with it.
@@ -89,7 +100,7 @@ The runner tests both locks each time it starts. If either one can't be proven o
 A card on **Decisions** asks what to do:
 
 - **Keep agents stopped** (recommended): no task starts. For the fence, choose this if you will update this machine's system or move Boss Man to another machine, then restart the runner so it checks the fence again. For the network guard, Boss Man keeps checking it by itself.
-- **Run agents without the fence**, or **Run agents without the network guard**: tasks can start, without that lock.
+- **Run agents without the fence**, or **Run agents without the network guard**: tasks can start, without that lock. {{guardOffLine}}
 
 After you choose, **Settings → Server and runner → Runner** still shows what you chose and has a button to change it: **Run agents without the fence** or **Run agents without the network guard** to start tasks, or **Stop agents** to stop new ones. Tasks already running carry on until they finish.
 

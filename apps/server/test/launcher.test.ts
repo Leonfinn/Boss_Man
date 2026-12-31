@@ -260,6 +260,24 @@ describe("runners through the launcher (R55)", () => {
     expect(status.netguardAllow?.entries).toHaveLength(2);
   });
 
+  it("names in the network guard report only the company whose own runner has no proven guard (BOS-4438)", async () => {
+    const c = (ctx = await setup());
+    const make = async (name: string) => {
+      const { company } = (await c.req("POST", "/api/companies", { name })).json() as { company: { id: string } };
+      const reg = (await c.req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
+      return { companyId: company.id, runnerId: reg.runnerId };
+    };
+    const guarded = await make("App Co");
+    const open = await make("Shop Co");
+    const unavailable = async () => ((await c.req("GET", "/api/netguard-allow")).json() as { report: { guardUnavailable: string[] } }).report.guardUnavailable;
+    const report = (runnerId: string, guard: { state: "on" | "absent"; reason: string }) =>
+      c.runners.recordSandbox(runnerId, { landlockAbi: 6, errno: null, level: "full", missing: [], userns: false, probe: true, guard: { ...guard, errno: null, ms: 3 } }, new Date());
+    expect(await unavailable()).toEqual([]);
+    await report(guarded.runnerId, { state: "on", reason: "The test connection was refused" });
+    await report(open.runnerId, { state: "absent", reason: "The test connection to your router went through" });
+    expect(await unavailable()).toEqual([open.companyId]);
+  });
+
   it("lets the runner reach the company's own git host only, and follows a changed repo address", async () => {
     const c = (ctx = await setup());
     const { company } = (await c.req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string } };

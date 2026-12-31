@@ -12,6 +12,7 @@ import { RUNNER_FEATURES } from "../src/protocol.js";
 // BOS-4886 adds "chatgpt-plan-auth" (28): the runner can run Codex on the ChatGPT plan's 1-hour access token.
 // BOS-4700 adds "verify-commit" (29): the runner runs workspace.verify in a fresh clone of its commit.
 // BOS-5077 adds "claude-pack-watch" (30): the runner notices Claude Code becoming ready and clears the hold.
+// BOS-4661 adds "diff-path" (31): workspace.diff can return one file's diff.
 const KNOWN_FEATURES = [
   "review-copy",
   "addons",
@@ -35,6 +36,7 @@ const KNOWN_FEATURES = [
   "branch-head",
   "branch-state",
   "migration-adopt",
+  "diff-path",
   "antigravity",
   "trial-merge",
   "opencode-store-usage",
@@ -46,7 +48,7 @@ const KNOWN_FEATURES = [
 ] as const;
 
 describe("RUNNER_FEATURES", () => {
-  it("lists exactly the 30 capability names the server and runner agree on", () => {
+  it("lists exactly the 31 capability names the server and runner agree on", () => {
     expect(RUNNER_FEATURES).toEqual([...KNOWN_FEATURES]);
   });
 

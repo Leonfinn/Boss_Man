@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, s
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { ownerApprovedFiles, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS } from "@boss-man/shared";
+import { ownerApprovedFiles, parseDiffSections, RELEASED_SCRATCH_KEEP_MS, SCRATCH_KEEP_MS } from "@boss-man/shared";
 import { retryRemoveFolder } from "../src/retry-remove-folder.js";
 import { SessionManager } from "../src/session-manager.js";
 import { branchFor, gitAuthEnv, isClone, safeGitEnv, Workspaces } from "../src/workspace.js";
@@ -257,6 +257,132 @@ describe("git workspaces (R38)", () => {
     expect((await ws.diff(spec)).uncommitted).toEqual({ files: ["README.md", "notes/plan.txt", "src.ts"] });
   });
 
+  // BOS-4661: a huge generated snapshot must not push hand-written source out of the 512 KiB diff.
+  it("puts hand-written files before generated ones, caps a big snapshot, and diffs one file by path", async () => {
+    const r = remote();
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
+    const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" };
+    const w = await ws.ensure(spec);
+    const snapshot = "apps/server/drizzle/meta/0256_snapshot.json";
+    const source = "apps/server/src/feature.ts";
+    mkdirSync(path.join(w.path, "apps/server/drizzle/meta"), { recursive: true });
+    mkdirSync(path.join(w.path, "apps/server/src"), { recursive: true });
+    const bigLine = '  "table": ' + '"x"'.padEnd(200, "x") + ",";
+    writeFileSync(path.join(w.path, snapshot), `{\n${Array.from({ length: 4000 }, () => bigLine).join("\n")}\n}\n`);
+    const sourceText = "export const feature = 1;\nexport const other = 2;\n";
+    writeFileSync(path.join(w.path, source), sourceText);
+    git(w.path, "add", ".");
+    git(w.path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "Add snapshot and source");
+
+    const d = await ws.diff(spec);
+    // The snapshot alone is over the old 512 KiB limit; the source still comes first and whole.
+    expect(Buffer.byteLength(sourceText)).toBeLessThan(512 * 1024);
+    expect(d.truncated).toBe(true);
+    expect(d.files.map((f) => f.path)).toEqual(expect.arrayContaining([snapshot, source]));
+    // Check real sections rather than substrings: the runner trims git's output, so a naive join can glue the
+    // moved snapshot's header onto the last source line and make the source look cut.
+    const sections = parseDiffSections(d.diff);
+    expect(sections.map((s) => s.path)).toEqual([source, snapshot]);
+    expect(sections[0]!.text).toContain("+export const feature = 1;");
+    expect(sections[0]!.text).toContain("+export const other = 2;");
+    expect(sections[0]!.text.endsWith("\n")).toBe(true);
+    expect(sections[1]!.text).toContain("[diff cut by the runner");
+    expect(sections[1]!.text).toContain(`${snapshot} is a generated file, so only the first`);
+    expect(sections[1]!.text).not.toContain("tickets file");
+    expect(sections[1]!.text).not.toContain("review copy");
+    expect(d.cutFiles).toEqual([{ path: snapshot, reason: "generated" }]);
+
+    // Asking for one file by path returns just that file's changes, full.
+    const one = await ws.diff(spec, undefined, undefined, {}, source);
+    expect(one.truncated).toBe(false);
+    expect(one.diff).toContain("+export const feature = 1;");
+    expect(one.diff).not.toContain(snapshot);
+    const capped = await ws.diff(spec, undefined, undefined, {}, snapshot);
+    expect(capped.truncated).toBe(true);
+    expect(capped.cutFiles).toEqual([{ path: snapshot, reason: "generated" }]);
+    expect(capped.diff).toContain("[diff cut by the runner");
+  });
+
+  // BOS-4661: asking for one generated file by path uses the overall diff limit, not the 16 KiB generated cap.
+  it("returns a large generated lockfile in full when asked for by path", async () => {
+    const r = remote();
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
+    const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" };
+    const w = await ws.ensure(spec);
+    const lock = "pnpm-lock.yaml";
+    const rows = Array.from({ length: 1200 }, (_, i) => `  "dep-${i}": "${"x".repeat(40)}"`);
+    writeFileSync(path.join(w.path, lock), `lockfileVersion: 9\n${rows.join("\n")}\n`);
+    git(w.path, "add", ".");
+    git(w.path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "Change lockfile");
+
+    const d = await ws.diff(spec);
+    expect(d.cutFiles).toEqual([{ path: lock, reason: "generated" }]);
+    expect(d.diff).toContain("[diff cut by the runner");
+    expect(d.diff).not.toContain("dep-1199");
+
+    const one = await ws.diff(spec, undefined, undefined, {}, lock);
+    expect(one.truncated).toBe(false);
+    expect(one.diff).toContain("dep-1199");
+    expect(one.diff).not.toContain("[diff cut by the runner");
+  });
+
+  // BOS-4661: the file list uses --no-renames, so the patch must too; otherwise a rename beside a capped snapshot
+  // lists the old path with no section and the reviewer/approval check calls it a hand-written file that was left out.
+  it("BOS-4661: a rename beside a capped snapshot gives both paths their own sections", async () => {
+    const r = remote();
+    mkdirSync(path.join(r.dir, "apps/server/src"), { recursive: true });
+    writeFileSync(path.join(r.dir, "apps/server/src/old.ts"), "export const old = 1;\nexport const gone = 2;\n");
+    git(r.dir, "add", "apps/server/src/old.ts");
+    git(r.dir, "commit", "-qm", "Add old source");
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
+    const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" };
+    const w = await ws.ensure(spec);
+    const snapshot = "apps/server/drizzle/meta/0256_snapshot.json";
+    mkdirSync(path.join(w.path, "apps/server/drizzle/meta"), { recursive: true });
+    writeFileSync(path.join(w.path, snapshot), `{\n${Array.from({ length: 1200 }, (_, i) => `  "row ${i}": "${"x".repeat(40)}",`).join("\n")}\n}\n`);
+    git(w.path, "mv", "apps/server/src/old.ts", "apps/server/src/new.ts");
+    git(w.path, "add", ".");
+    git(w.path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "Rename and add snapshot");
+
+    const d = await ws.diff(spec, undefined, "main");
+    expect(d.files.map((f) => f.path).sort()).toEqual([snapshot, "apps/server/src/new.ts", "apps/server/src/old.ts"].sort());
+    const sections = parseDiffSections(d.diff);
+    expect(sections.map((s) => s.path)).toEqual(expect.arrayContaining(["apps/server/src/old.ts", "apps/server/src/new.ts", snapshot]));
+    expect(sections.find((s) => s.path === "apps/server/src/old.ts")!.text).toContain("-export const old = 1;");
+    expect(sections.find((s) => s.path === "apps/server/src/new.ts")!.text).toContain("+export const old = 1;");
+    expect(d.cutFiles).toEqual([{ path: snapshot, reason: "generated" }]);
+  });
+
+  // BOS-4661: git quotes non-ASCII paths in diff headers unless core.quotepath is off. A quoted header the splitter
+  // doesn't recognise makes the first changed file vanish silently (and path reads fail).
+  it("BOS-4661: a non-ASCII path keeps its section first and after a capped snapshot, and can be fetched by path", async () => {
+    const r = remote();
+    const ws = new Workspaces(mkdtempSync(path.join(tmpdir(), "bm-ws-root-")));
+    const spec = { projectId: ids.project, ticketId: ids.a, repoUrl: r.dir, baseRef: "main" };
+    const w = await ws.ensure(spec);
+    const accented = "apps/café.ts";
+    const snapshot = "apps/server/drizzle/meta/0256_snapshot.json";
+    mkdirSync(path.join(w.path, "apps/server/drizzle/meta"), { recursive: true });
+    writeFileSync(path.join(w.path, accented), "export const c = 1;\nexport const tail = 2;\n");
+    writeFileSync(path.join(w.path, "apps/z.ts"), "export const z = 1;\n");
+    writeFileSync(path.join(w.path, snapshot), `{\n${Array.from({ length: 1200 }, (_, i) => `  "row ${i}": "${"x".repeat(40)}",`).join("\n")}\n}\n`);
+    git(w.path, "add", ".");
+    git(w.path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "Add accented source and snapshot");
+
+    const d = await ws.diff(spec);
+    const sections = parseDiffSections(d.diff);
+    expect(sections.map((s) => s.path)).toEqual([accented, "apps/z.ts", snapshot]);
+    const acc = sections.find((s) => s.path === accented)!;
+    expect(acc.text).toContain("+export const c = 1;");
+    expect(acc.text).toContain("+export const tail = 2;");
+    expect(sections.find((s) => s.path === snapshot)!.text).toContain("[diff cut by the runner");
+    expect(d.cutFiles).toEqual([{ path: snapshot, reason: "generated" }]);
+
+    const one = await ws.diff(spec, undefined, undefined, {}, accented);
+    expect(one.diff).toContain("+export const c = 1;");
+    expect(one.diff).toContain("+export const tail = 2;");
+  });
+
   // BOS-1647: a push that landed but was never recorded shows in the diff as `mergedInto`, with the commit that brought the head in.
   it("says which commit on main brought the ticket's head in, and nothing for a branch not on main (BOS-1647)", async () => {
     const r = remote();
@@ -484,7 +610,7 @@ describe("git workspaces (R38)", () => {
     const stale = await ws.diff(spec, undefined, "no-such-branch");
     expect(stale.baseCommit).not.toBe(page1.baseCommit);
     expect(stale.staleBase).toBeTruthy();
-    const pinned = await ws.diff(spec, undefined, "no-such-branch", {}, pin);
+    const pinned = await ws.diff(spec, undefined, "no-such-branch", {}, undefined, pin);
     expect(pinned.baseCommit).toBe(page1.baseCommit);
     expect(pinned.head).toBe(page1.head);
     expect(pinned.files.map((f) => f.path)).toEqual(["ticket.txt"]);
@@ -494,13 +620,13 @@ describe("git workspaces (R38)", () => {
     writeFileSync(path.join(w.path, "later.txt"), "later\n");
     git(w.path, "add", "later.txt");
     git(w.path, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "Later work");
-    const moved = await ws.diff(spec, undefined, "main", {}, pin).then(() => null, (e: Error) => e);
+    const moved = await ws.diff(spec, undefined, "main", {}, undefined, pin).then(() => null, (e: Error) => e);
     expect(moved?.message).toMatch(/branch moved since the first page/);
     expect(moved?.message).toMatch(/no offset and no path/);
     expect(moved?.message).toMatch(/start again from the first page/);
 
     // A base commit that can no longer be read is refused the same way.
-    const gone = await ws.diff(spec, undefined, "main", {}, { baseCommit: "0".repeat(40), head: git(w.path, "rev-parse", "HEAD") }).then(() => null, (e: Error) => e);
+    const gone = await ws.diff(spec, undefined, "main", {}, undefined, { baseCommit: "0".repeat(40), head: git(w.path, "rev-parse", "HEAD") }).then(() => null, (e: Error) => e);
     expect(gone?.message).toMatch(/base commit of this diff/);
     expect(gone?.message).toMatch(/no offset and no path/);
     expect(gone?.message).toMatch(/start again from the first page/);

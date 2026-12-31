@@ -25,6 +25,7 @@ export const LEFT_OUT_SETTING_KEYS: Record<string, string> = {
   models: "the model lists a runner observed belong to that server's runner",
   wake_model: "a cheaper model per wake kind names the funding sources and models this server offers, so the choice is remade here in Settings (BOS-3726)",
   "team-scope": "notes queued for the CEO's next run on this server",
+  skills_attention: "Boss Man's bookkeeping for the one skills-attention ticket on this server: the ticket id and the last seen upstream answers; a new server opens its own ticket (BOS-3614)",
   "watchdog-trip": "an alert marker",
   account: "an alert marker per funding source",
   "quota-held": "an alert marker per funding source",

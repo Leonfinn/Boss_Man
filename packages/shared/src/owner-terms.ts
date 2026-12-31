@@ -306,6 +306,14 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     pattern: /\bmerges restarted\b/i,
   },
   {
+    // BOS-4438: the line under a key on Settings → Secrets names the fence, away from the screen that sets it.
+    id: "agent-fence",
+    term: "Agent fence",
+    meaning: "A limit on what an agent's commands can touch, on machines that support it: the agent's own folders, away from other tasks, other agents and the runner's keys. It is set under Settings → Permissions.",
+    pattern: /\bagent fence\b/i,
+    glossary: { guide: "What keeps agents fenced in", path: "/guides/what-keeps-agents-fenced-in#the-agent-fence-each-agent-keeps-to-its-own-folders" },
+  },
+  {
     // BOS-3726: the "A cheaper model for look-only wakes" section on Settings → Team and CEO.
     id: "look-only-wake",
     term: "Look-only wake",

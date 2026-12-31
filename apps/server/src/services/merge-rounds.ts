@@ -23,6 +23,7 @@ import { mainCiFailures } from "./main-ci.js";
 import { mainGainedFilesSince } from "./main-rot.js";
 import { failingTestFiles, mainTouchesTests } from "./main-rerun.js";
 import { mergeHolds, mergeWaits } from "./review-holds.js";
+import { gateFaultPlace, gatePushSucceeded, standingProjectGateFault } from "./gate-fault-hold.js";
 import { currentUpdateHold, liveSeatWaitReason } from "./seat-wait-reason.js";
 import { readyToMerge, urgentYieldBlockers } from "./overlap-hold.js";
 import { CHECK_JOB_POLL_MS, checkCommands, checkNeverFinished, checkVerdict, failedToCompile, isSignoffPending, MAX_CI_REFRESHES, MERGE_RETARGET_MS, MERGE_WAIT_MS, ReviewHeldError, RUNNER_BACK_MS, TRAIN_TRIAL_FALLBACK_MS, TRAIN_TRIAL_MIN_MS, WAIT_RECHECK_MS } from "./review-common.js";
@@ -119,6 +120,7 @@ export async function markPushing<R extends { status: string }>(pushing: Map<str
 export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAttempt, c: CiStepParts) {
   const { db, deps, gate, queue, phases, clashOnMain, namedTickets, prTarget, mergeCarry, mergeRetarget, mergeTurnMinutes, holdForWaits, holdForWindow, refuseIfHeld, turnWaits, pushing, gitRetried, setGitNote } = ctx;
   const { t, ticketId, opts, runner, repoUrl, defaultBranch, landing, gitHost, gitApiBase, touch, inReview, leftReview, stopped, whileActive, askMerge, checks, named, kindOf, timedCheck, checkPrio, serverChecks } = a;
+  const holdBypass = opts?.gateFaultProbe ? { bypassFaultCardId: opts.gateFaultProbe } : undefined;
   const { ciNow, ciWantedNow, publishAndWait, ciVerdict, alongsideCi, unqueuedChecks, ciCovered, stopWhy } = c;
   // A pull request: the host must be known and reachable before anything is pushed (R59).
   const pr = landing === "pull_request" ? await prTarget(t.companyId, repoUrl, gitHost, gitApiBase, t.projectId) : null;
@@ -153,6 +155,8 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     const exec = () => (githubRepoName && deps.githubWrites ? deps.githubWrites.runPush({ repo: githubRepoName, token: "GIT_TOKEN", kind: "push" }, run) : run());
     try {
       const res = await exec();
+      // BOS-4262: the push went through, so a gate fault raised for this kind of push is over.
+      if (res.status === "merged" || res.status === "pushed") await gatePushSucceeded(db, { companyId: t.companyId, projectId: t.projectId, ticketId, push: res.status === "merged" ? "main" : "pr", now: ctx.now?.() ?? new Date() }).catch(() => 0);
       if (gitHost === "github" && (res.status === "merged" || res.status === "pushed")) {
         await Promise.resolve(deps.recordGithubCall?.({ companyId: t.companyId, projectId: t.projectId, tokenName: "GIT_TOKEN", kind: "push", result: "ok" })).catch(() => undefined);
       }
@@ -537,10 +541,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           // place kept), not as held (Dougal's round-2 note).
           await o.poll?.();
           const why = cur.state === "queued" || cur.state === "running" ? o.stale?.() : null;
-          if (why !== "fix_first" && cur.state === "queued" && (await mergeHolds(db, ticketId)).length > 0) {
+          if (why !== "fix_first" && cur.state === "queued" && (await mergeHolds(db, ticketId, holdBypass)).length > 0) {
             await deps.cancelCheck?.(cur.id, "The merge is held, so its queued check was stopped.").catch(() => undefined);
             await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "the merge was held while the check waited" });
-            await refuseIfHeld(ticketId);
+            await refuseIfHeld(ticketId, holdBypass);
           }
           // BOS-4657: one exception to "a running check is left alone": this ticket now yields to an urgent same-files ticket
           // (added mid-check only once the urgent one is ready to merge: overlapHold, takeTurnWhenReady). The check
@@ -550,7 +554,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
           if (why !== "fix_first" && cur.state === "running" && (await yieldsToUrgentIn(db, ticketId))) {
             await deps.cancelCheck?.(cur.id, URGENT_YIELD_STOP_TEXT).catch(() => undefined);
             await lineEvent(db, t, { event: "check_ended", ...line, passed: null, why: "stopped at once: an approved urgent ticket that changes the same files lands first" });
-            await refuseIfHeld(ticketId);
+            await refuseIfHeld(ticketId, holdBypass);
           }
           // Merge train: the base this tree was built on no longer holds. Leave the job to the next round (it replaces it).
           if (why) {
@@ -662,7 +666,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
    * push is the moment a Release's docs-check record would be spoiled. The window's close starts the attempt again.
    */
   const heldBeforePush = async () => {
-    await refuseIfHeld(ticketId, { beforePush: true });
+    await refuseIfHeld(ticketId, { beforePush: true, ...holdBypass });
   };
   type ServerMergeEnd = MergeResult | Stuck | { status: "job_superseded" } | { status: "left_review" } | { status: "handed_over" };
   // Server mode: build the merge commit, queue a merge job for its tree, wait on the job's row (and GitHub CI beside it when
@@ -680,6 +684,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       if (!refreshed) {
         const w = await beforeRebuild(round);
         if (w) return w;
+        if (!adopted) await refuseIfHeld(ticketId, holdBypass);
       }
       const prep: MergeResult = refreshed ?? (adopted ? { status: "prepared", commit: adopted.commit, tree: adopted.tree, targetSha: adopted.mergeBase ?? "" } : await prepare());
       refreshed = undefined;
@@ -730,6 +735,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
     for (let round = 0; roundsLeft(round); round++) {
       const w = await beforeRebuild(round);
       if (w) return w;
+      await refuseIfHeld(ticketId, holdBypass);
       const prep = await prepare();
       if (prep.status !== "prepared") return prep;
       const r = await alongsideCi(prep, async (stop): Promise<Early | null> => {
@@ -814,8 +820,10 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
       train.seedClocks({ busySince: busy?.getTime() ?? null, lastLandingAt: landed?.getTime() ?? null });
     }
     const pl = await queue.place(ticketId);
+    // BOS-4262: a ticket held on a shared gate fault keeps the place it had.
+    const kept = await gateFaultPlace(db, ticketId);
     // BOS-1403 tiers: urgent/fix 0, ordinary 1, background lane 2; a ticket at the front of the line counts as 0.
-    const at = { priority: pl.front ? 0 : checkPrio, place: (pl.at ?? new Date()).getTime() };
+    const at = { priority: pl.front ? 0 : checkPrio, place: (kept && (!pl.at || kept < pl.at) ? kept : (pl.at ?? new Date())).getTime() };
     const pause = () => new Promise((resolve) => setTimeout(resolve, CHECK_JOB_POLL_MS));
     const seatOf = () => {
       const p = train.place(ticketId);
@@ -1168,6 +1176,9 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             const stop = await gone();
             if (stop) return stop;
           }
+          // BOS-4262: if a project-wide gate fault opened while this ticket waited for a merge slot, exit and enter "Passed, held" immediately.
+          const openFault = await standingProjectGateFault(db, t.companyId, t.projectId);
+          if (openFault && openFault.id !== opts?.gateFaultProbe) await refuseIfHeld(ticketId, holdBypass);
           // BOS-1516: Priority 1 set (or Move to front) after this ticket joined: the tier was fixed at join, so read it again.
           // A copy that missed the owner's switch (another server copy, a restart) still picks it up here.
           {
@@ -1226,6 +1237,7 @@ export async function mergeRounds(this: ReviewSelf, ctx: ReviewCtx, a: MergeAtte
             if (train.movedBack(ticketId) || !train.place(ticketId)) continue seat;
             b = train.baseFor(ticketId);
           }
+          await refuseIfHeld(ticketId, holdBypass);
           const baseTree = b.base ? train.treeOf(b.base) : null;
           const prep = await prepareOnce(b.base ?? undefined);
           if (isGone(prep)) return prep;

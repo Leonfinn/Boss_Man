@@ -127,10 +127,9 @@ Your sign-in stays in Google's tool on the runner. It is never sent to Boss Man'
 
 With more than one company, each company's runner has its own sign-in. A company's Google agents wait until its runner is signed in. To sign in the next company's runner, press **Sign in to Google** again. **Sign out of Google** signs out every runner.
 
-**Who can read this sign-in.** Google's tool must read its sign-in to work, so each Google run gets its own copy, deleted when the run ends. The copy is the real sign-in: anyone who reads it could use it from elsewhere.
+**Who can read this sign-in.** Google's tool must read its sign-in to work. {{googleSigninCopyRead}} The agent fence is set under **Settings → Permissions**.
 
-- **With the agent fence on** (**Settings → Permissions**), the agent's commands can't open the copy, or the logins of the tool servers the run uses. Boss Man also refuses the agent's file tools on both. One gap is left: an agent that tried on purpose could swap a file for a link at the right moment and get past the file check.
-- **With the fence off**, or on a machine that can't fence, the agent's commands can read both.
+The same goes for the logins of the tool servers the run uses. The gap that is left with the fence on: an agent that tried on purpose could swap a file for a link at the right moment and get past the check on its file tools.
 
 Before the first Google run, Boss Man tests Google's tool on your runner with made-up logins. If the tool doesn't keep to these limits, no Google run starts. This test needs a Linux kernel of 5.5 or newer, with the fence on or off. Hooks and tool servers that a project's own Antigravity files start don't run, because they could read the sign-in without asking you.
 

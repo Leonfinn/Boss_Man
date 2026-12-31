@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { AGENT_TEMPLATES } from "../src/agent-templates.js";
+import { AGENT_TEMPLATES, REVIEWS_FIRST } from "../src/agent-templates.js";
 import { effectiveToggles, effectiveValues, purposeChangesFrom, PURPOSE_TOGGLES } from "../src/purpose.js";
 import { DEFAULT_TOGGLES, PURPOSES, PURPOSE_IDS, PURPOSE_PRESETS, presetToggles, purposeLabel, REVIEW_WORDING, reviewWording, starterRolesFor, toggleChanges } from "../src/purpose.js";
 
@@ -97,8 +97,8 @@ describe("the real state of each toggle (BOS-3941)", () => {
   it.each(PURPOSE_TOGGLES)("every toggle: %s shows the value its behaviour reads, with a purpose set or not", (k) => {
     // What each behaviour reads with no purpose, from the server code: the code steps show; the other three purpose-gated
     // behaviours (no-repo review, usability gate, hire roles) are off; the starter rules and skills read the stored value (off);
-    // the two unread flags show what is stored; the merge train is the live switch.
-    const noPurpose: Record<string, boolean | string[]> = { setupCodeSteps: true, hireRolesFirst: [], documentsCloseWithoutRepo: false, usabilityGateNoCode: false, codeRules: false, codeLessonSkills: false, homelabSkills: false, infraReviewOffered: false, decisionRecords: false, mergeTrain: true };
+    // the merge train is the live switch.
+    const noPurpose: Record<string, boolean | string[]> = { setupCodeSteps: true, hireRolesFirst: [], documentsCloseWithoutRepo: false, usabilityGateNoCode: false, codeRules: false, codeLessonSkills: false, homelabSkills: false, mergeTrain: true };
     expect(effectiveToggles({ purpose: null, stored: null, mergeTrainOn: true })[k].value).toEqual(noPurpose[k]);
     if (k === "mergeTrain") expect(effectiveToggles({ purpose: null, stored: null, mergeTrainOn: false })[k].value).toBe(false);
     // With a purpose set, the stored value is what is read (the merge train excepted).
@@ -107,10 +107,13 @@ describe("the real state of each toggle (BOS-3941)", () => {
     expect(effectiveToggles({ purpose: "homelab", stored, mergeTrainOn: false })[k].value).toEqual(expected);
   });
 
-  it("says plainly that a toggle nothing reads yet changes nothing today", () => {
-    for (const k of ["decisionRecords", "infraReviewOffered"] as const) {
-      expect(unset[k].source).toBe("not-read");
-      expect(unset[k].where).toContain("does nothing today");
+  it("BOS-5137: ignores legacy stored values for the removed toggles", () => {
+    const legacy = { ...presetToggles("documents"), decisionRecords: true, infraReviewOffered: true } as unknown as Record<string, boolean | string[]>;
+    const states = effectiveToggles({ purpose: "documents", stored: legacy as never, mergeTrainOn: false });
+    for (const old of ["decisionRecords", "infraReviewOffered"]) {
+      expect(PURPOSE_TOGGLES).not.toContain(old);
+      expect(states).not.toHaveProperty(old);
+      expect(toggleChanges(legacy, presetToggles("documents")).map((c) => c.toggle)).not.toContain(old);
     }
   });
 
@@ -164,6 +167,14 @@ describe("starter team roles (BOS-3258)", () => {
     for (const id of ["documents", "homelab", "media"] as const) {
       const reader = starterRolesFor(id).find((r) => r.secondReader);
       expect(reader?.instructions, `${id}'s second reader`).toContain(REVIEW_WORDING[id].focus);
+    }
+  });
+
+  it("BOS-5127 (I3): gives the plain second reader the reviews-first line the other reviewers get", () => {
+    for (const id of ["documents", "homelab", "media"] as const) {
+      const reader = starterRolesFor(id).find((r) => r.secondReader);
+      expect(reader?.instructions, `${id}'s second reader`).toContain(REVIEWS_FIRST);
+      expect(reader?.instructions, `${id}'s second reader`).toMatch(/Reviews come first/);
     }
   });
 });
