@@ -1,5 +1,5 @@
 {
-  "id": "27a8e6ab-1840-4e83-a260-d244ef2845fc",
+  "id": "b0738e17-5f8d-42b7-bcea-a6d9fd91e2c4",
   "prevId": "f68331e0-4f68-4fb9-9716-c7d5bfb73ec1",
   "version": "7",
   "dialect": "postgresql",
@@ -3524,6 +3524,28 @@
           ],
           "isUnique": false,
           "where": "\"decisions\".\"status\" = 'answered'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "decisions_shared_gate_fault": {
+          "name": "decisions_shared_gate_fault",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "(\"decisions\".\"context\"->>'decisionsKind') in ('alert:fault', 'alert:fault_owner') and \"decisions\".\"context\"->'fault'->>'kind' = 'shared-gate-fault'",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -13624,13 +13646,6 @@
           "type": "boolean",
           "primaryKey": false,
           "notNull": false
-        },
-        "gate_pushed": {
-          "name": "gate_pushed",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
         }
       },
       "indexes": {

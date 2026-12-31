@@ -1024,9 +1024,11 @@ export async function buildApp(opts: AppOptions) {
     mergeEstimates: async (id) => estimateStatus(await mergeEstimates.read(id)),
     // BOS-3116: the same two figures the owner's update line shows, so "0 merge checks running" reads with its GitHub waits beside it.
     mergeChecks: async () => ({ running: review.gateState().running + (await serverWaitChecks(db)), waitingForGithub: await review.ciWaitCount() }),
+    // BOS-4330: `reason` says what the hold is for and, for a server update (kind "server"), who or what started it; `endsAt`
+    // is the end of the wait it is in (the time updateWaits gives) while it is on.
+    holdRecords: async () => (await maintenance.history(5)).map((r) => ({ startedAt: r.startedAt.toISOString(), kind: r.kind, reason: r.reason, ...(r.kind === "server" && !r.endedAt ? { endsAt: r.deadline?.toISOString() ?? null } : {}), endedAt: r.endedAt?.toISOString() ?? null, endTitle: r.endTitle, stages: updateStages(r), wrapUpLines: r.events.filter((e) => e.text === "Wrap-up asked" || WRAP_LINE.test(e.text)).map((e) => `${e.at}: ${e.text}`) })),
     // BOS-4386: the owner's banner for the merge line, one sentence (read when asked, so `mergeQueue` below is built by then).
     mergeLineBanner: (id) => mergeLineBannerOf(id),
-    holdRecords: async () => (await maintenance.history(5)).map((r) => ({ startedAt: r.startedAt.toISOString(), kind: r.kind, endedAt: r.endedAt?.toISOString() ?? null, endTitle: r.endTitle, stages: updateStages(r), wrapUpLines: r.events.filter((e) => e.text === "Wrap-up asked" || WRAP_LINE.test(e.text)).map((e) => `${e.at}: ${e.text}`) })),
     updateImpact: (companyId) => updateImpact.recent(companyId),
     mergeTrain: (id) => mergeTrainStatus(db, id, undefined, (ticketId) => review.seatPhase(ticketId)),
     // BOS-2119: read when server_status is asked, after `review` below is built.
