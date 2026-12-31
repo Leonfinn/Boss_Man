@@ -29,6 +29,12 @@ describe("netguardAllowReport: extra addresses (BOS-3267)", () => {
     expect(r.extras).toEqual([]);
     expect(r.entries![0]!.note).toBeNull();
   });
+
+  it("names the companies whose runner has no proven guard, so the Extra addresses panel can say it for the picked company (BOS-4438)", () => {
+    const base = { launcher: { mode: "auto", allow: [] }, env: null, toolServers: [], gitHosts: [] };
+    expect(netguardAllowReport(base).guardUnavailable).toEqual([]);
+    expect(netguardAllowReport({ ...base, guardUnavailable: ["c2"] }).guardUnavailable).toEqual(["c2"]);
+  });
 });
 
 describe("netguardAllowReport", () => {

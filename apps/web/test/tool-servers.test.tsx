@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { TOOL_SERVER_PRIVATE_WARNING } from "@boss-man/shared";
 import type { Company } from "../src/api";
 import { ToolServers } from "../src/pages/Settings";
 
@@ -33,6 +34,24 @@ describe("tool servers", () => {
     expect(screen.getByText("SCRAPLING_MCP_TOKEN")).toBeTruthy();
     expect(screen.getByText("none")).toBeTruthy();
     expect(screen.queryByText(/Not granted/)).toBeNull();
+  });
+
+  it("warns on a private address that the guard does not limit what the server reaches and Boss Man checks only address text (BOS-4438)", async () => {
+    const calls = stub([row, { ...row, id: "m3", name: "public", url: "https://tools.example.com/mcp" }]);
+    render(<ToolServers company={company} />);
+    const warning = await screen.findByTestId("mcp-private-warning-m1");
+    expect(warning.textContent).toBe(TOOL_SERVER_PRIVATE_WARNING);
+    expect(warning.textContent).toContain("network guard does not limit what a tool server at a private address reaches");
+    expect(warning.textContent).toContain("checks only the address text in a tool call");
+    expect(screen.queryByTestId("mcp-private-warning-m3")).toBeNull();
+    // The add form warns while the owner types a private address, and not for a public one.
+    fireEvent.change(screen.getByLabelText("Server URL"), { target: { value: "http://192.168.1.50:30301/mcp" } });
+    expect((await screen.findByTestId("mcp-url-private-warning")).textContent).toBe(TOOL_SERVER_PRIVATE_WARNING);
+    const input = screen.getByLabelText("Server URL");
+    expect(input.getAttribute("aria-describedby")).toBe("mcp-url-private-warning");
+    fireEvent.change(input, { target: { value: "https://tools.example.com/mcp" } });
+    expect(screen.queryByTestId("mcp-url-private-warning")).toBeNull();
+    expect(calls.some((c) => c.method !== "GET")).toBe(false);
   });
 
   it("warns when the token secret isn't granted to the company", async () => {

@@ -1,4 +1,5 @@
 import { Fragment, useState } from "react";
+import { ADDRESS_GUARD_UNPROVEN, ADDRESS_OPEN_ALLOWS, ADDRESS_SSH_ALLOWS, ADDRESS_WHILE_GUARD_OPEN } from "@boss-man/shared";
 import { api } from "../../api";
 import { usePoll } from "../../hooks";
 import { when } from "../Runs";
@@ -255,6 +256,8 @@ type NetguardAllowView = {
     automatic: AutomaticEntryView[] | null;
     env: { lines: string[][]; reportedAt: string; envFound: boolean } | null;
     warnings: string[];
+    /** The companies whose runner reports its guard as not proven. */
+    guardUnavailable?: string[];
   } | null;
 };
 
@@ -347,7 +350,7 @@ export function NetguardAllow() {
           {w}
         </p>
       ))}
-      <NetguardExtras />
+      <NetguardExtras guardOff={r.mode === "off"} unproven={r.guardUnavailable} />
     </Section>
   );
 }
@@ -368,13 +371,15 @@ function extraSyncLine(what: string, sync: ExtraAnswer["sync"]): string {
  * Assistant, a router) for one company's runners only, with no .env edit and no runner rebuild. Only the owner can use it:
  * agents ask on a card. The server refuses web addresses, ranges, wildcards, Boss Man's own services and public addresses.
  */
-function NetguardExtras() {
+type GuardState = { guardOff?: boolean; unproven?: string[] };
+
+function NetguardExtras({ guardOff, unproven }: GuardState) {
   const q = usePoll((signal) => api<ExtrasView>("/api/netguard-extras", { signal }), 60_000, "netguard-extras");
-  return q.data ? <NetguardExtrasPanel d={q.data} reload={q.reload} /> : null;
+  return q.data ? <NetguardExtrasPanel d={q.data} reload={q.reload} guardOff={guardOff} unproven={unproven} /> : null;
 }
 
 /** The list and the form, from what the server sent (exported so a browser test can lay out the real thing). */
-export function NetguardExtrasPanel({ d, reload }: { d: ExtrasView; reload: () => void }) {
+export function NetguardExtrasPanel({ d, reload, guardOff = false, unproven = [] }: { d: ExtrasView; reload: () => void } & GuardState) {
   const [companyId, setCompanyId] = useState("");
   const [address, setAddress] = useState("");
   const [note, setNote] = useState("");
@@ -382,6 +387,8 @@ export function NetguardExtrasPanel({ d, reload }: { d: ExtrasView; reload: () =
   const [needsTick, setNeedsTick] = useState(false);
   const act = useAction();
   const picked = companyId || d.companies[0]?.id || "";
+  // The guard is off for every runner, or not proven on the picked company's own runner (BOS-4438).
+  const openLine = guardOff ? ADDRESS_WHILE_GUARD_OPEN : unproven.includes(picked) ? ADDRESS_GUARD_UNPROVEN : null;
   const add = () =>
     act.run(async () => {
       try {
@@ -408,6 +415,14 @@ export function NetguardExtrasPanel({ d, reload }: { d: ExtrasView; reload: () =
       <h3 id="netguard-extra-h" style={{ fontSize: 15, fontWeight: 600 }}>Extra addresses for a company</h3>
       <p className="muted" style={{ fontSize: 14 }}>
         Open one more address on your home network (a NAS, Home Assistant, a router) for one company's runners only. Type the address and port, like 192.168.1.50:8443, or several ports of one address, like 192.168.1.50:80,443. Web addresses, ranges, wildcards, Boss Man's own services and public addresses are refused. Agents can't add these: they ask on a card and you add it here.
+      </p>
+      {openLine && (
+        <p data-testid="netguard-extras-guard-open" style={{ fontSize: 14 }}>
+          {openLine}
+        </p>
+      )}
+      <p id="netguard-extra-address-hint" className="muted" data-testid="netguard-extras-allows" style={{ fontSize: 14 }}>
+        {ADDRESS_OPEN_ALLOWS} {ADDRESS_SSH_ALLOWS}
       </p>
       {d.extras.length === 0 ? (
         <p data-testid="netguard-extras-empty">No extra addresses yet.</p>
@@ -443,7 +458,7 @@ export function NetguardExtrasPanel({ d, reload }: { d: ExtrasView; reload: () =
             ))}
           </select>
           <label htmlFor="netguard-extra-address">Address and port</label>
-          <input id="netguard-extra-address" className="mono" value={address} placeholder="192.168.1.50:8443" maxLength={300} onChange={(e) => setAddress(e.target.value)} />
+          <input id="netguard-extra-address" aria-describedby="netguard-extra-address-hint" className="mono" value={address} placeholder="192.168.1.50:8443" maxLength={300} onChange={(e) => setAddress(e.target.value)} />
           <label htmlFor="netguard-extra-note">Note (optional)</label>
           <input id="netguard-extra-note" value={note} maxLength={d.limits.noteLength} placeholder="NAS API" onChange={(e) => setNote(e.target.value)} />
           {needsTick && (

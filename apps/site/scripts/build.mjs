@@ -9,6 +9,7 @@ import { checkSite } from "./check.mjs";
 import { checkCommandPlaceholders } from "./commands.mjs";
 import { checkUmami } from "./umami.mjs";
 import { escapeHtml, inline, renderMarkdown } from "./markdown.mjs";
+import * as permissionWords from "../../../packages/shared/src/permission-words.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -599,6 +600,21 @@ export function build({ installResultFile = process.env.INSTALL_RESULT_FILE, src
     issues: config.repo + config.issuesPath,
     portal,
     promoLength: videoLength(facts.full.seconds),
+    addressOpenAllows: permissionWords.ADDRESS_OPEN_ALLOWS,
+    addressSshAllows: permissionWords.ADDRESS_SSH_ALLOWS,
+    addressWhileGuardOpen: permissionWords.ADDRESS_WHILE_GUARD_OPEN,
+    addressGuardUnproven: permissionWords.ADDRESS_GUARD_UNPROVEN,
+    keyAccessLine: permissionWords.KEY_ACCESS_LINE,
+    keyRunnerOnlyLine: permissionWords.KEY_RUNNER_ONLY_LINE,
+    keyServerOnlyLine: permissionWords.KEY_SERVER_ONLY_LINE,
+    keyToolServerLine: permissionWords.KEY_TOOL_SERVER_LINE,
+    guardOffLine: permissionWords.GUARD_OFF_LINE,
+    fenceOffConsequence: permissionWords.FENCE_OFF_CONSEQUENCE,
+    fenceOffIsolation: permissionWords.FENCE_OFF_ISOLATION,
+    noRouteToHost: permissionWords.NO_ROUTE_TO_HOST,
+    askForAddress: permissionWords.ASK_FOR_ADDRESS,
+    toolServerPrivateWarning: permissionWords.TOOL_SERVER_PRIVATE_WARNING,
+    googleSigninCopyRead: permissionWords.GOOGLE_SIGNIN_COPY_READ,
   };
 
   rmSync(outDir, { recursive: true, force: true });
@@ -629,7 +645,7 @@ export function build({ installResultFile = process.env.INSTALL_RESULT_FILE, src
   const guides = readGuides(path.join(srcDir, "guides"));
   const tested = installTestText(installResultFile);
   for (const g of guides) {
-    g.source = g.source.replaceAll("{{install-test}}", tested);
+    g.source = fill(g.source, vars, g.file).replaceAll("{{install-test}}", tested);
     if (!g.meta.path) g.meta.path = `/guides/${g.slug}`;
     g.meta.nav = "guides";
   }

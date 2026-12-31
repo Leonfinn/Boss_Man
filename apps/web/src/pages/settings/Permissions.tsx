@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { CHATGPT_FENCE_OFF_WARNING, FENCE_OFF_CONSEQUENCE, SAFETY_WORDS, SECOND_OPINION_PRESETS, safetySaved, type SafetyState } from "@boss-man/shared";
+import { CHATGPT_FENCE_OFF_WARNING, FENCE_OFF_CONSEQUENCE, FENCE_OFF_ISOLATION, SAFETY_WORDS, SECOND_OPINION_PRESETS, safetySaved, type SafetyState } from "@boss-man/shared";
 import { api, type Company } from "../../api";
 import { usePoll } from "../../hooks";
 import { when } from "../Runs";
@@ -41,7 +41,7 @@ export function FenceSetting({ company, onChanged }: { company: Company; onChang
     unavailable
       ? null
       : mode === "off"
-      ? "Agent runs are not isolated: one run can read another run's memory and start-up keys, and can read the runner's key and this company's git login."
+      ? FENCE_OFF_ISOLATION
       : !sb
         ? null
         : sb.level === "partial"
@@ -55,7 +55,7 @@ export function FenceSetting({ company, onChanged }: { company: Company; onChang
         ? `You chose Off. ${FENCE_OFF_CONSEQUENCE}`
         : `Nobody chose Off: it was Boss Man's old default. ${FENCE_OFF_CONSEQUENCE}`;
   const chooseOff = () => {
-    if (!window.confirm(`Run agents without the fence? ${FENCE_OFF_CONSEQUENCE} Agent runs can also read each other's memory and start-up keys. ${CHATGPT_FENCE_OFF_WARNING}`)) return;
+    if (!window.confirm(`Run agents without the fence? ${FENCE_OFF_CONSEQUENCE} ${FENCE_OFF_ISOLATION} ${CHATGPT_FENCE_OFF_WARNING}`)) return;
     void act.run(() => saveMode("off"));
   };
   return (
@@ -91,7 +91,7 @@ export function FenceSetting({ company, onChanged }: { company: Company; onChang
           onChange={(e) => {
             const fenceMode = e.target.value;
             // Off is the owner's explicit choice, made after reading what it means (BOS-940).
-            if (fenceMode === "off" && !window.confirm(`Turn the agent fence off? ${FENCE_OFF_CONSEQUENCE} Agent runs can also read each other's memory and start-up keys. ${CHATGPT_FENCE_OFF_WARNING}`)) return;
+            if (fenceMode === "off" && !window.confirm(`Turn the agent fence off? ${FENCE_OFF_CONSEQUENCE} ${FENCE_OFF_ISOLATION} ${CHATGPT_FENCE_OFF_WARNING}`)) return;
             void act.run(() => saveMode(fenceMode));
           }}
         >

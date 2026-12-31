@@ -1,5 +1,6 @@
 // BOS-5076: the Writer's words for the agent fence and the network guard, shared by the cards on Decisions and the
 // panels in Settings so the two never say different things. Wiki: engineering/copy/bos-5076-words-for-the-fence-and-network-guard.
+import { GUARD_OFF_LINE } from "./permission-words.mjs";
 
 export type SafetyFeature = "fence" | "guard";
 export type SafetyAskReason = "different_machine" | "stopped_working" | "platform_changed_no_host_id";
@@ -36,8 +37,8 @@ export const SAFETY_WORDS = {
     lock: "The guard keeps agents off your home network.",
     keepNext: "Boss Man keeps checking the guard by itself. Tasks can start once it works.",
     stoppedNext: "Boss Man keeps checking the guard by itself. Tasks can start once it works.",
-    couldThen: (_company: string) => `An agent could then ${otherDevices}`,
-    could: (_company: string) => `An agent could ${otherDevices}`,
+    couldThen: (_company: string) => `An agent could then ${otherDevices} ${GUARD_OFF_LINE}`,
+    could: (_company: string) => `An agent could ${otherDevices} ${GUARD_OFF_LINE}`,
     cardOther: "If the agent fence, the lock that keeps each agent to its own files, isn't working either, tasks start only if you choose to run without both.",
   },
 };

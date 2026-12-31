@@ -1,8 +1,6 @@
 import { useId } from "react";
+import { KEY_ACCESS_LINE } from "@boss-man/shared";
 import type { Agent } from "../api";
-
-/** BOS-4444 (DR-097 section 5.1): the line the owner reads at the moment they choose who gets a key. */
-export const EVERY_AGENT_WARNING = "Every agent in this company can use this key from any command or script, and Boss Man cannot see or limit what it does elsewhere. Anything an agent holds can be sent out to the internet, so give a key only to the agents that need it.";
 
 /** "" is nothing chosen yet: the form cannot be saved, and nothing is read as "every agent". */
 export type WhoGetsIt = { who: "" | "every" | "some"; agentIds: string[] };
@@ -34,8 +32,9 @@ export function AgentChoice({ agents, value, onChange, legend = "Which agents ge
       <label style={{ display: "block" }}>
         <input type="radio" name={name} required checked={value.who === "every"} onChange={() => onChange({ who: "every", agentIds: [] })} /> Every agent in this company
       </label>
+      {/* BOS-4444, BOS-4438 (DR-097 section 5.1): the same line as under a saved key, read at the moment the owner chooses who gets it. */}
       <p className="muted" style={{ fontSize: 13, margin: "2px 0 6px 24px" }}>
-        {EVERY_AGENT_WARNING}
+        {KEY_ACCESS_LINE}
       </p>
       <label style={{ display: "block" }}>
         <input type="radio" name={name} required checked={value.who === "some"} onChange={() => onChange({ who: "some", agentIds: value.agentIds })} /> Only the agents I tick
