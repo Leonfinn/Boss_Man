@@ -72,7 +72,7 @@ With the launcher, Boss Man drains first: nothing new starts and runs in progres
 - **Wait 10 more minutes**: the card comes back if work is still going.
 - **Cancel the runner update**: the work going carries on.
 
-If nobody answers, the hold lifts by itself 90 minutes after the update began: new runs and checks start again, and you get a notification. The update still goes ahead by itself once a company has nothing going. Follow it in the status box at the top of Settings → Server and runner → Updates, which also has **Cancel the runner update**.
+If nobody answers, the update goes ahead by itself 60 minutes after it began. It stops any runs and checks still going, and you get a notification. Anything a stopped run has not saved is lost; its ticket wakes again after the update. Stopped checks start again by themselves. A merge already being pushed to main finishes first. If you chose to wait, the update goes ahead later than 60 minutes. Follow it in the status box at the top of Settings → Server and runner → Updates, which also has **Cancel the runner update**.
 
 Without the host deployer, the script cannot ask Boss Man to drain, and says so. Start the swap yourself with **Update runners (finish runs first)** on the same Updates page.
 

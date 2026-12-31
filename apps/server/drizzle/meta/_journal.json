@@ -1944,8 +1944,15 @@
     {
       "idx": 296,
       "version": "7",
-      "when": 1798622483544,
-      "tag": "0296_model_prices",
+      "when": 1798628612438,
+      "tag": "0296_run_fence_report",
+      "breakpoints": true
+    },
+    {
+      "idx": 297,
+      "version": "7",
+      "when": 1798704747906,
+      "tag": "0297_model_prices",
       "breakpoints": true
     }
   ]

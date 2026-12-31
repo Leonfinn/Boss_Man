@@ -6,6 +6,7 @@ import { reconcile } from "../src/firststart.js";
 import { recover, runMove } from "../src/move.js";
 import { ensureSelfNetwork, healSelfNetwork } from "../src/selfupdate.js";
 import { createServer } from "../src/server.js";
+import { LAYOUT } from "../src/spec.js";
 import { stateStore } from "../src/state.js";
 import { OLD_COMMIT, signalOf, swapConfig } from "./fake-daemon.js";
 import { closeAll, closers, rel, setup } from "./swap-helpers.js";
@@ -217,7 +218,7 @@ describe("test 11: the updater hands over to the next updater", () => {
   });
 
   test("a release that needs a newer layout updates the updater first and leaves the server move for the new updater", async () => {
-    const s = await start({ release: rel({ installLayout: 2 }) });
+    const s = await start({ release: rel({ installLayout: LAYOUT + 1 }) });
     s.daemon.onStart = (name) => void (name === "updater-next" && s.post(sha("4")));
     await runMove(s.deps, { version: "0.2.0", serverDigest: sha("7") });
     await vi.waitFor(() => expect(s.exited).toEqual([0]), SOON);

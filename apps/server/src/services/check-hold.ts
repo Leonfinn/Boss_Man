@@ -20,6 +20,7 @@ import { tellOnce } from "./tell-once.js";
 import type { PreflightHoldState } from "./ci-preflight.js";
 import { logSignature } from "./known-failure-signature.js";
 import { matchKnownFailure, seenBeforeLine } from "./known-failures.js";
+import { openChangeRequestsOnHead } from "./review-change-requests.js";
 import { checkTimedOutForSlot, SLOT_RETRY_ATTEMPTS } from "./check-slot-wait.js";
 
 /**
@@ -242,6 +243,8 @@ export function checkHoldService(db: Db, deps: CheckHoldDeps) {
     for (const t of rows) {
       const head = await deps.branchHead(t.id).catch(() => null);
       if (!head) continue;
+      // BOS-4580: an unanswered request for changes on this same head must not be sent back to reviewers by the sweep.
+      if ((await openChangeRequestsOnHead(db, t.id, head).catch(() => [])).length) continue;
       const [job] = await db.select().from(checkJobs).where(and(eq(checkJobs.ticketId, t.id), eq(checkJobs.kind, "pre_review"), eq(checkJobs.commit, head), inArray(checkJobs.state, ["queued", "running"]))).limit(1);
       if (t.systemState === "in_progress" && job) {
         // Through moveTicket (BOS-922): no hooks, so no review round opens and no reviewer is woken until the check passes.

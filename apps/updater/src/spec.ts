@@ -7,8 +7,12 @@
 import { UpdaterError, type Config, type SwapConfig } from "./config.js";
 import { projectName } from "./names.js";
 
-/** The layout this code builds. release.json's installLayout above it means "this release needs an install-file change". */
-export const LAYOUT = 1;
+/**
+ * The layout this code builds. release.json's installLayout above it triggers a layout-first updater self-update (or refusal if
+ * self-update is unavailable). Layout 2 (BOS-4814) ensures beta.8 updaters replace themselves before swapping so promoted servers
+ * are signalled from inside rather than via docker kill.
+ */
+export const LAYOUT = 2;
 
 /**
  * BOS-4100: every container the updater creates caps its log at 3 files of 10 MB (30 MB), like the compose files' x-logging and the
@@ -88,6 +92,9 @@ export function colourSpec(cfg: SwapReady, p: ColourParams) {
       Devices: [],
       RestartPolicy: { Name: "unless-stopped" },
       Memory: cfg.swap.serverMemory,
+      // BOS-4103: with a limit, the same figure for memory plus swap: no swap on top, so a colour over its limit is restarted, not left
+      // swapping the host's disk. Left out (Docker's default) with no limit.
+      ...(cfg.swap.serverMemory > 0 ? { MemorySwap: cfg.swap.serverMemory } : {}),
       MemoryReservation: cfg.swap.serverMemoryReserved,
       OomScoreAdj: -500,
       LogConfig: LOG_CONFIG,

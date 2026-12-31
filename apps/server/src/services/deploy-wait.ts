@@ -21,6 +21,7 @@ import { DEPLOY_WAIT_KEY, quietRuns as envQuietRuns, softHold } from "./deploy-w
 import { WAIT_RULES } from "./update-waits.js";
 import { stampCardEnd } from "./card-end.js";
 import { serverCompany } from "./server-company.js";
+import { isStraightToOwner, raiseStraightCard } from "./work-kind-settings.js";
 
 export { DEPLOY_WAIT_KEY, SOFT_HOLD_MAX_MS } from "./deploy-wait-hold.js";
 export const WAIT_MINUTES = 30;
@@ -119,9 +120,9 @@ export type DeployWaitDeps = {
   drainOn: () => Promise<boolean>;
   notify: (n: NotifyInput) => Promise<unknown>;
   /** BOS-1805: tells the CEO an owner's approved update was not sent (self-deploy's tellCeo); absent in tests that don't need it. */
-  tellCeo?: (note: string) => Promise<unknown>;
+  tellCeo?: (note: string, ownerCard?: () => Promise<boolean>) => Promise<unknown>;
   /** BOS-2058: wakes the CEO (the reply lane, which an update's hold never holds) when a wait runs past its expected end. */
-  wakeCeo?: (note: string) => Promise<unknown>;
+  wakeCeo?: (note: string, owner?: { dedupeKey: string; question: string }) => Promise<unknown>;
   /** The hold lifted: start parked checks and held runs now rather than at their next poll. */
   released?: () => Promise<unknown> | unknown;
   quietRuns?: number;
@@ -155,7 +156,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
   }
 
   /** Ends the wait: the row goes, any open card goes, and what was parked starts again. `note` is only for ends self-deploy doesn't report itself. */
-  async function end(why: string, note?: Omit<NotifyInput, "companyId" | "link">) {
+  async function end(why: string, note?: Omit<NotifyInput, "companyId" | "link"> & { companyId?: string | null }) {
     await db.delete(settings).where(eq(settings.key, DEPLOY_WAIT_KEY));
     await withdrawCards();
     deps.log?.(`deploy wait ended: ${why}`);
@@ -227,13 +228,18 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
     const leak = q.serverIsShortage;
     const choice = leak
       ? hand
-        ? `The running server uses ${gb(leak.liveMb)}, where a freshly started one needs about ${gb(leak.freshMb)}, so waiting won't free the memory; applying the update replaces it. Keep waiting, or stop waiting and apply the update by hand (recommended)?`
-        : `The running server uses ${gb(leak.liveMb)}, where a freshly started one needs about ${gb(leak.freshMb)}, so waiting won't free the memory; the update replaces it (the old copy stops when the trial ends). Keep waiting, update now (recommended), or cancel the update?`
+        ? `The running server uses ${gb(leak.liveMb)}, where a freshly started one needs about ${gb(leak.freshMb)}, so waiting won't free the memory; applying the update replaces it. Keep waiting, or stop waiting and apply the update by hand?`
+        : `The running server uses ${gb(leak.liveMb)}, where a freshly started one needs about ${gb(leak.freshMb)}, so waiting won't free the memory; the update replaces it (the old copy stops when the trial ends). Keep waiting, update now, or cancel the update?`
       : hand
-        ? `Keep waiting, or stop waiting (this lifts the hold; you can still apply the update by hand, at the risk of running short of memory as on 3 Nov)?`
-        : `Keep waiting, update now anyway (it may run short of memory and be switched back, as on 3 Nov), or cancel the update?`;
+        ? `Keep waiting, or stop waiting (this lifts the hold; you can still apply the update by hand, at the risk of running short of memory)?`
+        : `Keep waiting, update now anyway (it may run short of memory and be switched back), or cancel the update?`;
     // For a hand-applied update, "stop waiting" is the cancel option: it lifts the hold so the owner can apply it.
     const recommended = leak ? (hand ? CANCEL_UPDATE : UPDATE_NOW_ANYWAY) : options[0]!;
+    const why = leak
+      ? hand
+        ? "waiting won't free the memory. Cancelling only lifts the hold, so you can apply the update by hand"
+        : "waiting won't free the memory, because the running server is what uses it; the update replaces it"
+      : "the safe choice. Boss Man stays on the version it runs now, and updating while the machine is busy could fail";
     await db
       .insert(decisions)
       .values({
@@ -244,6 +250,7 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
         question: `${where}${mem} ${choice} Until you answer, new merge checks wait and at most ${quietRuns} runs go at once.`,
         options,
         recommendedOption: recommended,
+        recommendedWhy: why,
         dedupeKey: `deploy-wait:${w.approvedAt}:${w.deadline}`,
         context: { type: "deploy_wait", approvedAt: w.approvedAt },
       })
@@ -387,7 +394,16 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
         if (aged >= rule.expectedMin && !w.ceoWokenAt && deps.wakeCeo) {
           w = { ...w, ceoWokenAt: t.toISOString() };
           await save(w);
-          await deps.wakeCeo(`The server update to ${short(w.commit)} has waited ${Math.round(aged)} minutes for ${rule.words}${w.quiet?.why.length ? ` (${w.quiet.why.join("; ")})` : ""}. It ${rule.atEnd === "go-ahead" ? "goes ahead by itself" : "gives up and lifts its hold"} at ${new Date(Date.parse(stage.since) + rule.endMin * 60_000).toISOString().slice(11, 16)} UTC. You don't need to do anything; look only if it is still waiting after that.`).catch((err) => deps.log?.(`deploy wait: waking the CEO failed: ${(err as Error).message}`));
+          const endClock = new Date(Date.parse(stage.since) + rule.endMin * 60_000).toISOString().slice(11, 16);
+          const whyPart = w.quiet?.why.length ? ` (${w.quiet.why.join("; ")})` : "";
+          const actionWord = rule.atEnd === "go-ahead" ? "goes ahead by itself" : "gives up and lifts its hold";
+          await deps.wakeCeo(
+            `The server update to ${short(w.commit)} has waited ${Math.round(aged)} minutes for ${rule.words}${whyPart}. It ${actionWord} at ${endClock} UTC. You don't need to do anything; look only if it is still waiting after that.`,
+            {
+              dedupeKey: `deploy-wait-overdue:${w.decisionId}:${stage.kind}`,
+              question: `The server update to ${short(w.commit)} has waited ${Math.round(aged)} minutes for ${rule.words}${whyPart}. It ${actionWord} at ${endClock} UTC. You don't need to do anything unless it is still waiting after that. No agent checked this first because “Update and host alerts” is set to “Straight to me”.`,
+            },
+          ).catch((err) => deps.log?.(`deploy wait: waking the CEO failed: ${(err as Error).message}`));
         }
         if (aged >= rule.endMin) {
           if (w.phase === "waiting" && w.origin === "approve") {
@@ -404,15 +420,31 @@ export function deployWaitService(db: Db, deps: DeployWaitDeps) {
           // later on a busy machine, with no hold and no warning. One the host has already taken goes ahead as reported.
           const unsent = w.origin === "approve" && (w.phase === "waiting" || (w.phase === "sent" && (await deps.takeBack(w.decisionId))));
           if (unsent) await stampCardEnd(db, w.decisionId, { result: "not_sent", message: `Not sent: the machine was short of memory after ${rule.endMin} minutes of waiting` }, t);
+          const unsentCompanyId = unsent ? await homeCompany() : null;
+          const straightUpdate = unsentCompanyId ? await isStraightToOwner(db, unsentCompanyId, "update_alerts") : false;
+          const unsentWhy = (w.quiet?.why ?? []).join("; ") || "no reason recorded";
+          const unsentCardQuestion = `The server update to ${short(w.commit)} waited ${rule.endMin} minutes for ${rule.words} and was not sent because the machine is short of memory (${unsentWhy}). Merge checks and runs are back to normal. Approve it again from Settings → Server and runner → Updates when the machine is quieter, or check what is using the memory. No agent checked this first because “Update and host alerts” is set to “Straight to me”.`;
+          const unsentDecisionId = w.decisionId;
+          const unsentCardId = unsent && straightUpdate && unsentCompanyId ? await raiseStraightCard(db, { companyId: unsentCompanyId, dedupeKey: `deploy-unsent:${unsentDecisionId}`, question: unsentCardQuestion }) : null;
           await end(`${stage.kind} ended after ${rule.endMin} min`, {
             level: "page",
             title: `Update wait stopped after ${rule.endMin} minutes`,
             body: unsent
               ? `The update to ${short(w.commit)} waited ${rule.endMin} minutes for ${rule.words} and was not sent, because the machine is short of memory. Merge checks and runs are back to normal. Approve it again from Settings → Server and runner → Updates when the machine is quieter, or look at what uses the memory.`
               : `The update to ${short(w.commit)} kept merge checks and runs held back for ${rule.endMin} minutes (${rule.words}), which is long enough, so the hold was lifted. Check Settings → Server and runner → Updates for how the update went.`,
+            ...(unsentCardId ? { decisionId: unsentCardId, companyId: unsentCompanyId } : {}),
           });
           // BOS-1805: an approval that was never sent leaves the server as it was: the CEO hears it too, with the reason.
-          if (unsent) await deps.tellCeo?.(`The owner's approved server update to ${short(w.commit)} was not sent: it waited ${rule.endMin} minutes for ${rule.words} and the machine is short of memory (${(w.quiet?.why ?? []).join("; ") || "no reason recorded"}). The live server is unchanged. Find what uses the memory, then tell the owner when to approve it again.`).catch((err) => deps.log?.(`deploy wait: telling the CEO failed: ${(err as Error).message}`));
+          if (unsent) {
+            await deps.tellCeo?.(
+              `The owner's approved server update to ${short(w.commit)} was not sent: it waited ${rule.endMin} minutes for ${rule.words} and the machine is short of memory (${unsentWhy}). The live server is unchanged. Find what uses the memory, then tell the owner when to approve it again.`,
+              async () => {
+                if (unsentCardId) return true;
+                if (!unsentCompanyId) return false;
+                return !!(await raiseStraightCard(db, { companyId: unsentCompanyId, dedupeKey: `deploy-unsent:${unsentDecisionId}`, question: unsentCardQuestion }));
+              },
+            ).catch((err) => deps.log?.(`deploy wait: telling the CEO failed: ${(err as Error).message}`));
+          }
           return null;
         }
       }

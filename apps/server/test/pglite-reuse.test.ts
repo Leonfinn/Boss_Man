@@ -1,7 +1,7 @@
 // BOS-657: openPglite() hands a closed database to the next test after emptying it. These prove nothing leaks, and that the opt-out is really fresh.
 import { sql } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
-import { openPglite } from "../src/db/client.js";
+import { closeAllPglites, openPglite } from "../src/db/client.js";
 
 const rows = async (db: Awaited<ReturnType<typeof openPglite>>["db"], q: string) => ((await db.execute(sql.raw(q))) as unknown as { rows: unknown }).rows as Record<string, unknown>[];
 
@@ -89,5 +89,14 @@ describe("openPglite reuse", () => {
     const b = await openPglite();
     expect((await rows(b.db, "select to_regclass('public.extra_table') as t"))[0]?.t).toBeNull();
     await b.close();
+  });
+
+  // BOS-5244: a test that never calls close() (e.g. overwriting `let close` in a helper) must still have its PGlite
+  // instance closed at file-end so ~250 MB WASM heaps don't accumulate across a shared vitest worker.
+  it("closeAllPglites closes unclosed databases left open by a test (BOS-5244)", async () => {
+    const leaked = await openPglite();
+    await leaked.db.execute(sql`select 1`);
+    await closeAllPglites();
+    await expect(leaked.db.execute(sql`select 1`)).rejects.toThrow();
   });
 });

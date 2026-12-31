@@ -23,6 +23,7 @@ const ALERTS: Partial<Record<AlertKind, Reason | null>> = {
   no_progress: null,
   server_freezes: "host step",
   runner_memory_over: "host step",
+  reserved_memory_near: "host step",
   google_signin: "secret",
   chatgpt_signin: "secret",
   google_agy_stopped_owner: null,
@@ -113,6 +114,8 @@ const DIRECT_INSERTS: Listed = [
   ["services/decisions.ts answer", null],
   // An agent's own question: it goes to the CEO unless its mark or steps (above) make it the owner's.
   ["services/decisions.ts raise", "per card"],
+  // Merge-stuck card: goes to the CEO first by default, or straight to the owner when "Cards and your answers" is "Straight to me" (BOS-5039).
+  ["services/decisions.ts raiseMergeStuck", "per card"],
   // `store.insert(entry)` writes the permission log; what it writes to can't be read from the call.
   ["services/permission-log.ts decision", "not a card"],
   // Disk cap, low host disk, scratch-total, OpenCode over-cap, prune-failure and combined total-over cards: each warns about host disk use and names the runner settings to change.
@@ -127,6 +130,8 @@ const DIRECT_INSERTS: Listed = [
   ["services/review-common.ts raiseCheckStuck", null],
   ["services/runners.ts apply", "money"],
   ["services/self-deploy.ts raise", "host step"],
+  // Straight-to-me alert card (BOS-5039): raised only when the owner chose "Straight to me" for update/host or security alerts.
+  ["services/work-kind-settings.ts raiseStraightCard", "host step"],
 ];
 
 /**
@@ -140,6 +145,7 @@ const OWNER_STARTS: string[] = [
   "services/account-used-up.ts account_used_up_owner",
   "services/chatgpt-signin.ts chatgpt_signin",
   "services/daily-backup.ts daily_backup_stale",
+  "services/github-watch.ts github_watch",
   "services/host-warnings.ts host_warning_owner",
   "services/idle-slots-alert.ts idle_slots_owner",
   "services/run-time-limit.ts run_time_limit",
@@ -179,8 +185,10 @@ const OWNER_ROUTES: Array<[site: string, reason: Reason | null | "passes on" | "
   // The ledger's own cards about itself.
   ...Array<[string, null]>(3).fill(["services/stuck-ledger.ts ladder kind fault_owner", null]),
   ...Array<[string, null]>(3).fill(["services/stuck-ledger.ts ladder topRung", null]),
-  // The CEO hands a card up.
+  // The CEO hands a card up, or "Straight to me" (BOS-5039) lifts a CEO-ceiling card to the owner.
   ["services/alert-ladder.ts escalate topRung", "passes on"],
+  ["services/alert-ladder.ts place topRung", "passes on"],
+  ["services/alert-ladder.ts offerAgain topRung", "passes on"],
   ["app.ts googleSignin kind google_agy_stopped_owner", null],
   ["services/idle-slots-alert.ts alert kind idle_slots_owner", null],
   ...Array<[string, null]>(2).fill(["services/no-progress.ts raise kind no_progress", null]),

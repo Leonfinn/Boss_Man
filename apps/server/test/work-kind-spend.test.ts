@@ -51,11 +51,11 @@ async function seed(c: NonNullable<typeof ctx>) {
   const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Add a skill" })).json() as { id: string };
   const now = Date.now();
   let n = 0;
-  const run = async (o: { origin?: string | null; wakeReason?: string; ticketId?: string | null; source?: string | null; cost?: Array<[string, number]>; ended?: boolean; agentId?: string; hoursAgo?: number }) => {
+  const run = async (o: { origin?: string | null; wakeReason?: string; ticketId?: string | null; source?: string | null; cost?: Array<[string, number]>; ended?: boolean; agentId?: string; hoursAgo?: number; changedAnything?: boolean | null; costCheck?: string | null }) => {
     const startedAt = new Date(now - (o.hoursAgo ?? 2) * HOUR - ++n * 1000);
     const [r] = await c.db
       .insert(runs)
-      .values({ companyId: c.company.id, agentId: o.agentId ?? c.ceo.id, ticketId: o.ticketId ?? null, origin: o.origin ?? null, fundingSourceId: o.source ?? null, startedAt, endedAt: o.ended === false ? null : new Date(startedAt.getTime() + 60_000) })
+      .values({ companyId: c.company.id, agentId: o.agentId ?? c.ceo.id, ticketId: o.ticketId ?? null, origin: o.origin ?? null, fundingSourceId: o.source ?? null, startedAt, endedAt: o.ended === false ? null : new Date(startedAt.getTime() + 60_000), changedAnything: o.changedAnything ?? null, costCheck: o.costCheck ?? null })
       .returning();
     // A run from before BOS-118 kept its reason only on the wake row that started it.
     if (o.wakeReason) await c.db.insert(wakes).values({ companyId: c.company.id, agentId: o.agentId ?? c.ceo.id, reason: o.wakeReason, status: "launched", runId: r!.id });
@@ -63,9 +63,9 @@ async function seed(c: NonNullable<typeof ctx>) {
     return r!;
   };
   // Outside tickets.
-  await run({ origin: "owner_chat", source: max!.id, cost: [[max!.id, 500_000]] });
-  await run({ origin: "owner_chat", source: max!.id, cost: [[max!.id, 300_000]] });
-  await run({ origin: "retro", source: router!.id, cost: [[router!.id, 200_000]] });
+  await run({ origin: "owner_chat", source: max!.id, cost: [[max!.id, 500_000]], changedAnything: true });
+  await run({ origin: "owner_chat", source: max!.id, cost: [[max!.id, 300_000]], changedAnything: false });
+  await run({ origin: "retro", source: router!.id, cost: [[router!.id, 200_000]], changedAnything: null, costCheck: "skipped:no_list_price" });
   // Recorded before the change: no origin, reason on the wake row, no account of its own (booked through its cost row).
   await run({ wakeReason: "wiki upkeep", cost: [[max!.id, 70_000]] });
   // No reason at all, and a reason no list names: both "Not itemised".
@@ -102,7 +102,8 @@ describe("Funding: what work outside tickets cost, by kind (BOS-3536)", () => {
     const o = w.outsideTickets;
 
     expect(kind(o, "chat")).toMatchObject({ runs: 2, costMicros: 800_000, bySource: { [max.id]: { runs: 2, costMicros: 800_000 } } });
-    expect(kind(o, "workflow_report")).toMatchObject({ runs: 1, costMicros: 200_000 });
+    expect(kind(o, "chat")).toMatchObject({ changedNothing: 1, changedRecorded: 2, unpricedRuns: 0 });
+    expect(kind(o, "workflow_report")).toMatchObject({ runs: 1, costMicros: 200_000, changedNothing: 0, changedRecorded: 0, unpricedRuns: 1 });
     // The pre-change run: reason from its wake row, account from its cost row.
     expect(kind(o, "wiki_upkeep")).toMatchObject({ runs: 1, costMicros: 70_000, bySource: { [max.id]: { runs: 1, costMicros: 70_000 } } });
     expect(kind(o, "colleagues")).toMatchObject({ runs: 1, costMicros: 0, bySource: { none: { runs: 1, costMicros: 0 } } });

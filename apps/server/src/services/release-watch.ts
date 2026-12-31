@@ -10,6 +10,8 @@ import { settings } from "../db/schema.js";
 import { HOST_WARNING_REASON } from "./alert-kinds.js";
 import type { ImageContainerEntry, ImageContainersReport } from "./host-facts.js";
 import type { NotifyInput } from "./notifications.js";
+import { serverCompany } from "./server-company.js";
+import { isStraightToOwner, raiseStraightCard } from "./work-kind-settings.js";
 
 const KEY = "release-watch";
 const UPDATER_WATCH_INCIDENT_SEEN_KEY = "updater_watch_incident_seen";
@@ -174,7 +176,7 @@ export type ReleaseWatchDeps = {
   /** BOS-4040: reads the saved ntfy publish route (url, topic, revealed token) to sync to the updater's watchman. */
   readNtfyRoute?: () => Promise<WatchNtfyRoute | null>;
   /** BOS-4040: wakes the CEO once when the updater watchman records an outage incident. */
-  wakeCeo?: (note: string, reason: string) => Promise<unknown>;
+  wakeCeo?: (note: string, reason: string, ownerCard?: () => Promise<boolean>) => Promise<unknown>;
   /** BOS-4655: called when the background updater poll reads fresh per-container readings. */
   onContainers?: (readings: ImageContainersReport) => Promise<unknown>;
 };
@@ -470,32 +472,42 @@ export function releaseWatchService(db: Db, deps: ReleaseWatchDeps) {
     if (seen?.id === inc.id) return false;
     const when = inc.recoveredAt ? `from ${inc.startedAt} to ${inc.recoveredAt}` : `starting at ${inc.startedAt}`;
     const alertFailed = inc.alertUndelivered === true || inc.outcome === "alert_failed";
+    const co = await serverCompany(db);
+    const straight = co ? await isStraightToOwner(db, co, "update_alerts") : false;
     let title: string;
-    let body: string;
+    let bodyBase: string;
     if (inc.outcome === "recovered") {
       title = "Boss Man recovered from an outage";
-      body = `Boss Man stopped answering (${inc.cause}) and the updater restarted it automatically (${inc.action}). Outage window: ${when}.${inc.evidenceFile ? " Diagnostics were saved before recovery." : ""} A report has been sent to the CEO.`;
+      bodyBase = `Boss Man stopped answering (${inc.cause}) and the updater restarted it automatically (${inc.action}). Outage window: ${when}.${inc.evidenceFile ? " Diagnostics were saved before recovery." : ""}`;
     } else if (inc.outcome === "recovered_externally") {
       title = "Boss Man is back up after an outage";
-      body = `Boss Man stopped answering (${inc.cause}; ${inc.action === "none" ? "no automatic restart ran" : `tried ${inc.action}`}). Outage window: ${when}.${alertFailed ? " The outside alert could not be delivered while down." : ""}${inc.evidenceFile ? " Diagnostics were saved before recovery." : ""} A report has been sent to the CEO.`;
+      bodyBase = `Boss Man stopped answering (${inc.cause}; ${inc.action === "none" ? "no automatic restart ran" : `tried ${inc.action}`}). Outage window: ${when}.${alertFailed ? " The outside alert could not be delivered while down." : ""}${inc.evidenceFile ? " Diagnostics were saved before recovery." : ""}`;
     } else {
       title = alertFailed ? "Boss Man outage recorded (outside alert failed)" : "Boss Man outage recorded by updater";
-      body = `Boss Man stopped answering (${inc.cause}; ${inc.action === "none" ? "no automatic restart ran" : `tried ${inc.action}`}). Outage window: ${when}.${alertFailed ? " The outside alert could not be delivered on any configured channel." : ""}${inc.evidenceFile ? " Diagnostics were saved before recovery." : ""} A report has been sent to the CEO.`;
+      bodyBase = `Boss Man stopped answering (${inc.cause}; ${inc.action === "none" ? "no automatic restart ran" : `tried ${inc.action}`}). Outage window: ${when}.${alertFailed ? " The outside alert could not be delivered on any configured channel." : ""}${inc.evidenceFile ? " Diagnostics were saved before recovery." : ""}`;
     }
+    const cardQuestion = `${title}. ${bodyBase} No agent checked this first because “Update and host alerts” is set to “Straight to me”.`;
+    const cardId = straight && co ? await raiseStraightCard(db, { companyId: co, dedupeKey: `updater-watch-incident:${inc.id}`, question: cardQuestion }) : null;
     await deps.notify({
-      companyId: null,
+      companyId: cardId ? co : null,
       agentId: null,
       level: "flag",
       noPush: true,
       title,
-      body,
+      body: straight ? bodyBase : `${bodyBase} A report has been sent to the CEO.`,
       link: "#/settings/updates",
+      ...(cardId ? { decisionId: cardId } : {}),
     });
     const pagedText = inc.paged ? "yes" : alertFailed ? "no (alert delivery failed)" : "no";
     await deps
       .wakeCeo?.(
         `The updater watchman recorded a Boss Man incident (${inc.id}) ${when}. Cause: ${inc.cause}. Action: ${inc.action}. Outcome: ${inc.outcome}. Owner phone paged: ${pagedText}.${inc.evidenceFile ? ` Pre-recovery evidence: ${inc.evidenceFile}.` : ""} Check server_status and investigate the root cause.`,
         HOST_WARNING_REASON,
+        async () => {
+          if (cardId) return true;
+          if (!co) return false;
+          return !!(await raiseStraightCard(db, { companyId: co, dedupeKey: `updater-watch-incident:${inc.id}`, question: cardQuestion }));
+        },
       )
       .catch((err: Error) => deps.log?.(`release-watch: waking the CEO about the watch incident failed: ${err.message}`));
     await db

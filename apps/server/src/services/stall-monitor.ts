@@ -96,6 +96,19 @@ const PROFILE_ROTATE_MS = 120_000;
 
 const defaultProfileUs = () => (process.env.NODE_ENV === "production" && process.env.BOSSMAN_STALL_PROFILE !== "0" ? 10_000 : 0);
 
+// BOS-5244: Node 22 keeps every monitorEventLoopDelay() histogram alive in PrincipalRealm.base_object_list even after
+// disable() (~360 KB native memory each). Pool disabled, reset histograms so repeated buildApp() calls in tests don't leak
+// ~80 MB per worker; lost on restart, harmless because it only recycles empty local diagnostic handles.
+const freeHistograms: ReturnType<typeof monitorEventLoopDelay>[] = [];
+/** Diagnostic/test helper: how many disabled event-loop histograms are currently parked for reuse. */
+export const freeHistogramCount = () => freeHistograms.length;
+const nsToMs = (n: number) => (Number.isFinite(n) ? Math.round(n / 1e6) : 0);
+const readLoopDelay = (h: ReturnType<typeof monitorEventLoopDelay>) => ({
+  p50: nsToMs(h.percentile(50)),
+  p99: nsToMs(h.percentile(99)),
+  max: nsToMs(h.max),
+});
+
 type CgroupCounters = { at: number; memoryHigh: number; memoryMax: number; throttledUs: number; memoryFullAvg10: number | null; cpuSomeAvg10: number | null; ioFullAvg10: number | null };
 
 async function readCgroup(dir: string): Promise<CgroupCounters | null> {
@@ -142,7 +155,8 @@ export function createStallMonitor(opts: StallMonitorOptions = {}): StallMonitor
   let worstMs = 0;
   let probe: NodeJS.Timeout | null = null;
   let observer: PerformanceObserver | null = null;
-  const histogram = monitorEventLoopDelay({ resolution: 20 });
+  let histogram: ReturnType<typeof monitorEventLoopDelay> | null = null;
+  let lastLoopDelay = { p50: 0, p99: 0, max: 0 };
   const profileUs = opts.profileIntervalUs ?? defaultProfileUs();
   const cgroupDir = opts.cgroupDir ?? "/sys/fs/cgroup";
   let profiler: LoopProfiler | null = null;
@@ -218,6 +232,8 @@ export function createStallMonitor(opts: StallMonitorOptions = {}): StallMonitor
   return {
     start() {
       if (probe) return;
+      histogram = freeHistograms.pop() ?? monitorEventLoopDelay({ resolution: 20 });
+      histogram.reset();
       histogram.enable();
       observer = new PerformanceObserver((list) => {
         const cutoff = performance.now() - 60_000;
@@ -269,7 +285,13 @@ export function createStallMonitor(opts: StallMonitorOptions = {}): StallMonitor
       profiler = null;
       observer?.disconnect();
       observer = null;
-      histogram.disable();
+      if (histogram) {
+        histogram.disable();
+        lastLoopDelay = readLoopDelay(histogram);
+        histogram.reset();
+        freeHistograms.push(histogram);
+        histogram = null;
+      }
     },
     requestStarted(key, route) {
       open.set(key, { route, startedAt: performance.now() });
@@ -303,7 +325,6 @@ export function createStallMonitor(opts: StallMonitorOptions = {}): StallMonitor
     },
     summary() {
       const hourAgo = sinceHours(new Date()).getTime();
-      const ns = (n: number) => (Number.isFinite(n) ? Math.round(n / 1e6) : 0);
       const gc: StallSummary["gc"] = {};
       for (const [k, v] of Object.entries(gcTotals)) gc[k] = { count: v.count, totalMs: Math.round(v.totalMs), maxMs: Math.round(v.maxMs) };
       return {
@@ -312,7 +333,7 @@ export function createStallMonitor(opts: StallMonitorOptions = {}): StallMonitor
         count,
         lastHour: recent.filter((s) => Date.parse(s.at) >= hourAgo).length,
         worstMs,
-        loopDelayMs: { p50: ns(histogram.percentile(50)), p99: ns(histogram.percentile(99)), max: ns(histogram.max) },
+        loopDelayMs: histogram ? readLoopDelay(histogram) : lastLoopDelay,
         gc,
         memory: memorySnapshot(),
         inFlight: open.size,

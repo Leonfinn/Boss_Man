@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { nudgeLabel, runHeldWords, RUN_HELD_REASONS, RUN_LABEL_REASON_MAX, runLabel, shortReason } from "../src/runs.js";
+import { isWakeReleaseReason, nudgeLabel, runHeldWords, RUN_HELD_REASONS, RUN_LABEL_REASON_MAX, runLabel, shortReason } from "../src/runs.js";
 
 describe("a held run's reason in plain words (BOS-3649)", () => {
   it("words each stored fair-share reason without 'concurrency'", () => {
@@ -13,6 +13,10 @@ describe("a held run's reason in plain words (BOS-3649)", () => {
 
   it("leaves a reason it does not know as it came", () => {
     expect(runHeldWords("quiet hours")).toBe("quiet hours");
+    expect(runHeldWords("held: Claude Code isn't installed on this runner yet")).toBe("Claude Code isn't installed on this runner yet");
+    expect(runHeldWords("holding while the agent's assigned ticket starts")).toBe("while the agent's assigned ticket starts");
+    expect(isWakeReleaseReason("released: the runner update waited 60 minutes")).toBe(true);
+    expect(isWakeReleaseReason("quiet hours")).toBe(false);
   });
 });
 

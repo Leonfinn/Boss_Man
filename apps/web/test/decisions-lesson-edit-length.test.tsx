@@ -41,6 +41,7 @@ describe("lesson card Edit over the limit (BOS-4651)", () => {
   it("shows the refusal in plain words by the note box and keeps the typed text", async () => {
     const bodies: Array<Record<string, unknown>> = [];
     stubFetchByUrl({
+      "/api/companies/c1/company-lessons": { lessons: [] },
       "/api/decisions/tally*": { open: 1, waiting: 0 },
       "/api/decisions/d1/answer": (_: string, init?: RequestInit) => {
         bodies.push(JSON.parse(String(init?.body)));

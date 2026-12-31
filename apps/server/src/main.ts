@@ -62,7 +62,7 @@ const leader = createLeader({
 const trustedProxies = (env.BOSSMAN_TRUSTED_PROXIES ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 const setupCode = await resolveInitialSetupCode({ db, master, env });
 
-const { app, modelPrices, webhooks, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, releaseResultWatch, secretScan, launcher, companyDelete, githubWatch, githubCalls, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, chatPush, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
+const { app, modelPrices, webhooks, linkSameLogin, sweepExpiredSessions, mailer, weeklySummary, mainCi, releaseWindow, releaseResultWatch, secretScan, launcher, companyDelete, githubWatch, githubCalls, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, runnerWatch, briefUpkeep, retro, scheduler, sweeps, wiki, watchdog, alerts, notes, chatPush, feedback, review, semantic, selfDeploy, deployWait, maintenance, runners, refreshSyntheticQuota, deploys, ledger } = await buildApp({
   db,
   master,
   setupCode,
@@ -73,6 +73,8 @@ const { app, modelPrices, webhooks, sweepExpiredSessions, mailer, weeklySummary,
   leader,
   // DR-049 point 1: an agent run starts only when its runner has proven the fence and the network guard (or the owner chose otherwise).
   requireRunnerProof: true,
+  // BOS-5187: no wake starts a run for an agent with no account connected; it waits until an AI plan is connected.
+  holdNoPlan: true,
   // BOS-3485: a run on a model with no price has the provider's own price read before its cost is saved.
   priceLookups: true,
   logger: true,
@@ -103,6 +105,7 @@ const checkLimit = checkLimitReconciler({
   companies: async () => readCompanyNeeds(db, scheduler.limits),
   // BOS-4032: one card while the runners and other containers are promised more memory than the machine has.
   onBudget: runnerBudgetWatch(db, {
+    imageInstall: env.BOSSMAN_IMAGE_INSTALL === "1",
     homeCompany: () => serverCompany(db, { notify: (n) => notes.notify(n) }),
     raise: async (input) => {
       const r = await alerts.raise(input);
@@ -282,7 +285,11 @@ leader.onPromote(async () => {
   void repairRunSourcesOnce(db, (m) => app.log.info(m), (input) => alerts.raise(input as Parameters<typeof alerts.raise>[0]).then(() => undefined)).catch((err) => app.log.warn({ err }, "run-source repair failed"));
   // BOS-3586: once after this ships, link a default-model agent with no account (the built-in Wiki Maintainer, an
   // older Default hire) to a subscription that can run it, so its row names the plan. Once, guarded; never on a read.
-  void linkUnpaidDefaultAgentsOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "unpaid-agent backfill failed"));
+  // BOS-4727: then, at every start and whether or not that worked, put an agent whose company login is proven to be a shared
+  // plan's own on that plan, and take one off whose login no longer is.
+  void linkUnpaidDefaultAgentsOnce(db, (m) => app.log.info(m))
+    .catch((err) => app.log.warn({ err }, "unpaid-agent backfill failed"))
+    .then(linkSameLogin);
   // BOS-4425: once after this ships, put the planner's plan back on approved plan-first tickets whose stored plan an
   // approver's note replaced. Guarded by a setting so it runs once; a failure leaves the guard unset for the next start.
   void repairOverwrittenPlansOnce(db, (m) => app.log.info(m)).catch((err) => app.log.warn({ err }, "plan repair failed"));
@@ -341,6 +348,6 @@ if (env.BOSSMAN_PORTAL_PORT) {
   // BOSSMAN_PORTAL_CLIENT_HEADER: which header names the visitor; default X-Forwarded-For, cf-connecting-ip only for Cloudflare.
   const portalHeader = parseClientHeader(env.BOSSMAN_PORTAL_CLIENT_HEADER);
   if (portalHeader.bad) console.warn(`BOSSMAN_PORTAL_CLIENT_HEADER: "${portalHeader.bad}" is not x-forwarded-for or cf-connecting-ip, using x-forwarded-for`);
-  const portal = await buildPortalApp({ feedback, webDir: env.BOSSMAN_WEB_DIR, secureCookies: env.BOSSMAN_INSECURE_COOKIES !== "1" && !trustedProxies.length, logger: true, trustedProxies: (env.BOSSMAN_PORTAL_TRUSTED_PROXY ?? "").split(/[\s,]+/).filter(Boolean), clientHeader: portalHeader.header, mailer, portalUrl: env.BOSSMAN_PORTAL_URL });
+  const portal = await buildPortalApp({ feedback, webDir: env.BOSSMAN_WEB_DIR, secureCookies: env.BOSSMAN_INSECURE_COOKIES !== "1" && !trustedProxies.length, logger: true, trustedProxies: (env.BOSSMAN_PORTAL_TRUSTED_PROXY ?? "").split(/[\s,]+/).filter(Boolean), clientHeader: portalHeader.header, mailer, portalUrl: env.BOSSMAN_PORTAL_URL, leader });
   await portal.listen({ host: env.HOST ?? "0.0.0.0", port: Number(env.BOSSMAN_PORTAL_PORT) });
 }

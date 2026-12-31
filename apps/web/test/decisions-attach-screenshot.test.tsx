@@ -44,6 +44,7 @@ function stub() {
   const answers: Array<Record<string, unknown>> = [];
   const uploads: Array<Record<string, unknown>> = [];
   const fetchMock = stubFetchByUrl({
+    "/api/companies/c1/company-lessons": { lessons: [] },
     "/api/decisions/tally*": { open: 1, waiting: 0 },
     "/api/companies/c1/images": (_: string, init?: RequestInit) => {
       uploads.push(JSON.parse(String(init?.body)));
@@ -184,6 +185,7 @@ describe("an option that promises a screenshot (BOS-2742)", () => {
     const answers: Array<Record<string, unknown>> = [];
     const other: Company = { id: "c2", name: "Other Co", mission: null, paused: false, agents: [] };
     stubFetchByUrl({
+      "/api/companies/c1/company-lessons": { lessons: [] },
       "/api/decisions/tally*": { open: 1, waiting: 0 },
       "/api/companies/c2/images": (url: string, init?: RequestInit) => {
         uploads.push({ url, body: JSON.parse(String(init?.body)) });
@@ -209,6 +211,7 @@ describe("an option that promises a screenshot (BOS-2742)", () => {
 
   it("shows a plain error next to the card's Attach file button when a file can't be added (BOS-4967)", async () => {
     stubFetchByUrl({
+      "/api/companies/c1/company-lessons": { lessons: [] },
       "/api/decisions/tally*": { open: 2, waiting: 0 },
       "/api/companies/c1/images": () => new Response(JSON.stringify({ error: "rejected", message: "This ticket already has 100 images." }), { status: 422, headers: { "content-type": "application/json" } }),
       "/api/decisions/d1/opened": {},

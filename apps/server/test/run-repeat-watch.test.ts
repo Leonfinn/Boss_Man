@@ -25,6 +25,25 @@ describe("run repeat watch: the signals", () => {
     expect(evaluateRun(facts({ calls: mixed }))).toBeNull();
   });
 
+  it("keys the repeated call on the whole-input hash, so different edits of one file are not a repeat", () => {
+    const edits = (n: number, same: boolean) =>
+      Array.from({ length: n }, (_, i) =>
+        call({ id: `e${i}`, title: "Edit", toolKind: "edit", input: "src/a.ts", inputHash: same ? "hash-one" : `hash-${i}` }),
+      );
+    expect(evaluateRun(facts({ calls: edits(REPEAT_CALLS, false) }))).toBeNull();
+    expect(evaluateRun(facts({ calls: edits(REPEAT_CALLS, true) }))?.repeat).toEqual({ what: "Edit: src/a.ts", count: REPEAT_CALLS });
+    // The same holds for Write and for reads of different parts of one file.
+    for (const c of [
+      { title: "Write", toolKind: "edit", input: "src/a.ts" },
+      { title: "Read", toolKind: "read", input: "src/a.ts" },
+    ]) {
+      const varied = Array.from({ length: REPEAT_CALLS }, (_, i) => call({ id: `v${c.title}${i}`, ...c, inputHash: `part-${i}` }));
+      expect(evaluateRun(facts({ calls: varied }))).toBeNull();
+      const identical = Array.from({ length: REPEAT_CALLS }, (_, i) => call({ id: `s${c.title}${i}`, ...c, inputHash: "part-one" }));
+      expect(evaluateRun(facts({ calls: identical }))?.repeat?.count).toBe(REPEAT_CALLS);
+    }
+  });
+
   it("never counts check waits or Boss Man's check tools as repeats", () => {
     const quick = calls(REPEAT_CALLS + 2, { title: "Run checks", toolKind: "execute", input: "scripts/check-quick.sh" });
     const vitest = calls(REPEAT_CALLS + 2, { title: "Run tests", toolKind: "execute", input: "npx vitest run test/a.test.ts" }).map((c) => ({ ...c, id: `v${c.id}` }));
@@ -149,6 +168,25 @@ describe("run repeat watch: the sweep", () => {
     expect(run!.stopReason).toBeNull();
     const [row] = await rows();
     expect(row!.detail).toMatchObject({ runId, sent: true, repeat: { count: REPEAT_CALLS } });
+  });
+
+  it("does not flag eight different edits of one file, but flags eight identical edits", async () => {
+    const varied = await liveRun({ title: "Varied edits" });
+    for (let i = 0; i < REPEAT_CALLS; i++) {
+      await toolCall(varied.runId, `ve${i}`, 1 + i * 0.1, { title: "Edit", toolKind: "edit", inputSummary: "src/a.ts", inputHash: `hash-${i}` });
+    }
+    expect(await watch().run(at(10))).toEqual({ told: 0, logged: 0 });
+    expect(wakes).toHaveLength(0);
+    const same = await liveRun({ title: "Same edits", startedMin: 5 });
+    for (let i = 0; i < REPEAT_CALLS; i++) {
+      await toolCall(same.runId, `se${i}`, 6 + i * 0.1, { title: "Edit", toolKind: "edit", inputSummary: "src/a.ts", inputHash: "same-hash" });
+    }
+    expect(await watch().run(at(15))).toEqual({ told: 1, logged: 0 });
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]!.note).toContain(`ran the same call ${REPEAT_CALLS} times.`);
+    expect(wakes[0]!.note).toContain("Repeated call: Edit: src/a.ts");
+    expect(wakes[0]!.note).toContain("Ticket title: Same edits");
+    expect(wakes[0]!.note).not.toContain("Varied edits");
   });
 
   it("a run that started after the pass's clock time is still marked, so the next pass and a fresh watch send no second note", async () => {

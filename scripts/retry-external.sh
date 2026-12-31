@@ -39,6 +39,7 @@ TRANSIENT_RE+='|too ?many ?requests|secondary rate limit'         # a 429 in wor
 TRANSIENT_RE+='|internal ?server ?error|bad ?gateway|service ?unavailable|gateway ?time-?out'
 TRANSIENT_RE+='|authzd|circuit breaker|twirp error internal'      # ghcr.io's permission service tripped (BOS-3478)
 TRANSIENT_RE+='|httpReadSeeker: failed open'                      # ghcr.io's blob host dropped one download (BOS-3988)
+TRANSIENT_RE+='|blob unknown to registry'                         # ghcr.io lost blobs during a push (BOS-5240)
 TRANSIENT_RE+='|: EOF$|unexpected EOF|early EOF|broken pipe|remote end hung up|RPC failed|unexpected disconnect'
 TRANSIENT_RE+='|handshake (timeout|failure)|gnutls_handshake|i/o timeout|context deadline exceeded|Client\.Timeout exceeded'
 TRANSIENT_RE+='|timed out|timeout awaiting'

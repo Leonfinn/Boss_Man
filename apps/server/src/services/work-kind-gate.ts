@@ -14,6 +14,7 @@ import { activity, agents, nudges, runs, settings } from "../db/schema.js";
 import { record } from "./activity.js";
 import { dayIn } from "./notification-week.js";
 import { findWikiKeeper } from "./project-brief.js";
+import { serverCompany } from "./server-company.js";
 import { recordUndeliveredMessage, wakeForPassedOnMessages } from "./undelivered-messages.js";
 import { DAILY_KEY_PREFIX, markDailyWiki, readSavedPositions } from "./work-kind-settings.js";
 
@@ -88,7 +89,9 @@ export function createWorkKindGate(db: Db, deps: { now: () => Date; log?: (m: st
       try {
         const [agent] = await db.select({ companyId: agents.companyId }).from(agents).where(eq(agents.id, input.agentId));
         if (!agent) return null;
-        const saved = await readSavedPositions(db, agent.companyId);
+        // BOS-5039: update and host alerts follow the setting of the company chosen to look after this server.
+        const settingsCompanyId = WAKE_REASON_KIND[input.reason] === "update_alerts" ? ((await serverCompany(db)) ?? agent.companyId) : agent.companyId;
+        const saved = await readSavedPositions(db, settingsCompanyId);
         if (!Object.keys(saved).length) return null;
         const [sender] = input.causedByRunId ? await db.select({ id: runs.agentId, companyId: agents.companyId }).from(runs).innerJoin(agents, eq(agents.id, runs.agentId)).where(eq(runs.id, input.causedByRunId)) : [];
         const facts: StepDownFacts = {

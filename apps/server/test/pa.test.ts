@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { RunnerCommand, RunnerEvent } from "@boss-man/shared";
+import { TOOLS_RETRY_NOTICE, type RunnerCommand, type RunnerEvent } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { agentChanges, agents, decisions, ownerChatMessages, paAnswers, runners, runs, tickets, wakes } from "../src/db/schema.js";
@@ -243,6 +243,24 @@ describe("the CEO's PA (R87)", () => {
     // The PA relay posts the CEO's words unchanged; the CEO's own chat reply also gets its what-changed line (BOS-758).
     expect((await c.thread(c.pa.id)).at(-1)).toMatchObject({ role: "assistant", text: "From the CEO:\n\nIt's on track." });
     expect((await ceoThread(c)).at(-1)).toMatchObject({ role: "assistant", text: "It's on track.\n\nNo changes made in this reply." });
+  });
+
+  it("a runner notice sent during the CEO's run is not relayed as the CEO's answer, and the real answer still is (BOS-4870)", async () => {
+    const c = await setup();
+    const { client } = await c.ask("Is checkout late?");
+    await client.callTool({ name: "pa_escalate", arguments: { summary: "Checkout is in backlog." } });
+    c.sent.length = 0;
+    await c.scheduler.tick();
+    const ceoRun = c.sent.find((x): x is Start => x.type === "run.start" && x.agentId === c.ceo.id)!;
+    await c.emit({ type: "run.update", runId: ceoRun.runId, update: { kind: "agent_message", text: TOOLS_RETRY_NOTICE } });
+    await c.settle();
+    expect((await c.thread(c.pa.id)).at(-1)).toMatchObject({ role: "assistant", text: "Passing this to the CEO." });
+    expect((await c.db.select().from(paAnswers)).every((r) => r.ceoRepliedAt === null)).toBe(true);
+
+    await c.emit({ type: "run.update", runId: ceoRun.runId, update: { kind: "agent_message", text: "It's on track." } });
+    await c.settle();
+    expect((await c.thread(c.pa.id)).at(-1)).toMatchObject({ role: "assistant", text: "From the CEO:\n\nIt's on track." });
+    expect((await c.db.select().from(paAnswers)).every((r) => r.ceoRepliedAt !== null)).toBe(true);
   });
 
   it("briefs a follow-up with the earlier unanswered message, and one CEO reply closes both (BOS-1392)", async () => {

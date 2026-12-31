@@ -11,6 +11,9 @@
 #       will list (the added "- " lines, as scripts/release-notes.sh and the gate read them). Section headings, other
 #       entries, other labels and the "Docs checked up to" line are never touched. A day whose section holds both
 #       already-labelled and unlabelled released entries gets a second label line, so only the released ones move.
+#       BOS-5158: a line already labelled for an image that is already released (a git tag v<version>, matching
+#       scripts/changelog-label.sh and scripts/release-notes.sh) is left under that label and not relabelled for this
+#       release. Such a line reached main after its own release's commit; it is not new in this release.
 #       Prints one line: how many labels it wrote. Writes nothing when every released entry is already labelled.
 #       Safe to run twice: a second run finds nothing unlabelled and changes nothing.
 #
@@ -27,6 +30,20 @@ NOT_YET_RE='^[*][*]Not in an image yet:[*][*]' # bracket form: awk -v would warn
 die() { echo "changelog-label-release: $*" >&2; exit 1; }
 need_version() { [[ "${1:-}" =~ $VERSION_RE ]] || die "version '${1:-}' is not like 0.1.0 or 0.1.0-beta.1"; }
 
+# Image labels already released (BOS-5158): every git tag v<version> names a published image, and a rehearsal's draft
+# makes no tag. Lines under one of these labels are left untouched, as in scripts/changelog-label.sh and
+# scripts/release-notes.sh.
+released_labels() {
+  local v="$1" t
+  while IFS= read -r t; do
+    t="${t#v}"
+    [[ "$t" =~ $VERSION_RE ]] || continue
+    [ "$t" != "$v" ] || continue
+    git rev-parse --verify -q "refs/tags/v$t^{commit}" >/dev/null 2>&1 || continue
+    printf '**In image %s**\n' "$t"
+  done < <(git for-each-ref --format='%(refname:short)' 'refs/tags/v*' 2>/dev/null || true)
+}
+
 cmd_label_release() {
   local v="${1:-}" prev="${2:-}" sha="${3:-}" f="${4:-$FILE}"
   need_version "$v"
@@ -41,11 +58,16 @@ cmd_label_release() {
   fi
   [ -n "$added" ] || { echo "changelog-label-release: nothing released in $FILE at ${sha:0:12}; labelled 0"; return 0; }
 
-  local addedf out
+  local addedf out rel
   addedf="$(mktemp)"; out="$addedf.out"
+  rel="$(released_labels "$v")"
   printf '%s\n' "$added" > "$addedf"
   printf '%s\n' "$text" |
-    awk -v v="$v" -v re="$NOT_YET_RE" -v want="**In image $v**" -v out="$out" '
+    awk -v v="$v" -v re="$NOT_YET_RE" -v want="**In image $v**" -v rel="$rel" -v out="$out" '
+      BEGIN {
+        m = split(rel, rl, "\n")
+        for (k = 1; k <= m; k++) if (rl[k] != "") old[rl[k]] = 1
+      }
       FNR == NR { released[$0] = 1; next }
       { line[FNR] = $0; last = FNR }
       END {
@@ -66,7 +88,7 @@ cmd_label_release() {
         m = 0; lastlab = 0
         for (i = 1; i <= last; i++) {
           if (line[i] ~ /^## /) { lastlab = 0; continue }
-          if (line[i] ~ /^[*][*](Not in an image yet:|In image )/)  { lastlab = (line[i] == want) ? 1 : -1; continue }
+          if (line[i] ~ /^[*][*](Not in an image yet:|In image )/)  { lastlab = (line[i] == want || (line[i] in old)) ? 1 : -1; continue }
           if (line[i] ~ /^- / && (line[i] in released) && lastlab == -1) {
             insert[i] = 1; m++; n++; lastlab = 1
           }

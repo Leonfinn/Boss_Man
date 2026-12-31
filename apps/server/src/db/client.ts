@@ -108,6 +108,9 @@ let migratedTemplate: Promise<Blob> | undefined;
 type PgliteClient = InstanceType<(typeof import("@electric-sql/pglite"))["PGlite"]>;
 type PoolEntry = { client: PgliteClient; tables: string; whichHaveRows: string };
 const idlePool: PoolEntry[] = [];
+// BOS-5244: openPglite() instances whose caller never called close() stay outside idlePool and keep ~250 MB of WASM memory
+// each across later files in a shared vitest worker; lost on restart, harmless because openPglite is test-only.
+const activePglites = new Set<PgliteClient>();
 
 async function listTables(client: PgliteClient): Promise<string> {
   const r = await client.query<{ tablename: string }>("select tablename from pg_tables where schemaname = 'public' order by tablename");
@@ -161,9 +164,16 @@ export async function closePglitePool(): Promise<void> {
   const parked = idlePool.splice(0);
   await Promise.all(parked.map((e) => e.client.close().catch(() => undefined)));
 }
-// BOS-1926: the test setup file closes the pool through this handle, so a test file that never loads the database code
-// (about a quarter of them) doesn't import pg, drizzle and the whole schema just to close nothing.
-(globalThis as { __bossmanClosePglitePool?: () => Promise<void> }).__bossmanClosePglitePool = closePglitePool;
+/** Tests (BOS-5244): close every parked AND still-open PGlite at the end of a test file so leaked handles never outlive it in a shared worker. */
+export async function closeAllPglites(): Promise<void> {
+  await closePglitePool();
+  const leaked = [...activePglites];
+  activePglites.clear();
+  await Promise.all(leaked.map((c) => c.close().catch(() => undefined)));
+}
+// BOS-1926 / BOS-5244: the test setup file closes parked and any leaked copies through this handle at file-end, so a test file
+// that never loads the database code (about a quarter of them) doesn't import pg, drizzle and the whole schema just to close nothing.
+(globalThis as { __bossmanClosePglitePool?: () => Promise<void> }).__bossmanClosePglitePool = closeAllPglites;
 
 /**
  * Tests and quick local runs: an in-process Postgres (PGlite), migrated with the same SQL.
@@ -196,10 +206,12 @@ export async function openPglite(dataDir?: string, opts: { logQuery?: (sql: stri
     }
     const parked = entry;
     const { client, tables } = entry;
+    activePglites.add(client);
     let closed = false;
     const close = async () => {
       if (closed) return;
       closed = true;
+      activePglites.delete(client);
       if (reuse) {
         try {
           // Back to the migrated, empty state: no rows, sequences from 1. If a test added or dropped a table, the copy is not the template any more.
@@ -218,7 +230,15 @@ export async function openPglite(dataDir?: string, opts: { logQuery?: (sql: stri
     return { db: drizzle(client, { schema, logger }) as unknown as Db, close, empty: () => emptyTables(parked) };
   }
   const client = new PGlite({ dataDir, extensions: { vector } });
+  activePglites.add(client);
   const db = drizzle(client, { schema, logger });
   await migrate(db, { migrationsFolder });
-  return { db: db as unknown as Db, close: () => client.close(), empty: async () => emptyTables(await poolEntry(client)) };
+  return {
+    db: db as unknown as Db,
+    close: () => {
+      activePglites.delete(client);
+      return client.close();
+    },
+    empty: async () => emptyTables(await poolEntry(client)),
+  };
 }

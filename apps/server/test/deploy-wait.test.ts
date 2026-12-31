@@ -261,9 +261,11 @@ describe("deploy wait (BOS-420)", () => {
     expect(card?.options).toEqual([KEEP_WAITING_MORE(30), UPDATE_NOW_ANYWAY, CANCEL_UPDATE]);
     expect(card?.recommendedOption).toBe(UPDATE_NOW_ANYWAY);
     expect(card?.question).toMatch(/waiting won't free the memory; the update replaces it/);
-    expect(card?.question).toMatch(/update now \(recommended\)/);
+    // BOS-3855: the Why line replaces the old "(recommended)" in the question, so the card says it once.
+    expect(card?.question).not.toMatch(/\(recommended\)/);
     // BOS-3643: one name, "trial", for the time the old copy is kept.
-    expect(card?.question).toContain("(the old copy stops when the trial ends). Keep waiting, update now (recommended), or cancel the update?");
+    expect(card?.question).toContain("(the old copy stops when the trial ends). Keep waiting, update now, or cancel the update?");
+    expect(card?.recommendedWhy).toBe("waiting won't free the memory, because the running server is what uses it; the update replaces it");
   });
 
   it("short memory that a fresh server wouldn't fix keeps 'keep waiting' as the recommendation", async () => {
@@ -279,6 +281,7 @@ describe("deploy wait (BOS-420)", () => {
     const [card] = await cards();
     expect(card?.recommendedOption).toBe(KEEP_WAITING_MORE(30));
     expect(card?.question).not.toMatch(/recommended/);
+    expect(card?.recommendedWhy).toBe("the safe choice. Boss Man stays on the version it runs now, and updating while the machine is busy could fail");
   });
 
   it("a request the host holds for memory is asked about after 30 minutes, and update now swaps it for an override", async () => {
@@ -748,7 +751,9 @@ describe("deploy wait (BOS-420)", () => {
     const [card] = await cards();
     expect(card!.options).toEqual([KEEP_WAITING_MORE(30), CANCEL_UPDATE]);
     expect(card!.recommendedOption).toBe(CANCEL_UPDATE);
-    expect(card!.question).toMatch(/stop waiting and apply the update by hand \(recommended\)/);
+    expect(card!.question).not.toMatch(/\(recommended\)/);
+    expect(card!.question).toContain("Keep waiting, or stop waiting and apply the update by hand?");
+    expect(card!.recommendedWhy).toBe("waiting won't free the memory. Cancelling only lifts the hold, so you can apply the update by hand");
     expect(w.sent).toEqual([]);
   });
 });

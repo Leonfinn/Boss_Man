@@ -1492,9 +1492,59 @@ function SharesBlock({ s, onSaved }: { s: FundingStatus; onSaved?: () => void })
               )}
             </>
           )}
+          <NotCovered s={s} />
         </>
       )}
     </section>
+  );
+}
+
+/**
+ * The agents a plan's shares don't hold because no account is chosen for them (BOS-4727), by company, with the way to
+ * bring them under a share. Nothing when there are none, or when the server is too old to say.
+ */
+function NotCovered({ s }: { s: FundingStatus }) {
+  const outside = s.outside;
+  if (outside === undefined || outside?.length === 0) return null;
+  const plan = s.source.name;
+  const company = (c: NonNullable<FundingStatus["outside"]>[number]) => (
+    <li key={c.companyId}>
+      <strong>{c.name}:</strong>{" "}
+      {c.agents.map((a, i) => (
+        <span key={a.id}>
+          {i > 0 && ", "}
+          <a href={`#/agents/${a.id}`}>{a.name}</a>
+        </span>
+      ))}
+      {!c.canChoose && (
+        <span className="muted share-uncovered-first">
+          {plan} can't be chosen for {c.name} yet. To allow it, give {c.name} the login {plan} uses. {c.name}'s agents then use {plan} in place of the Claude login they have now. Open <a href={`#/settings/${c.companyId}/secrets`}>{c.name}'s variables</a>. If CLAUDE_CODE_OAUTH_TOKEN is listed, press <strong>Remove</strong> beside it. Under <strong>Add</strong> choose <strong>Claude setup-token</strong>, under <strong>Value</strong> choose the saved login {plan} uses, choose <strong>Every agent in this company</strong>, then press <strong>Save</strong>.
+        </span>
+      )}
+    </li>
+  );
+  const shown = outside?.slice(0, 3) ?? [];
+  const more = outside?.slice(3) ?? [];
+  return (
+    <div className="share-uncovered" data-testid="shares-not-covered">
+      <h4>Not covered by a share</h4>
+      {!outside ? (
+        <p className="muted">Boss Man couldn't check which agents the shares miss. It tries again when this page next updates.</p>
+      ) : (
+        <>
+          <p>An agent with no account saved runs on its company's own Claude login or API key, so shares don't count or hold its work. If that login is this plan's, the work still uses up this plan.</p>
+          <ul>{shown.map(company)}</ul>
+          {more.length > 0 && (
+            <Fold stateKey={fundingFoldKey(s.source.id, "shares-not-covered")} label={`${more.length} more ${more.length === 1 ? "company" : "companies"}`}>
+              <ul>{more.map(company)}</ul>
+            </Fold>
+          )}
+          <p>
+            To bring an agent under the shares, open it, choose <strong>{plan}</strong> under <strong>Paid from</strong> (it may already be showing), then press <strong>Save</strong>.
+          </p>
+        </>
+      )}
+    </div>
   );
 }
 
@@ -1951,6 +2001,10 @@ export function WorkOutsideTickets({ company }: { company: Company }) {
           )}
           <KindTable id="work-kinds-outside" v={outside!} base={base} shareHead={shareHead} firstHead="Kind of work" totalLabel="Work outside tickets" showNotItemised />
           {zeroLine(outside!, view(w.checksOnTickets, sel), !!sel)}
+          <p className="muted" style={{ fontSize: 14, margin: 0 }} data-testid="work-kinds-settings-link">
+            <a href={`#/settings/${company.id}/work-outside`}>Turn any of these down in Settings → Work outside tickets</a>{" "}
+            (chat with you is always on)
+          </p>
           {w.checksOnTickets.kinds.length > 0 && (
             <>
               <h3 style={{ fontSize: 16, fontWeight: 600, margin: "8px 0 0" }}>Checks and chasers on tickets, last 14 days</h3>

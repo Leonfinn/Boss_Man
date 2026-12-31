@@ -6,6 +6,7 @@ import {
   savedPositionsOf,
   STEP_DOWN_REASONS,
   stepDownFor,
+  straightWarning,
   WAKE_REASON_KIND,
   WORK_KIND_ORDER,
   WORK_KIND_SWITCHES,
@@ -86,12 +87,13 @@ describe("what a wake becomes", () => {
           if (f.resumes) broken.add(`${reason} became ${step} though it resumes a run`);
           // A message waits only when a colleague sent it, with no ticket, and nobody waits on it as an answer.
           if (kind === "colleagues" && (step !== "pass_on" || !f.fromColleague || f.onTicket || f.answersThem)) broken.add(`${reason} became ${step}`);
-          // A request from another company is replaced by a card, never by nothing.
+          // A request from another company, update/host alert or security alert is replaced by a card, never by nothing.
           if (kind === "engagements" && (step !== "owner_card" || !f.hasOwnerCard)) broken.add(`${reason} became ${step}`);
+          if ((kind === "update_alerts" || kind === "security") && (step !== "owner_card" || f.onTicket || !f.hasOwnerCard)) broken.add(`${reason} became ${step}`);
           if (step === "off" && kind !== "wiki_upkeep") broken.add(`${reason} became off`);
         }
     expect([...broken]).toEqual([]);
-    for (const reason of ["owner_chat", "woken by owner", "decision answered", "ceo reply", "idle slot", "assigned"]) expect(Object.hasOwn(WAKE_REASON_KIND, reason) && !STEP_DOWN_REASONS.includes(reason), reason).toBe(true);
+    for (const reason of ["owner_chat", "woken by owner", "decision answered", "ceo reply", "idle slot", "assigned", "secret scan", "github security alert", "github secret alert"]) expect(Object.hasOwn(WAKE_REASON_KIND, reason) && !STEP_DOWN_REASONS.includes(reason), reason).toBe(true);
   });
 
   it("does each step-down at its position", () => {
@@ -107,5 +109,18 @@ describe("what a wake becomes", () => {
       expect(stepDownFor(reason, { ...NO_FACTS, hasOwnerCard: true }, { engagements: "straight" })).toBe("owner_card");
       expect(stepDownFor(reason, NO_FACTS, { engagements: "straight" })).toBeNull();
     }
+    for (const reason of ["update alert", "failed update", "host warning", "runner update: can't tell", "deploy left the server unchanged", "live commit not placed"]) {
+      expect(stepDownFor(reason, { ...NO_FACTS, hasOwnerCard: true }, { update_alerts: "straight" }), reason).toBe("owner_card");
+      expect(stepDownFor(reason, { ...NO_FACTS, hasOwnerCard: true, onTicket: true }, { update_alerts: "straight" }), reason).toBeNull();
+      expect(stepDownFor(reason, NO_FACTS, { update_alerts: "straight" }), reason).toBeNull();
+    }
+    for (const reason of ["github security", "github alerts unreadable"]) {
+      expect(stepDownFor(reason, { ...NO_FACTS, hasOwnerCard: true }, { security: "straight" }), reason).toBe("owner_card");
+      expect(stepDownFor(reason, { ...NO_FACTS, hasOwnerCard: true, onTicket: true }, { security: "straight" }), reason).toBeNull();
+      expect(stepDownFor(reason, NO_FACTS, { security: "straight" }), reason).toBeNull();
+    }
+    expect(straightWarning(0)).toContain("0 cards");
+    expect(straightWarning(1)).toContain("1 card ");
+    expect(straightWarning(14)).toContain("14 cards");
   });
 });

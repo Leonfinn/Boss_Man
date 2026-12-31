@@ -20,6 +20,8 @@ afterEach(async () => {
 const disk = (freeGb: number, totalGb = 100, reservedGb?: number) => () => ({ bsize: 1024, blocks: (totalGb * GB) / 1024, bavail: (freeGb * GB) / 1024, ...(reservedGb === undefined ? {} : { bfree: ((freeGb + reservedGb) * GB) / 1024 }) });
 
 async function setup(opts: { freeGb?: number; totalGb?: number; reservedGb?: number; at?: Date; dockerDf?: () => Promise<DockerDf | null>; workspacesBytes?: () => Promise<number | null>; runnerFolders?: () => Promise<RunnerFolders[]>; backupsBytes?: () => Promise<number | null>; containers?: () => Promise<ContainerReading[] | null>; containersStatus?: () => Promise<ContainersStatus | null>; imageInstall?: () => boolean; backupsReport?: () => Promise<BackupsReport | null> } = {}) {
+  await close?.();
+  close = undefined;
   const opened = await openPglite();
   close = opened.close;
   let clock = opts.at ?? new Date("2026-11-23T09:00:00Z");

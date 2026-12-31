@@ -296,6 +296,129 @@ reset_password_verdict() { # <1 when live container has dist/reset-password.js, 
   && ok "the password-reset check skips only when the container lacks dist/reset-password.js and the release predates the tool" \
   || bad "unexpected reset_password_verdict table: $(reset_password_verdict 1 "") $(reset_password_verdict 1 1) $(reset_password_verdict 0 "") $(reset_password_verdict 0 1)"
 
+# BOS-2904: names can carry a hash, so a project's runner and guard are found by label, never by a built name.
+find_name() { docker ps -a --filter "label=com.bossman.install=$1" --filter "label=boss-man.company=smoke" --filter "label=$2" --format '{{.Names}}' | awk 'NR==1'; }
+
+# BOS-4354 / BOS-5242: wait until a launcher has no runner work in flight. Either install's live server can trigger a
+# size-setting drain that recreates its smoke runner and guard under the same names (for example when the second install's
+# containers narrow the shared-host memory cap and push the first runner's current limit over budget); while that locked
+# job runs, the old container is absent and the new one may not be started yet.
+wait_launcher_idle() {
+  local fn="$1" label="$2" deadline=$((SECONDS + 30)) busy_out
+  while :; do
+    if busy_out="$("$fn" GET /busy 2>&1)"; then
+      case "$busy_out" in *'"busy":false'*) return 0 ;; esac
+    fi
+    [ "$SECONDS" -lt "$deadline" ] || { echo "note: the $label launcher was still busy after 30s: $busy_out"; return 1; }
+    sleep 2
+  done
+}
+
+# BOS-5242: read one install's smoke runner label and mounts (one docker inspect), guard running state and launcher listing
+# while its launcher is idle. A size-setting drain recreate can begin right after wait_launcher_idle returns busy:false,
+# leaving $rname/$gname briefly absent (Error: No such object) or the listing momentarily empty. Re-read at most once, and
+# only on a transient absence/not-running condition when the launcher is busy now or both containers are already back running.
+# Wrong labels, extra runners (>1 listed) or missing/stopped containers on an idle launcher are never masked.
+read_smoke_state() {
+  local fn="$1" label="$2" proj="$3" rname="$4" gname="$5" attempt r_info r_rc g_rc slugs busy_now r_now g_now tab=$'\t'
+  smoke_r_name="$rname"; smoke_g_name="$gname"; smoke_attempts=0
+  for attempt in 1 2; do
+    smoke_attempts="$attempt"
+    wait_launcher_idle "$fn" "$label" || true
+    [ -n "$smoke_r_name" ] || smoke_r_name="$(find_name "$proj" boss-man.launcher=1)"
+    [ -n "$smoke_g_name" ] || smoke_g_name="$(find_name "$proj" boss-man.netguard=1)"
+    r_rc=0; g_rc=0; smoke_label=""; smoke_mounts=""; smoke_guard_run=""
+    if [ -n "$smoke_r_name" ]; then
+      r_info="$(docker inspect --format '{{index .Config.Labels "com.bossman.install"}}{{"\t"}}{{range .Mounts}}{{.Name}} {{end}}' "$smoke_r_name" 2>&1)" || r_rc=$?
+      if [ "$r_rc" -eq 0 ]; then
+        smoke_label="${r_info%%"$tab"*}"
+        smoke_mounts="${r_info#*"$tab"}"
+      else
+        smoke_label="$r_info"
+      fi
+    else
+      r_rc=1; smoke_label="missing runner"
+    fi
+    if [ -n "$smoke_g_name" ]; then
+      smoke_guard_run="$(docker inspect --format '{{.State.Running}}' "$smoke_g_name" 2>&1)" || g_rc=$?
+    else
+      g_rc=1; smoke_guard_run="missing guard"
+    fi
+    smoke_list="$("$fn" GET /runners 2>&1)"
+    slugs="$( (printf '%s\n' "$smoke_list" | grep -o '"slug"' || true) | wc -l | tr -d ' ')"
+    if [ "$r_rc" -eq 0 ] && [ "$g_rc" -eq 0 ] && [ "$smoke_guard_run" = true ] && [ "$slugs" -ge 1 ]; then
+      return 0
+    fi
+    [ "$attempt" -eq 1 ] || return 0
+    busy_now="$("$fn" GET /busy 2>&1 || true)"
+    case "$busy_now" in *'"busy":true'*) continue ;; esac
+    [ -n "$smoke_r_name" ] || smoke_r_name="$(find_name "$proj" boss-man.launcher=1)"
+    [ -n "$smoke_g_name" ] || smoke_g_name="$(find_name "$proj" boss-man.netguard=1)"
+    if [ -n "$smoke_r_name" ] && [ -n "$smoke_g_name" ]; then
+      r_now="$(docker inspect --format '{{.State.Running}}' "$smoke_r_name" 2>&1 || true)"
+      g_now="$(docker inspect --format '{{.State.Running}}' "$smoke_g_name" 2>&1 || true)"
+      if [ "$r_now" = true ] && [ "$g_now" = true ]; then continue; fi
+    fi
+    return 0
+  done
+}
+
+# BOS-5242 self-test (no Docker daemon): prove read_smoke_state rides out a mid-recreate gap without masking real faults.
+smoke_state_selftest() {
+  local mode="$1" st="$T/smoke-state-$1"
+  mkdir -p "$st/bin"; printf '0\n' > "$st/n"; printf '0\n' > "$st/b"
+  printf '#!/bin/sh\nexit 0\n' > "$st/bin/sleep"
+  # shellcheck disable=SC2016 # written out as a fake docker script; variables expand when it runs
+  cat > "$st/bin/docker" <<'EOF'
+#!/bin/sh
+shift
+fmt="" target=""
+if [ "$1" = --format ]; then fmt="$2"; target="$3"; fi
+case "$fmt" in
+  *'Config.Labels'*)
+    nc=$(( $(cat "$SMOKE_ST/n") + 1 )); printf '%s\n' "$nc" > "$SMOKE_ST/n"
+    case "$SMOKE_MODE:$nc" in
+      ok:*|leak:*) printf 'p1\tp1_claude-pack \n' ;;
+      wrong_label:*) printf 'p2\tp1_claude-pack \n' ;;
+      busy_recreate:1|fast_recreate:1|removed:*) echo "Error: No such object: $target" >&2; exit 1 ;;
+      busy_recreate:*|fast_recreate:*) printf 'p1\tp1_claude-pack \n' ;;
+    esac ;;
+  *'State.Running'*)
+    case "$SMOKE_MODE" in
+      removed) echo "Error: No such object: $target" >&2; exit 1 ;;
+      *) echo true ;;
+    esac ;;
+esac
+EOF
+  chmod +x "$st/bin/sleep" "$st/bin/docker"
+  (
+    export PATH="$st/bin:$PATH" SMOKE_MODE="$mode" SMOKE_ST="$st"
+    fake_call() {
+      local bc
+      if [ "$2" = /busy ]; then
+        bc=$(( $(cat "$st/b") + 1 )); printf '%s\n' "$bc" > "$st/b"
+        if [ "$mode" = busy_recreate ] && [ "$bc" -eq 2 ]; then echo '200 {"busy":true,"jobs":1}'; else echo '200 {"busy":false,"jobs":0}'; fi
+      else
+        case "$mode" in
+          leak) echo '200 [{"slug":"smoke"},{"slug":"other"}]' ;;
+          busy_recreate) [ "$(cat "$st/n")" -le 1 ] && echo '200 []' || echo '200 [{"slug":"smoke"}]' ;;
+          *) echo '200 [{"slug":"smoke"}]' ;;
+        esac
+      fi
+    }
+    read_smoke_state fake_call test p1 r1 g1
+    printf '%s|%s|%s|%s|%s\n' "$smoke_attempts" "$smoke_label" "$smoke_mounts" "$smoke_guard_run" "$( (printf '%s\n' "$smoke_list" | grep -o '"slug"' || true) | wc -l | tr -d ' ')"
+  )
+}
+[ "$(smoke_state_selftest ok)" = "1|p1|p1_claude-pack |true|1" ] \
+  && [ "$(smoke_state_selftest busy_recreate)" = "2|p1|p1_claude-pack |true|1" ] \
+  && [ "$(smoke_state_selftest fast_recreate)" = "2|p1|p1_claude-pack |true|1" ] \
+  && [ "$(smoke_state_selftest removed)" = "1|Error: No such object: r1||Error: No such object: g1|1" ] \
+  && [ "$(smoke_state_selftest wrong_label)" = "1|p2|p1_claude-pack |true|1" ] \
+  && [ "$(smoke_state_selftest leak)" = "1|p1|p1_claude-pack |true|2" ] \
+  && ok "read_smoke_state retries once on a mid-recreate gap and never masks a missing runner, wrong label or extra runner" \
+  || bad "read_smoke_state self-test failed: ok=$(smoke_state_selftest ok) busy=$(smoke_state_selftest busy_recreate) fast=$(smoke_state_selftest fast_recreate) removed=$(smoke_state_selftest removed) label=$(smoke_state_selftest wrong_label) leak=$(smoke_state_selftest leak)"
+
 # ---- The real install ----
 if [ -z "${INSTALL_RELEASE_JSON:-}" ]; then
   echo "skip: real install (set INSTALL_RELEASE_JSON to run it)"
@@ -492,8 +615,6 @@ const fs=require("fs");const [m,p,b]=process.argv.slice(1);
 fetch("http://127.0.0.1:3105"+p,{method:m,headers:{authorization:"Bearer "+fs.readFileSync("/run/launcher/key","utf8").trim(),"content-type":"application/json"},body:b||undefined})
  .then(async r=>{console.log(r.status+" "+await r.text());process.exit(r.status<300?0:1)}).catch(e=>{console.log(String(e));process.exit(1)})' "$@"; }
 out="$(call PUT /runners/smoke "{\"token\":\"$tok\"}" 2>&1)" && ok "the launcher started a runner from the published image" || bad "runner start: $out"
-# BOS-2904: names can carry a hash, so a project's runner and guard are found by label, never by a built name.
-find_name() { docker ps -a --filter "label=com.bossman.install=$1" --filter "label=boss-man.company=smoke" --filter "label=$2" --format '{{.Names}}' | awk 'NR==1'; }
 img="$(docker inspect --format '{{.Config.Image}}' "$(find_name "$P" boss-man.launcher=1)" 2>/dev/null)"
 want="$(grep '^BOSSMAN_REGISTRY=' "$T/run.env" | cut -d= -f2)/boss-man-runner@$(grep '^BOSSMAN_RUNNER_DIGEST=' "$T/run.env" | cut -d= -f2)"
 [ "$img" = "$want" ] && ok "the runner runs the digest from release.json" || bad "runner image is '$img', wanted '$want'"
@@ -544,18 +665,7 @@ base_port="${INSTALL_HOST_PORT:-31100}"; base_portal="${INSTALL_PORTAL_PORT:-311
   echo "BOSSMAN_FRONT_PROXY_IP=172.30.1.18"
 } > "$T/run2.env"
 dc2() { docker compose -p "$P2" --env-file "$T/run2.env" -f docker-compose.images.yml --profile images "$@"; }
-# wait_first_idle: wait until the first launcher has no runner work in flight. Its server's size-setting drain can recreate the runner
-# and guard (BOS-4354), and while that job runs the old container is absent and the new one may not be started yet.
-wait_first_idle() {
-  local deadline=$((SECONDS + 30)) busy_out
-  while :; do
-    if busy_out="$(call GET /busy 2>&1)"; then
-      case "$busy_out" in *'"busy":false'*) return 0 ;; esac
-    fi
-    [ "$SECONDS" -lt "$deadline" ] || { echo "note: the first launcher was still busy after 30s: $busy_out"; return 1; }
-    sleep 2
-  done
-}
+wait_first_idle() { wait_launcher_idle call first; }
 wait_first_idle || true
 R1="$(find_name "$P" boss-man.launcher=1)"; G1="$(find_name "$P" boss-man.netguard=1)"
 p_before_pairs="$(docker ps -a --filter "label=com.bossman.install=$P" --format '{{.ID}} {{.Names}}' | sort)"
@@ -585,15 +695,17 @@ const fs=require("fs");const [m,p,b]=process.argv.slice(1);
 fetch("http://127.0.0.1:3105"+p,{method:m,headers:{authorization:"Bearer "+fs.readFileSync("/run/launcher/key","utf8").trim(),"content-type":"application/json"},body:b||undefined})
  .then(async r=>{console.log(r.status+" "+await r.text());process.exit(r.status<300?0:1)}).catch(e=>{console.log(String(e));process.exit(1)})' "$@"; }
 out2="$(call2 PUT /runners/smoke "{\"token\":\"$tok\"}" 2>&1)" && ok "the second launcher started a runner with the same company name as the first install's" || bad "second install runner start: $out2"
-R2="$(find_name "$P2" boss-man.launcher=1)"; G2="$(find_name "$P2" boss-man.netguard=1)"
-mounts1="$(docker inspect --format '{{range .Mounts}}{{.Name}} {{end}}' "$R1" || true)"
-mounts2="$(docker inspect --format '{{range .Mounts}}{{.Name}} {{end}}' "$R2" || true)"
-# BOS-2904 criterion 1: same company, two installs, two runners and two guards, each stamped with its own install label, each launcher
-# listing only its own; stopping and removing the second's leaves the first's alone (checked again after remove_second below).
-[ -n "$R1" ] && [ "$R1" != "$R2" ] && [ "$(docker inspect --format '{{index .Config.Labels "com.bossman.install"}}' "$R1")" = "$P" ] && [ "$(docker inspect --format '{{index .Config.Labels "com.bossman.install"}}' "$R2")" = "$P2" ] && ok "same company in both installs: two runners, each with its own install label" || bad "runner names or labels: $R1 / $R2"
-[ -n "$G1" ] && [ "$G1" != "$G2" ] && [ "$(docker inspect --format '{{.State.Running}}' "$G1" "$G2" 2>&1 | tr '\n' ' ')" = "true true " ] && ok "each runner has its own running guard" || bad "the two guards: $(docker ps -a --format '{{.Names}} {{.Status}}' --filter label=boss-man.netguard=1 | tr '\n' ';')"
-l2="$(call2 GET /runners 2>&1)"; l1="$(call GET /runners 2>&1)"
-{ [ "$(echo "$l1" | grep -o '"slug"' | wc -l)" = 1 ] && [ "$(echo "$l2" | grep -o '"slug"' | wc -l)" = 1 ]; } && ok "each launcher lists exactly one runner (its own)" || bad "launcher listings: first [$l1] second [$l2]"
+# BOS-2904 criterion 1 & BOS-5242: same company, two installs, two runners and two guards, each stamped with its own install
+# label, each launcher listing only its own; stopping and removing the second's leaves the first's alone (checked again after
+# remove_second below). Read each install's state while its launcher is idle so a live settings-drain recreate cannot leave a
+# container momentarily absent between two docker inspects.
+read_smoke_state call first "$P" "$R1" "$G1"
+r1_label="$smoke_label"; mounts1="$smoke_mounts"; g1_run="$smoke_guard_run"; l1="$smoke_list"
+read_smoke_state call2 second "$P2" "" ""
+R2="$smoke_r_name"; G2="$smoke_g_name"; r2_label="$smoke_label"; mounts2="$smoke_mounts"; g2_run="$smoke_guard_run"; l2="$smoke_list"
+[ -n "$R1" ] && [ "$R1" != "$R2" ] && [ "$r1_label" = "$P" ] && [ "$r2_label" = "$P2" ] && ok "same company in both installs: two runners, each with its own install label" || bad "runner names or labels: $R1 ($r1_label) / $R2 ($r2_label)"
+[ -n "$G1" ] && [ "$G1" != "$G2" ] && [ "$g1_run $g2_run" = "true true" ] && ok "each runner has its own running guard" || bad "the two guards ($g1_run / $g2_run): $(docker ps -a --format '{{.Names}} {{.Status}}' --filter label=boss-man.netguard=1 | tr '\n' ';')"
+{ [ "$( (printf '%s\n' "$l1" | grep -o '"slug"' || true) | wc -l | tr -d ' ')" = 1 ] && [ "$( (printf '%s\n' "$l2" | grep -o '"slug"' || true) | wc -l | tr -d ' ')" = 1 ]; } && ok "each launcher lists exactly one runner (its own)" || bad "launcher listings: first [$l1] second [$l2]"
 case " $mounts1" in *" ${P}_claude-pack "*) ok "the first install's runner mounts ${P}_claude-pack" ;; *) bad "the first install's runner mounts: $mounts1" ;; esac
 case " $mounts2" in *" ${P2}_claude-pack "*) ok "the second install's runner mounts ${P2}_claude-pack" ;; *) bad "the second install's runner mounts: $mounts2 (launcher env: $(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${P2}-launcher" | grep -E '^BOSSMAN_(CLAUDE_PACK_VOLUME|INSTALL_LABEL|STACK)=' | tr '\n' ' '))" ;; esac
 case "$mounts1$mounts2" in *"boss-man-claude-pack"*) bad "a runner mounts the shared boss-man-claude-pack (first: $mounts1; second: $mounts2)" ;; *) ok "no runner mounts a shared boss-man-claude-pack" ;; esac
@@ -601,30 +713,44 @@ case "$mounts1$mounts2" in *"boss-man-claude-pack"*) bad "a runner mounts the sh
 remove_second
 left2="$(docker ps -a --format '{{.Names}}' --filter "label=com.bossman.install=$P2"; docker volume ls -q --filter "name=^${P2}_"; docker volume ls -q --filter "label=com.bossman.install=$P2")"
 [ -z "$left2" ] && ok "removing the second install left nothing of it behind" || bad "second install left: ${left2//$'\n'/ }"
-wait_first_idle || true
-p_after_pairs="$(docker ps -a --filter "label=com.bossman.install=$P" --format '{{.ID}} {{.Names}}' | sort)"
-p_after="$(printf '%s\n' "$p_after_pairs" | cut -d' ' -f1 | tr '\n' ' ')"
-p_after_names="$(printf '%s\n' "$p_after_pairs" | cut -d' ' -f2 | tr '\n' ' ')"
 # The first install is live the whole time: its own updater may start a container of its own (a check or standby container) between the two
-# reads (BOS-2979), and its own server may recreate its runner and guard once its size settings reach the launcher (BOS-4354). So a
+# reads (BOS-2979), and its own server may recreate its runner and guard once its size settings reach the launcher (BOS-4354, BOS-5242). So a
 # container that only appears is listed, with its name, but is not a fault of the second's removal. Only the runner and guard may be
 # replaced under the same name (the settings drain recreates those two); any other first-install container whose id changed, or whose
 # id and name are both gone, was removed. When the runner or guard was replaced, the launcher's log must show no self-heal or guard
 # reconcile since before the second install, which would mean it was re-made after being removed instead of recreated by the drain.
-p_lost=""
-p_replaced=""
-while read -r id name; do
-  [ -n "$id" ] || continue
-  case " $p_after" in *" $id "*) continue ;; esac
-  case " $p_after_names" in
-    *" $name "*)
-      case " $R1 $G1 " in
-        *" $name "*) p_replaced="$p_replaced $name" ;;
-        *) p_lost="$p_lost $id" ;;
-      esac ;;
-    *) p_lost="$p_lost $id" ;;
-  esac
-done <<< "$p_before_pairs"
+# A queued drain step can also begin recreating $R1/$G1 right after wait_first_idle returns; re-snapshot at most once only if every
+# missing container is $R1/$G1 (never a core container) and the launcher is busy or $R1/$G1 are already back running.
+for after_attempt in 1 2; do
+  wait_first_idle || true
+  p_after_pairs="$(docker ps -a --filter "label=com.bossman.install=$P" --format '{{.ID}} {{.Names}}' | sort)"
+  p_after="$(printf '%s\n' "$p_after_pairs" | cut -d' ' -f1 | tr '\n' ' ')"
+  p_after_names="$(printf '%s\n' "$p_after_pairs" | cut -d' ' -f2 | tr '\n' ' ')"
+  p_lost=""
+  p_lost_core=""
+  p_replaced=""
+  while read -r id name; do
+    [ -n "$id" ] || continue
+    case " $p_after" in *" $id "*) continue ;; esac
+    case " $p_after_names" in
+      *" $name "*)
+        case " $R1 $G1 " in
+          *" $name "*) p_replaced="$p_replaced $name" ;;
+          *) p_lost="$p_lost $id"; p_lost_core="$p_lost_core $name" ;;
+        esac ;;
+      *)
+        p_lost="$p_lost $id"
+        case " $R1 $G1 " in *" $name "*) ;; *) p_lost_core="$p_lost_core $name" ;; esac ;;
+    esac
+  done <<< "$p_before_pairs"
+  r1_after_run="$(docker inspect --format '{{.State.Running}}' "$R1" 2>&1 || true)"
+  if [ -z "$p_lost" ] && [ "$r1_after_run" = true ]; then break; fi
+  [ "$after_attempt" -eq 1 ] && [ -z "$p_lost_core" ] || break
+  after_busy="$(call GET /busy 2>&1 || true)"
+  case "$after_busy" in *'"busy":true'*) continue ;; esac
+  if [ "$(docker inspect --format '{{.State.Running}}' "$R1" 2>&1 || true)" = true ] && [ "$(docker inspect --format '{{.State.Running}}' "$G1" 2>&1 || true)" = true ]; then continue; fi
+  break
+done
 p_new=""
 for id in $p_after; do case " $p_before" in *" $id "*) ;; *) p_new="$p_new $id" ;; esac; done
 if [ -n "$p_new" ]; then
@@ -646,7 +772,7 @@ if [ -n "$p_replaced" ]; then
   esac
 fi
 [ -z "$p_lost" ] && ok "none of the first install's containers disappeared when the second was removed" || bad "the first install lost containers: [$p_lost ] before [$p_before] after [$p_after]"
-[ "$(docker inspect --format '{{.State.Running}}' "$R1")" = true ] && ok "the first install's runner still runs" || bad "the first install's runner stopped when the second was removed"
+[ "$r1_after_run" = true ] && ok "the first install's runner still runs" || bad "the first install's runner stopped when the second was removed ($r1_after_run)"
 curl -fs -o /dev/null "http://127.0.0.1:${base_port}/api/health" && ok "the first install still answers after the second was removed" || bad "the first install stopped answering after the second was removed"
 [ -n "$(docker volume ls -q --filter "name=^${P}_claude-pack\$")" ] && ok "the first install's pack volume is untouched" || bad "the first install's pack volume is gone"
 

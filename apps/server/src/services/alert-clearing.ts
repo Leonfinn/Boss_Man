@@ -29,7 +29,7 @@ import { backupFreshReason } from "./daily-backup.js";
 import { sweepStepOkReason } from "./sweep-step-guard.js";
 import { hostWarningGoneReason } from "./host-warnings.js";
 import { releaseResultWatchOkReason } from "./release-result-watch.js";
-import { runnerMemoryFitsReason } from "./check-limit.js";
+import { reservedMemoryOkReason, runnerMemoryFitsReason } from "./check-limit.js";
 import { ceoCardAnsweredReason } from "./owner-follow-up.js";
 import { expectationMetReason, updateWaitGoneReason, trendUpReason } from "./stuck-ledger.js";
 import { featureHasOpenDeliveryTickets } from "./stuck-ledger-readback.js";
@@ -96,6 +96,8 @@ export type ClearWhen =
   | { kind: "serverCalm"; rule: "memory" | "freezes" }
   /** BOS-4032: the runner-memory-over card: the launcher's last budget fits the machine. */
   | { kind: "runnerMemoryFits" }
+  /** BOS-4103: the reserved-memory-near card: the server's and database's memory is under 70% of their limits. */
+  | { kind: "reservedMemoryOk" }
   /**
    * The owner's held-off-portal card (BOS-1358): the feature's portal place is settled some other way —
    * someone ticked it on, or marked it keep-off by hand — so asking is no longer needed.
@@ -251,6 +253,9 @@ export function clearWhenOf(context: unknown): ClearWhen[] {
         break;
       case "runnerMemoryFits":
         out.push({ kind: "runnerMemoryFits" });
+        break;
+      case "reservedMemoryOk":
+        out.push({ kind: "reservedMemoryOk" });
         break;
       case "featurePortalSettled":
         if (typeof c.featureId === "string") out.push({ kind: "featurePortalSettled", featureId: c.featureId });
@@ -441,7 +446,7 @@ const SAYS_PROBLEM_GONE = new Set<ClearWhen["kind"]>([
   "accountRanOk", "addonRunning", "agentRanOk", "backupFresh", "ceoStartCauseGone", "chatgptSignedIn", "checkFailureQuiet", "companyRanOk", "costBackInBand",
   "featureHasTicket", "folderUnderCeiling", "fundingFiguresAgree", "googleAgyStarts", "googleSignedIn", "hostWarningGone",
   "idleSlotsGone", "landingTurnEnded", "limitReset", "mainGreen", "mergeFailuresCalm", "mergeStallGone", "noReviewerGone",
-  "queueGrowthOver", "quickChecksWithinCeiling", "releaseResultWatchOk", "runnerConnected", "runnerMemoryFits", "secretReplaced", "serverCalm",
+  "queueGrowthOver", "quickChecksWithinCeiling", "releaseResultWatchOk", "reservedMemoryOk", "runnerConnected", "runnerMemoryFits", "secretReplaced", "serverCalm",
   "stuckTrendCalm", "sweepStepOk", "unpricedModelGone",
 ]);
 
@@ -572,6 +577,8 @@ export function alertClearing(db: Db, deps: AlertClearingDeps) {
         return backupFreshReason(db, (deps.now ?? (() => new Date()))());
       case "runnerMemoryFits":
         return runnerMemoryFitsReason(db, (deps.now ?? (() => new Date()))());
+      case "reservedMemoryOk":
+        return reservedMemoryOkReason(db, (deps.now ?? (() => new Date()))());
       case "costBackInBand":
         return backInBandReason(db, c.companyId, card.createdAt);
       case "unpricedModelGone":

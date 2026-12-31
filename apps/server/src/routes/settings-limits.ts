@@ -9,10 +9,10 @@ import { RISK_TIERS, SENIOR_DEV, riskSummary } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { stagingReachable } from "../mcp-common.js";
 import { agents, companies, runners as runnersTable, settings } from "../db/schema.js";
-import { DEFAULT_AGENT_WIP_LIMIT, DEFAULT_IN_HAND_LIMITS, readInHandLimits, readWipLimits, WORK_IN_HAND_KEY } from "../services/agent-wip.js";
+import { DEFAULT_AGENT_WIP_LIMIT, DEFAULT_IN_HAND_LIMITS, readInHandLimits, readWipLimits, WORK_IN_HAND_KEY, workInHandByCompany } from "../services/agent-wip.js";
 import { checkQueue, DEFAULT_CHECK_SLOTS, MACHINE_TAKES, MAX_CHECK_SLOTS } from "../services/check-queue.js";
 import { DEFAULT_BACKGROUND_LANE_AGE_MINUTES, MAX_BACKGROUND_LANE_AGE_MINUTES } from "../services/check-gate.js";
-import { agentsAtOnce, CHECK_MEMORY_CEILING_BYTES, checksRunHere, limitReason, memoryLine, readCompanyNeeds, offWhy, readRunnerAgents, runnerOff } from "../services/check-limit.js";
+import { agentsAtOnce, CHECK_MEMORY_CEILING_BYTES, checksRunHere, limitReason, memoryLine, readCompanyNeeds, offWhy, readRunnerAgents, runnerDue } from "../services/check-limit.js";
 import type { checkDispatcher } from "../services/check-dispatcher.js";
 import type { mainCiService } from "../services/main-ci.js";
 import { MEMORY_MB_MAX, MEMORY_MB_MIN, THREADS_MAX, type CheckWorkersService } from "../services/check-workers.js";
@@ -135,7 +135,7 @@ export function settingsLimitsRoutes(
       const companyNeeds = before && before.budget !== undefined ? await readCompanyNeeds(db, scheduler.limits) : undefined;
       await launch.setChecks(await checkQueueSvc.slots(), await readRunnerAgents(db, scheduler.limits), companyNeeds);
       const lc = await launch.checks();
-      if (lc?.runners.some((r) => runnerOff(r, lc))) {
+      if (lc?.runners.some((r) => runnerDue(r, lc))) {
         await maintenance.start({ kind: "settings", why: `you saved Limits and checks, and ${offWhy(lc)}` }); // leader-only
         return true;
       }
@@ -159,7 +159,12 @@ export function settingsLimitsRoutes(
   // BOS-4466: the limit on work in hand (first start to merge, whatever the column): per agent, per company, and how many of the
   // company's places are kept. Owner only: no agent tool or route writes this setting (a test lists every writer of the key), and
   // each change leaves a line on every company's history. There is no "no limit": the limit is the point.
-  const inHandView = async () => ({ ...(await readInHandLimits(db)), defaults: DEFAULT_IN_HAND_LIMITS, inProgressPerAgent: (await readWipLimits(db)).agent });
+  const inHandView = async () => ({
+    ...(await readInHandLimits(db)),
+    defaults: DEFAULT_IN_HAND_LIMITS,
+    inProgressPerAgent: (await readWipLimits(db)).agent,
+    byCompany: await workInHandByCompany(db, now?.() ?? new Date()),
+  });
   owner.get("/api/work-in-hand-limits", async () => inHandView());
   owner.put("/api/work-in-hand-limits", async (req) => {
     const value = z
@@ -199,8 +204,8 @@ export function settingsLimitsRoutes(
           shared: !!lc.budget,
           // BOS-5070: false when no runner has a limit (Docker reports 0), so the "a limit is a cap" note is left out.
           hasMemoryLimit: lc.runners.some((r) => r.memoryBytes > 0),
-          // Each runner against its own share, by the reconciler's rule (runnerOff), so this clears once they are recreated.
-          pending: lc.runners.filter((r) => runnerOff(r, lc)).length,
+          // Each runner against its own share, by the reconciler's rule (runnerDue), so this clears once they are recreated.
+          pending: lc.runners.filter((r) => runnerDue(r, lc)).length,
           applying: hold?.kind === "settings",
         }
       : null;

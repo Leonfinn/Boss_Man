@@ -10,10 +10,11 @@ import { SHARE_HELD_LIKE, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, runs, settings, tickets, wakes } from "../db/schema.js";
 import type { ClearWhen } from "./alert-clearing.js";
-import { isWorkingRun, queueStartHold, ticketIsBlocked } from "./agent-wip.js";
+import { inHandHold, inHandReads, isWorkingRun, queueStartHold, ticketIsBlocked } from "./agent-wip.js";
 import { USED_UP_LIKE } from "./account-used-up.js";
 import { openTicketNaming, ownerFollowUp } from "./owner-follow-up.js";
 import { faultFoldKey, idleSlotsStretchKey, idleSlotsStretchOwnerKey, openFault, type DetectedFault } from "./stuck-ledger-detectors.js";
+import { NO_PLAN_REASON } from "./wake-reasons.js";
 
 export const NOTHING_RUNNING_AFTER_MS = 15 * 60_000;
 /** How long the CEO card has stood before the owner gets a notice. */
@@ -42,22 +43,30 @@ export async function nothingRunningFacts(db: Db, companyId: string, now: Date):
     .where(and(eq(tickets.companyId, companyId), inArray(tickets.systemState, ["ready", "in_progress"]), eq(agents.paused, false), isNull(agents.retiredAt)))
     .orderBy(asc(tickets.createdAt));
   const waiting: WaitingTicket[] = [];
+  const handReads = inHandReads(db);
   for (const { ticket: t, agent } of open) {
-    // BOS-4284: a ticket Boss Man itself is holding in Ready (the BOS-1489 new-starts hold, because the merge queue or the
-    // check queue is over its limit) is not waiting for work: Boss Man will start it by itself when the queue is shorter.
+    // BOS-4284 / BOS-4468: a ticket Boss Man itself is holding in Ready (the BOS-1489 queue limit or the BOS-4466
+    // work-in-hand limit) is not waiting for work: Boss Man starts it by itself when there is room.
     // Counting it here raised "no work run" cards the CEO could do nothing about (seen 13 Dec, BOS-4283).
     if (t.systemState === "ready" && (await queueStartHold(db, t))) continue;
+    if (t.systemState === "ready" && !t.firstStartedAt && !t.mergedAt && (await inHandHold(db, t, handReads)).hold) continue;
     waiting.push({ id: t.id, number: t.number ?? null, title: t.title, agent, agentId: t.assigneeAgentId!, why: await whyNotRunning(db, t, now) });
   }
   return { workRuns, waiting };
 }
 
-/** Agents of the company with a wake held for a used-up account (BOS-3714) or for the company's share (DR-099): both name their own end. */
+/** Agents of the company with a wake held for a used-up account (BOS-3714), the company's share (DR-099) or a missing AI account (BOS-5187). */
 async function accountHeldAgentIds(db: Db, companyId: string): Promise<Set<string>> {
   const rows = await db
     .selectDistinct({ agentId: wakes.agentId })
     .from(wakes)
-    .where(and(eq(wakes.companyId, companyId), eq(wakes.status, "deferred"), or(like(wakes.statusReason, USED_UP_LIKE), like(wakes.statusReason, SHARE_HELD_LIKE))));
+    .where(
+      and(
+        eq(wakes.companyId, companyId),
+        inArray(wakes.status, ["queued", "deferred"]),
+        or(eq(wakes.statusReason, NO_PLAN_REASON), like(wakes.statusReason, USED_UP_LIKE), like(wakes.statusReason, SHARE_HELD_LIKE)),
+      ),
+    );
   return new Set(rows.map((r) => r.agentId));
 }
 
@@ -74,7 +83,7 @@ async function whyNotRunning(db: Db, t: typeof tickets.$inferSelect, now: Date):
     const until = wake.notBefore && wake.notBefore.getTime() > now.getTime() ? `deferred until ${hhmm(wake.notBefore)}` : "deferred and due now";
     return `wake ${until}${wake.why ? ` (${wake.why})` : ` (${wake.reason})`}`;
   }
-  if (wake?.status === "queued") return `wake queued (${wake.reason}), not started yet`;
+  if (wake?.status === "queued") return `wake queued (${wake.why ?? wake.reason}), not started yet`;
   if (t.monitorAt && t.monitorAt.getTime() > now.getTime()) return `check booked for ${hhmm(t.monitorAt)}`;
   const [last] = await db.select({ outcome: runs.outcome, endedAt: runs.endedAt }).from(runs).where(eq(runs.ticketId, t.id)).orderBy(desc(runs.startedAt)).limit(1);
   if (last?.endedAt && last.outcome?.startsWith("error")) return `last run errored at ${hhmm(last.endedAt)} (${last.outcome.slice(0, 120)})`;
