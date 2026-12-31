@@ -1110,7 +1110,8 @@ export const UPDATE_RUNNERS = "Update runners";
 // DEPLOY, DEPLOY_AND_RUNNERS and LEAVE_FOR_NOW are defined with the deploy rule in @boss-man/shared and re-exported above.
 export const NOT_NOW = "Not now";
 export const STOP_AND_UPDATE = "Stop the remaining runs and update now";
-export const KEEP_WAITING_MORE = (minutes: number) => `Keep waiting another ${minutes} min`;
+/** BOS-4330: names when the wait really ends ("11:00 UTC"). It used to offer "another 30 min", which the wait's own end could cut short. */
+export const KEEP_WAITING_UNTIL = (time: string) => `Keep waiting until ${time}`;
 export const CANCEL_UPDATE = "Cancel the update";
 /** BOS-1377: the runner update's deadline card. Stop only the runs the card listed (each through the per-run Stop), wait 10 more minutes, or cancel the update. */
 export const STOP_THESE_CARRY_ON = "Stop these and carry on";
@@ -1344,7 +1345,7 @@ export type SelfDeployHook = { check(ctx: Extract<DecisionContext, { type: "self
 /** The quiet-machine wait of a server update (BOS-420, deploy-wait.ts). */
 export type DeployWaitHook = {
   get(): Promise<{ decisionId: string; origin: "approve" | "hand" } | null>;
-  begin(input: { decisionId: string; commit: string; fromCommit: string; origin?: "approve" | "hand"; thenRunners?: boolean }): Promise<unknown>;
+  begin(input: { decisionId: string; commit: string; fromCommit: string; origin?: "approve" | "hand"; thenRunners?: boolean; by?: string | null; via?: string | null }): Promise<unknown>;
   answered(answer: string): Promise<unknown>;
 };
 
@@ -4753,7 +4754,8 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
             // A server update waits for a quiet machine (BOS-420); it is sent at once when the machine is quiet already.
             // Runner updates have their own drain (DR-006) and go as before.
             const thenRunners = answer === DEPLOY_AND_RUNNERS;
-            if (ctx.target === "server" && deployWait) await deployWait.begin({ decisionId: id, commit: ctx.commit, fromCommit: ctx.fromCommit, thenRunners });
+            // BOS-4330: who answered goes on the wait, the banner and the hold record.
+            if (ctx.target === "server" && deployWait) await deployWait.begin({ decisionId: id, commit: ctx.commit, fromCommit: ctx.fromCommit, thenRunners, by: extra.by ?? null, via: extra.via ?? null });
             else await selfDeploy!.send(ctx, id, { thenRunners });
           } catch (err) {
             // Nothing reached the host, so the question stays open for another try.
@@ -4772,7 +4774,7 @@ export function decisionsService(db: Db, send: Sender, now: () => Date = () => n
           // Make room before the owner applies a server update by hand (BOS-420). The to-do stays open; the wait
           // writes how quiet the machine is onto it, and nothing is sent to the host.
           await db.update(decisions).set({ status: "open", answer: null, answeredAt: null }).where(eq(decisions.id, id));
-          await deployWait!.begin({ decisionId: ctx.ofDecisionId, commit: ctx.commit!, fromCommit: ctx.fromCommit!, origin: "hand" });
+          await deployWait!.begin({ decisionId: ctx.ofDecisionId, commit: ctx.commit!, fromCommit: ctx.fromCommit!, origin: "hand", by: extra.by ?? null, via: extra.via ?? null });
         } else if (answer === TODO_FAILED) {
           const note = (extra.note ?? "").trim() || "No details given.";
           // Reopening restores the pre-answer context: only the keys answering wrote (settled, a handled advice) are put back.

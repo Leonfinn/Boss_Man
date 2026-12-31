@@ -9,6 +9,7 @@ import { figureText, slowEstimateClause, slowLineCounts, type EstimateUnreliable
 import type { MergeQueueView, RunningNow } from "./merge-queue.js";
 import { PHASE_LABEL, waitedText } from "./merge-queue.js";
 import { faultFixText, type LineFault } from "./line-faults.js";
+import type { QuietWaitEnd } from "./update-waits.js";
 import { DEFAULT_NO_OUTPUT_MINUTES } from "./check-queue.js";
 import { EMPTY_MERGE_SLOT_MIN, MERGE_SLOT_STALL_FACTOR } from "./stuck-line-rules.js";
 
@@ -111,8 +112,12 @@ export type PausedLine = {
   /** What the pause is for, as a noun phrase: "a server update". */
   reason: string;
   since: string;
-  /** The latest the pause can last (the soft hold's cap). */
+  /** BOS-4330: when the wait it is in now ends, the same time server_status updateWaits gives (softHoldReason). */
   until: string;
+  /** BOS-4330: who or what started it, in plain words, when the wait recorded it. */
+  startedBy?: string;
+  /** BOS-4330: what happens at `until` while the update waits to start; absent once it is under way (the build, the trial). */
+  endsBy?: QuietWaitEnd;
   /** Check slots in use and in total, for the slot line "2 of 5 in use: new checks paused". */
   inUse: number;
   slots: number;
@@ -121,7 +126,7 @@ export type PausedLine = {
 export type MergeLineHealth = { state: "healthy" } | StuckLine | SlowLine | HeldLine | PausedLine;
 
 /** A deliberate pause on new checks: from the soft hold (softHoldReason); null when none. */
-export type LinePause = { reason: string; since: string; until: string };
+export type LinePause = { reason: string; since: string; until: string; startedBy?: string; endsBy?: QuietWaitEnd };
 
 export type HealthInput = Pick<MergeQueueView, "running" | "waiting" | "recent" | "slots">;
 
@@ -413,5 +418,25 @@ export function lineBannerText(line: MergeLineHealth, clock: (iso: string) => st
 
 /** The paused line as one plain sentence; `clock` turns a time into HH:MM (the server uses UTC). */
 export function pausedText(p: PausedLine, clock: (iso: string) => string): string {
-  return `Paused for ${p.reason} since ${clock(p.since)}; new checks start once it is done, by ${clock(p.until)} at the latest. ${p.inUse} of ${p.slots} ${p.slots === 1 ? "slot" : "slots"} in use: new checks paused.`;
+  return `${pausedHead(p, clock)} ${p.inUse} of ${p.slots} ${p.slots === 1 ? "slot" : "slots"} in use: new checks paused.`;
+}
+
+/**
+ * BOS-4330: the pause's first sentence, with who started it and the one end time updateWaits also gives. The web banner's
+ * pausedText (MergesStuckBanner.tsx) says the same in the viewer's clock. What comes after the time depends on how the
+ * wait ends (quietWaitEnd): only an approved update goes ahead by itself, and only with enough memory. Once it is under
+ * way the time is the end of the step it is on, not of the pause: the hold carries on into the trial.
+ */
+export function pausedHead(p: Pick<PausedLine, "reason" | "since" | "until" | "startedBy" | "endsBy">, clock: (iso: string) => string): string {
+  const by = p.startedBy ? `, started by ${p.startedBy}` : "";
+  const at = clock(p.until);
+  const end =
+    p.endsBy === "go-ahead"
+      ? `it goes ahead by ${at} at the latest, and new checks start once it is done.`
+      : p.endsBy === "if-memory"
+        ? `it goes ahead by ${at} only if the machine reports enough free memory; if not, it is not sent and new checks start again.`
+        : p.endsBy === "by-hand"
+          ? `it waits to be applied by hand, and if it hasn't been by ${at}, new checks start again.`
+          : `new checks start once it is done; the step it is on ends by ${at} at the latest.`;
+  return `Paused for ${p.reason} since ${clock(p.since)}${by}; ${end}`;
 }
