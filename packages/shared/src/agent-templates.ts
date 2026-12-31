@@ -14,7 +14,10 @@ const SCREENSHOT_LINE = "- When your change alters what a screen looks like, att
 /** I15: a fix starts from a proven cause, and each claim says which it is. */
 const PROVE_THE_CAUSE = "- Prove the cause before a fix: say what shows it (a failing run, a log line, a test that fails on the old code) and mark each claim proven or suspected. Don't build or approve a fix for a cause you only guessed.";
 
-const REVIEWS_FIRST ="- Reviews come first: when a review wakes you, do it before any other work in your queue, so a finished change doesn't wait behind it.";
+export const REVIEWS_FIRST = "- Reviews come first: when a review wakes you, do it before any other work in your queue, so a finished change doesn't wait behind it.";
+
+/** BOS-5127 (N2): the CEO's line added for new Documents and Media companies when a Writer is hired. */
+export const CEO_WRITER_LINE = "- Copy and documents go to the Writer: when the main work of a ticket is writing or editing, assign it to the Writer instead of doing it yourself.";
 
 /**
  * The instructions a new hire starts with: the template's text, plus its code lines when the company's code rules are
