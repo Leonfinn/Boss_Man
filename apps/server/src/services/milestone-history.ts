@@ -507,6 +507,7 @@ async function recoverMilestones(db: Db, live?: { milestoneId: string; oldDate: 
         .from(wikiPages)
         .where(and(inArray(wikiPages.companyId, companyIds), isNull(wikiPages.deletedAt), sql`${wikiPages.slug} like '%milestone-review-log%'`))
     : [];
+  // not state: each recovery reads and indexes the saved review pages afresh.
   const reviewsByCompany = new Map<string, Array<{ at: Date; text: string }>>();
   for (const p of pages) reviewsByCompany.set(p.companyId, parseMilestoneReviewEntries(p.body));
   // BOS-4925: confirmed owner approvals on milestone_date cards are dated facts, but the activity log distinguishes a
@@ -531,6 +532,7 @@ async function recoverMilestones(db: Db, live?: { milestoneId: string; oldDate: 
     return null;
   };
   type Move = { at: Date; oldDate: string | null; newDate: string | null; reason: string | null };
+  // not state: both maps are rebuilt from saved decisions and activity for this recovery only.
   const decisionsByMilestone = new Map<string, Move[]>();
   // Activity has no card ID. Two answers can also compete for the same log line.
   const candidates = new Map<(typeof approvalActivity)[number], { id: string; move: Move } | null>();
