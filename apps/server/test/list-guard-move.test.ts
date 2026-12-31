@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import type { WorkspaceDiff } from "@boss-man/shared";
+import type { RunnerCommand, WorkspaceDiff } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { tickets } from "../src/db/schema.js";
@@ -35,19 +35,34 @@ async function setup() {
   const project = (await req("POST", `/api/companies/${co.company.id}/projects`, { name: "Customer app" })).json() as { id: string };
   await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/example/customer-app.git" });
   const reg = (await req("POST", `/api/companies/${co.company.id}/runner`)).json() as { runnerId: string };
-  const runner = { diff: NEW_REASON, diffFails: false, files: { ...FILES } as Record<string, string> };
-  built.runners.connect(reg.runnerId, (c) => {
-    if (c.type === "workspace.diff")
-      queueMicrotask(() => built.runners.resolveReply(runner.diffFails ? { requestId: c.requestId, ok: false, error: "no workspace or branch" } : { requestId: c.requestId, ok: true, data: runner.diff }));
-    if (c.type === "workspace.file") {
-      const text = runner.files[c.path];
-      queueMicrotask(() => built.runners.resolveReply(text === undefined ? { requestId: c.requestId, ok: false, error: "no such file" } : { requestId: c.requestId, ok: true, data: { text, truncated: false, from: "branch" } }));
-    }
-    if (c.type === "workspace.migrations") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { needed: false, reason: "No other branch uses this ticket's migration numbers." } }));
-    return true;
-  });
+  const runner = { diff: NEW_REASON, diffFails: false, byPath: {} as Record<string, WorkspaceDiff>, files: { ...FILES } as Record<string, string>, diffCalls: 0, pathCommands: [] as Array<Extract<RunnerCommand, { type: "workspace.diff" }>> };
+  const connect = (feats: string[]) =>
+    built.runners.connect(
+      reg.runnerId,
+      (c) => {
+        if (c.type === "workspace.diff") {
+          runner.diffCalls++;
+          if (c.path) runner.pathCommands.push(c as Extract<RunnerCommand, { type: "workspace.diff" }>);
+          queueMicrotask(() =>
+            built.runners.resolveReply(
+              runner.diffFails
+                ? { requestId: c.requestId, ok: false, error: "no workspace or branch" }
+                : { requestId: c.requestId, ok: true, data: c.path ? (runner.byPath[c.path] ?? { ...runner.diff, diff: "", truncated: true }) : runner.diff },
+            ),
+          );
+        }
+        if (c.type === "workspace.file") {
+          const text = runner.files[c.path];
+          queueMicrotask(() => built.runners.resolveReply(text === undefined ? { requestId: c.requestId, ok: false, error: "no such file" } : { requestId: c.requestId, ok: true, data: { text, truncated: false, from: "branch" } }));
+        }
+        if (c.type === "workspace.migrations") queueMicrotask(() => built.runners.resolveReply({ requestId: c.requestId, ok: true, data: { needed: false, reason: "No other branch uses this ticket's migration numbers." } }));
+        return true;
+      },
+      feats,
+    );
+  connect(["diff-path"]);
   const ticket = async () => (await db.insert(tickets).values({ companyId: co.company.id, projectId: project.id, title: "Plan due wake", systemState: "in_progress", assigneeAgentId: dev.id, branch: "bossman/x" }).returning())[0]!;
-  return { ...built, db, close, base, co, dev, runner, ticket };
+  return { ...built, db, close, base, co, dev, runner, ticket, connect };
 }
 
 beforeEach(async () => {
@@ -101,6 +116,91 @@ describe("BOS-2522: the list guards at the move to review", () => {
     const row = await stateOf(t.id);
     expect(row.systemState).toBe("review");
     expect(row.stateNote).toContain("List-guard check overruled (author's reason): the reason is a log label, not a wake");
+  });
+
+  it("BOS-4661: still checks a server source file the runner left out after a large snapshot", async () => {
+    const t = await ctx.ticket();
+    const snapshot = "apps/server/drizzle/meta/0256_snapshot.json";
+    // Today's cut: the snapshot fills the diff and the source file after it is absent from the text.
+    ctx.runner.diff = {
+      ...BASE,
+      files: [
+        { path: snapshot, added: 9000, removed: 0 },
+        { path: SCHED, added: 1, removed: 0 },
+      ],
+      diff: `diff --git a/${snapshot} b/${snapshot}\n+  "snapshot": true\n`,
+      truncated: true,
+    };
+    // The runner can still fetch that one file's diff by path.
+    ctx.runner.byPath[SCHED] = {
+      ...BASE,
+      files: ctx.runner.diff.files,
+      diff: [`diff --git a/${SCHED} b/${SCHED}`, '+  await wake({ agentId, reason: "plan due" });'].join("\n"),
+      truncated: false,
+    };
+    const out = await toReview(t.id);
+    expect(out).toContain('list guard wake-classes');
+    expect(out).toContain('"plan due": "<class>",');
+    expect((await stateOf(t.id)).systemState).toBe("in_progress");
+    expect(ctx.runner.pathCommands.length).toBeGreaterThan(0);
+    for (const c of ctx.runner.pathCommands) expect(c).toMatchObject({ pinnedBase: BASE.baseCommit, pinnedHead: BASE.head });
+  });
+
+  it("BOS-4661: re-fetches a server source file the runner cut partway through for size", async () => {
+    const t = await ctx.ticket();
+    const snapshot = "apps/server/drizzle/meta/0256_snapshot.json";
+    // The source file's section is present but stops before the wake reason; cutFiles names it as cut for size.
+    ctx.runner.diff = {
+      ...BASE,
+      files: [
+        { path: snapshot, added: 9000, removed: 0 },
+        { path: SCHED, added: 2, removed: 0 },
+      ],
+      diff: `diff --git a/${snapshot} b/${snapshot}\n+  "snapshot": true\n\ndiff --git a/${SCHED} b/${SCHED}\n--- /dev/null\n+++ b/${SCHED}\n@@ -0,0 +1,2 @@\n+  const before = 1;\n`,
+      truncated: true,
+      cutFiles: [
+        { path: snapshot, reason: "generated" },
+        { path: SCHED, reason: "size" },
+      ],
+    };
+    ctx.runner.byPath[SCHED] = {
+      ...BASE,
+      files: ctx.runner.diff.files,
+      diff: [`diff --git a/${SCHED} b/${SCHED}`, "--- /dev/null", `+++ b/${SCHED}`, "@@ -0,0 +1,2 @@", "+  const before = 1;", '+  await wake({ agentId, reason: "plan due" });'].join("\n"),
+      truncated: false,
+    };
+    const out = await toReview(t.id);
+    expect(out).toContain("list guard wake-classes");
+    expect(out).toContain('"plan due": "<class>",');
+    expect((await stateOf(t.id)).systemState).toBe("in_progress");
+  });
+
+  it("BOS-4661: does not ask an older runner for one full diff per cut file", async () => {
+    // A runner without the diff-path feature returns the same cut diff for every path read; the guards skip it.
+    ctx.connect([]);
+    const snapshot = "apps/server/drizzle/meta/0256_snapshot.json";
+    const cutDiff: WorkspaceDiff = {
+      ...BASE,
+      files: [{ path: snapshot, added: 9000, removed: 0 }],
+      diff: `diff --git a/${snapshot} b/${snapshot}\n--- /dev/null\n+++ b/${snapshot}\n@@ -0,0 +1,1 @@\n+  "snapshot": true\n`,
+      truncated: true,
+    };
+    // Control move with only the generated snapshot cut.
+    ctx.runner.diff = cutDiff;
+    const control = await ctx.ticket();
+    const beforeControl = ctx.runner.diffCalls;
+    await toReview(control.id);
+    const controlCalls = ctx.runner.diffCalls - beforeControl;
+    // Now 20 hand-written source and screen files are left out after the snapshot. The old fallback did one full diff per file.
+    const hidden = [
+      ...Array.from({ length: 10 }, (_, i) => `apps/server/src/services/hidden-${i}.ts`),
+      ...Array.from({ length: 10 }, (_, i) => `apps/web/src/pages/Hidden-${i}.tsx`),
+    ];
+    ctx.runner.diff = { ...cutDiff, files: [...cutDiff.files, ...hidden.map((path) => ({ path, added: 1, removed: 0 }))] };
+    const t = await ctx.ticket();
+    const before = ctx.runner.diffCalls;
+    await toReview(t.id);
+    expect(ctx.runner.diffCalls - before - controlCalls).toBeLessThanOrEqual(2);
   });
 
   it("lets the move through when a list file or the diff can't be read", async () => {

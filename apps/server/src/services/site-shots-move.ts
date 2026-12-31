@@ -148,7 +148,7 @@ export async function siteCheckForMove(
 export async function siteReviewCheck(
   db: Db,
   review: DiffReads,
-  input: { ticketId: string; companyId: string; reviewerAgentId: string },
+  input: { ticketId: string; companyId: string; reviewerAgentId: string; diff?: WorkspaceDiff | null },
 ): Promise<string | null> {
   const [t] = await db
     .select({ url: projects.repoUrl, createdAt: tickets.createdAt })
@@ -156,7 +156,7 @@ export async function siteReviewCheck(
     .innerJoin(projects, eq(projects.id, tickets.projectId))
     .where(and(eq(tickets.id, input.ticketId), eq(tickets.companyId, input.companyId)));
   if (!t?.url) return null;
-  const files = await branchSiteFiles(review, input.ticketId, input.companyId);
+  const files = input.diff !== undefined ? (input.diff && !input.diff.staleBase ? siteFiles(input.diff) : null) : await branchSiteFiles(review, input.ticketId, input.companyId);
   if (!files?.length) return null;
   const images = await loadSiteShots(db, input.ticketId, input.companyId, t.createdAt);
   const openedIds = await openedImageIds(

@@ -1596,8 +1596,8 @@ export class SessionManager {
         const work = command.range === "last_turn"
           ? ws.lastTurnDiff(spec)
           : command.baseRef
-            ? (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({})).then((secrets) => ws.diff(spec, undefined, command.baseRef, secrets, pin))
-            : ws.diff(spec, undefined, undefined, {}, pin);
+            ? (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({})).then((secrets) => ws.diff(spec, undefined, command.baseRef, secrets, command.path, pin))
+            : ws.diff(spec, undefined, undefined, {}, command.path, pin);
         work.then(
           (data) => reply(command.requestId, { ok: true, data }),
           (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err) }),
