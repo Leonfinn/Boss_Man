@@ -11,12 +11,14 @@ import path from "node:path";
 // Name families measured to fail when shared (BOS-3923, runC): merge-ci-gate, review, merge-line, merge-pin, merge-retarget,
 // merge-train-landing, owner-facts-record, bounce-record, plan-risk, company-import, netguard-extras-routes; the rest of the
 // family names (deploy, update, watchdog, maintenance, queue, wake, sweep, runner, check) hold the same shared machinery.
-export const ISOLATED_NAME = /merge|review|deploy|gate|check|update|watchdog|maintenance|queue|landing|train|runner|wake|sweep|import|owner-facts|bounce|plan-risk|netguard/;
+// BOS-5244: cost-repair-readout-speed and hot-path-budget seed 100k+ rows into PGlite (WASM linear memory never shrinks),
+// bloating a shared worker to ~1.9 GB for the rest of its chunk; keeping them isolated frees their WASM memory on exit.
+export const ISOLATED_NAME = /merge|review|deploy|gate|check|update|watchdog|maintenance|queue|landing|train|runner|wake|sweep|import|owner-facts|bounce|plan-risk|netguard|cost-repair-readout-speed|hot-path-budget/;
 
 // Text that changes something every later file in the worker would see: mocks, stubs, fake timers, spies, environment variables,
 // the working folder, global values, process listeners, and child processes.
 export const ISOLATED_TEXT =
-  /vi\.(mock|doMock|stubGlobal|stubEnv|useFakeTimers|useRealTimers|spyOn|resetModules)|process\.env\.[A-Za-z_]+ *=[^=]|process\.env\[[^\]]*\] *=[^=]|delete process\.env|process\.chdir|(?:globalThis|\(globalThis as [^)]*\))(?:\.[A-Za-z_]+ *\+|[^=]*=[^=])|process\.on\(|execSync|spawn/;
+  /vi\.(mock|doMock|stubGlobal|stubEnv|useFakeTimers|useRealTimers|spyOn|resetModules)|process\.env\.[A-Za-z_]+ *=[^=]|process\.env\[[^\]]*\] *=[^=]|delete process\.env|process\.chdir|(?:globalThis|\(globalThis as [^)]*\))(?:\.[A-Za-z_]+ *\+|[^=]*=[^=])|process\.on\(|execSync|execFile|spawn/;
 
 export function sharesProcess(file: string, text: string): boolean {
   return !ISOLATED_NAME.test(path.basename(file)) && !ISOLATED_TEXT.test(text);
