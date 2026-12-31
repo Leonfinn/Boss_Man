@@ -339,7 +339,7 @@ describe("connecting a project", () => {
       }),
     ).toString("base64");
     const res = await c.req("POST", "/api/companies/import", { zip: pkg });
-    expect(res.statusCode).toBe(201);
+    expect(res.statusCode, res.body).toBe(201);
     const { companyId: importedCompanyId } = res.json() as { companyId: string };
     const [importedProject] = await c.db.select().from(projects).where(eq(projects.companyId, importedCompanyId));
     expect(importedProject!.repoUrl).toBe("https://github.com/example/imported.git");

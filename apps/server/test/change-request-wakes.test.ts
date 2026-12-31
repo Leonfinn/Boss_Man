@@ -65,7 +65,7 @@ async function setup() {
         if (c.type === "workspace.migrations") ok({ needed: false, reason: "No other branch uses this ticket's migration numbers." });
         return true;
       },
-      ["signoff-covers", "branch-head"],
+      ["signoff-covers", "branch-head", "instruction-files"],
     );
   };
   connectRunner(built);
