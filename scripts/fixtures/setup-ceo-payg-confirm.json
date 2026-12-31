@@ -1,0 +1,38 @@
+{
+  "/api/companies": [
+    {
+      "id": "c1",
+      "name": "Example Co",
+      "mission": null,
+      "paused": false,
+      "ticketPrefix": "EXA",
+      "standingRules": "",
+      "agents": [
+        {
+          "id": "ceo1",
+          "companyId": "c1",
+          "name": "CEO",
+          "role": "ceo",
+          "agentKind": "claude",
+          "model": "claude-opus-4-5",
+          "fundingSourceId": "plan",
+          "paused": false,
+          "starred": false,
+          "duty": null
+        }
+      ]
+    }
+  ],
+  "/api/setup-progress": { "dismissed": false, "step": 6, "companyId": "c1" },
+  "/api/companies/c1/setup-checklist": [],
+  "/api/companies/c1/projects": [],
+  "/api/companies/c1/grants": [],
+  "/api/funding-sources": [
+    { "id": "plan", "name": "Claude Max", "kind": "subscription", "provider": "anthropic", "secretId": null, "monthlyGrantMicros": null, "loginEnvs": ["CLAUDE_CODE_OAUTH_TOKEN"] },
+    { "id": "payg", "name": "Anthropic API key", "kind": "api_payg", "provider": "anthropic", "secretId": "s1", "monthlyGrantMicros": null, "loginEnvs": ["ANTHROPIC_API_KEY"] }
+  ],
+  "/api/companies/c1/funding-sources": [
+    { "id": "plan", "name": "Claude Max", "kind": "subscription", "provider": "anthropic", "secretId": null, "monthlyGrantMicros": null, "loginEnvs": ["CLAUDE_CODE_OAUTH_TOKEN"] },
+    { "id": "payg", "name": "Anthropic API key", "kind": "api_payg", "provider": "anthropic", "secretId": "s1", "monthlyGrantMicros": null, "loginEnvs": ["ANTHROPIC_API_KEY"] }
+  ]
+}

@@ -10,7 +10,7 @@ import { z, ZodError } from "zod";
 import { GOOGLE_NO_CREDITS, RISK_TIERS, SECRET_KINDS, SYSTEM_STATES, stateWords, featureHorizon, formatDate, parseEndsOn, usdToMicros, ruleFor, PERMISSION_JUDGE_MODES, FENCE_MODES, FENCE_ENFORCE_AVAILABLE, actLevelAvailable, PURPOSE_IDS, PURPOSE_TOGGLES, hasChatgptLogin } from "@boss-man/shared";
 import { BLOCKED_UNTIL_MAX_DAYS, BLOCKED_UNTIL_MAX_MS, BLOCKED_UNTIL_REASON_MAX, CEO_TEMPLATE, parseRecurSchedule, timeZoneOr, WatchdogSettings } from "@boss-man/shared";
 import { BULK_TICKET_MAX, THINKING_LEVELS, TICKET_PREFIX, defaultTicketPrefix, parseRepoUrl, ticketRef, type AdoptMergeResult, type MergeResult, type WorkspaceDiff } from "@boss-man/shared";
-import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, harnessReadsAccount, windowLabel, AGY_CODE_MAX, AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, CHATGPT_PLAN_RATE_LIMIT_PREFIX, CHATGPT_RENEWAL_WAIT, CHATGPT_SIGNIN_NEEDED, CHATGPT_TOKEN_EXPIRED_STOP, CLAUDE_PACK_WATCH_FEATURE, type RunnerCommand } from "@boss-man/shared";
+import { defaultQuotaOverage, FUNDING_KINDS, FUNDING_PROVIDERS, fundingComboError, windowLabel, AGY_CODE_MAX, AGY_RUN_STOPPED, AGY_SIGNIN_NEEDED, ANTIGRAVITY_FEATURE, CHATGPT_PLAN_RATE_LIMIT_PREFIX, CHATGPT_RENEWAL_WAIT, CHATGPT_SIGNIN_NEEDED, CHATGPT_TOKEN_EXPIRED_STOP, CLAUDE_PACK_WATCH_FEATURE, type RunnerCommand } from "@boss-man/shared";
 import { OWNER_MESSAGE_MAX, DAEMON_ONLY_SECRET_REFUSAL, isDaemonOnlySecret } from "@boss-man/shared";
 import { hashPassword, hashToken, newSessionToken, SESSION_COOKIE, SESSION_DAYS, verifyPassword } from "./auth.js";
 import { OWNER_PASSWORD_RESET_KEY } from "./reset-password-lib.js";
@@ -19,7 +19,7 @@ import type { Db } from "./db/client.js";
 import { agents, checkJobs, companies, decisions, engagements, features as featuresTable, fundingSources, mcpServers, owners, projects, runnerEvents, runners as runnersTable, runs as runsTable, sessions, settings, tickets, wakes } from "./db/schema.js";
 import { fundingService } from "./services/funding.js";
 import { workKindSpendFor } from "./services/work-kind-spend.js";
-import { fittingSubscriptionForCompany, usableFundingSources } from "./services/company-funding.js";
+import { companyFundingSources, fittingSubscriptionForCompany, singleSourceLink, usableFundingSources } from "./services/company-funding.js";
 import { planShareAccuracy } from "./services/plan-share.js";
 import { RUN_SOURCE_REPAIR_DONE, findMisBookedRuns, sourceCounts } from "./services/run-source-repair.js";
 import { AGENT_APPROVALS, AgentError, WIKI_MAINTAINER_HARNESS, agentsService, linkUnpaidDefaultAgents } from "./services/agents.js";
@@ -2615,8 +2615,8 @@ export async function buildApp(opts: AppOptions) {
         const fundingRows = await tx.select().from(fundingSources);
         // BOS-3586 review: only an account this company can use is linked, never another company's.
         const usable = await usableFundingSources(tx, company!.id, fundingRows);
-        // BOS-4646/BOS-4794: with only one funding source the CEO starts on it, but only if its program reads that account's login.
-        const singleSourceId = usable.length === 1 && harnessReadsAccount(usable[0]!.provider, usable[0]!.kind, body.ceo.agentKind) ? usable[0]!.id : null;
+        // BOS-4646/BOS-4794/BOS-4861: with only one funding source the CEO starts on it, but only if its program reads that account's login.
+        const singleSourceId = singleSourceLink(usable, [], body.ceo.agentKind);
         const [ceo] = await tx
           .insert(agents)
           .values({ companyId: company!.id, name: body.ceo.name, role: "ceo", agentKind: body.ceo.agentKind, model: body.ceo.model, fundingSourceId: singleSourceId, instructions: CEO_TEMPLATE.instructions })
@@ -3130,7 +3130,8 @@ export async function buildApp(opts: AppOptions) {
 
     owner.get("/api/funding-sources", async () => funding.list());
     // BOS-3586 review: the funding sources a company can actually use, for the Agents page's Paid from forms.
-    owner.get("/api/companies/:id/funding-sources", async (req) => usableFundingSources(db, IdParam.parse(req.params).id, await funding.list()));
+    // BOS-4861: each also carries the login env names the account really gives this company.
+    owner.get("/api/companies/:id/funding-sources", async (req) => companyFundingSources(db, IdParam.parse(req.params).id, await funding.list()));
 
     /**
      * BOS-3609: a read-only view of the run-source repair, so the owner and Data & Analytics can read which runs were
