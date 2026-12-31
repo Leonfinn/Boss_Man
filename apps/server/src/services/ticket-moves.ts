@@ -12,7 +12,7 @@ import { lineEvent } from "./merge-line.js";
 import { clearCeoCheckWatch, clearLiveFixTrusted } from "./ceo-check-watch.js";
 import { tellOnce } from "./tell-once.js";
 import { WorkError } from "./ticket-links.js";
-import { milestoneIdsOfTicket, syncMilestoneDone, syncMilestoneMembership, type MilestoneActor } from "./milestone-history.js";
+import { milestoneActorFor, milestoneIdsOfTicket, syncMilestoneDone, syncMilestoneMembership } from "./milestone-history.js";
 // A cycle (watching-state → ticket-transition → here), used only inside functions, so it is safe at load time.
 import { ensureWatchingColumn } from "./watching-state.js";
 
@@ -193,7 +193,7 @@ export async function moveTicket(db: Db, ticketId: string, to: SystemState | nul
   if (changed && (target === "done" || t.systemState === "done")) {
     const ids = [...new Set([...(await milestoneIdsOfTicket(db, t)), ...(await milestoneIdsOfTicket(db, updated))])];
     if (ids.length) {
-      const actor: MilestoneActor = { kind: opts.by ? "agent" : opts.internal ? "system" : "owner", agentId: opts.by ?? null };
+      const actor = milestoneActorFor(opts.by, opts.internal);
       await syncMilestoneMembership(db, ids, at, actor);
       await syncMilestoneDone(db, ids);
     }

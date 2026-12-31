@@ -10,6 +10,13 @@ import { ticketsOfMilestones } from "./milestone-tickets.js";
 
 export type MilestoneActor = { kind: "owner" | "agent" | "system"; agentId?: string | null };
 
+/** Who changed a ticket or milestone: an agent when it has an id, else an internal call or the owner. */
+export function milestoneActorFor(byAgentId: string | null | undefined, internal = false): MilestoneActor {
+  if (byAgentId) return { kind: "agent", agentId: byAgentId };
+  if (internal) return { kind: "system" };
+  return { kind: "owner" };
+}
+
 export type MilestoneChange = {
   at: string;
   oldDate: string | null;
