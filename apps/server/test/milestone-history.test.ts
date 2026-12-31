@@ -395,7 +395,7 @@ describe("existing milestone history backfill (BOS-4925)", () => {
 | Launch readiness | ${daysFromToday(5)} | ${daysFromToday(6)} |` };
     expect(targetDateFromReviewEntry(entry, title)).toBeNull();
     expect(targetDateFromReviewEntry(entry, title, true)).toBe(daysFromToday(5));
-    expect(targetDateFromReviewEntry({ ...entry, text: "| Launch readiness | unknown | 3 Jan |" }, title, true)).toBeNull();
+    expect(targetDateFromReviewEntry({ ...entry, text: `| Launch readiness | unknown | ${dayMonth(daysFromToday(6))} |` }, title, true)).toBeNull();
   });
 
   it("keeps a confirmed move even if the first observation already shows its destination", () => {
@@ -586,14 +586,55 @@ describe("existing milestone history backfill (BOS-4925)", () => {
     expect(row.history.dateChanges.at(-1)).toMatchObject({ oldDate, newDate, who: "the owner", reason: null });
   });
 
-  it("records a ticket added after backfill to an empty milestone as fact, not an estimate", async () => {
+  it.each(["direct", "feature", "delete feature"])("recovers membership before a %s change during startup", async (mode) => {
+    const c = await setup();
+    const [source, dest] = await c.db.insert(milestones).values(["Old", "Empty"].map(title => ({
+      objectiveId: c.objective.id, title, targetDate: daysFromToday(30),
+    }))).returning();
+    const feature = mode === "direct" ? null : (await c.req("POST", `/api/companies/${c.company.id}/features`, { title: "Search", milestoneId: source!.id })).json();
+    const [ticket] = await c.db.insert(tickets).values({
+      companyId: c.company.id, projectId: c.project.id, number: 1, title: "Old ticket", size: 3,
+      milestoneId: feature ? null : source!.id, featureId: feature?.id ?? null, createdAt: at(-10),
+    }).returning();
+    const start = new Date();
+    if (mode === "delete feature") await c.feedback.removeFeature(feature.id);
+    else if (feature) await c.feedback.updateFeature(feature.id, { milestoneId: dest!.id });
+    else {
+      const leave = () => c.req("PATCH", `/api/tickets/${ticket!.id}`, { milestoneId: null });
+      await c.db.execute(sql.raw("alter table milestone_history add constraint reject_leave check (kind <> 'left')"));
+      try {
+        expect((await leave()).statusCode).toBeGreaterThanOrEqual(400);
+        expect(await c.history(source!.id)).toEqual([]);
+        expect(await c.scopes(source!.id)).toEqual([]);
+        expect((await c.db.select().from(tickets).where(eq(tickets.id, ticket!.id)))[0]!.milestoneId).toBe(source!.id);
+      } finally {
+        await c.db.execute(sql.raw("alter table milestone_history drop constraint reject_leave"));
+      }
+      expect((await leave()).statusCode).toBe(200);
+    }
+    await backfillMilestoneHistory(c.db);
+    expect((await backfillMilestoneHistory(c.db)).applied).toBe(false);
+    expect(await c.scopes(source!.id)).toMatchObject([{ estimated: true, ticketCount: 1, totalPoints: 3, tickets: [{ id: ticket!.id }] }]);
+    const events = await c.history(source!.id);
+    expect(events.filter(e => e.kind === "joined")).toMatchObject([{ estimated: true, at: at(-10) }]);
+    expect(events.filter(e => e.kind === "left")).toMatchObject([{ estimated: false, ticketId: ticket!.id }]);
+    if (mode === "feature") {
+      const joined = await c.history(dest!.id);
+      expect(joined).toMatchObject([{ kind: "joined", estimated: false, ticketId: ticket!.id }]);
+      expect(joined[0]!.at.getTime()).toBeGreaterThanOrEqual(start.getTime());
+      expect(await c.scopes(dest!.id)).toEqual([]);
+    }
+  });
+
+  it.each(["before", "after"])("records a ticket added %s backfill to an empty milestone as fact, not an estimate", async (when) => {
     const c = await setup();
     const [ms] = await c.db.insert(milestones).values({ objectiveId: c.objective.id, title: "Empty old one", targetDate: daysFromToday(30) }).returning();
-    await backfillMilestoneHistory(c.db);
-    // No review-log match and no tickets, so nothing was written for it during the backfill.
+    if (when === "after") await backfillMilestoneHistory(c.db);
     expect(await c.history(ms!.id)).toHaveLength(0);
 
     const ticket = await c.ticket("First one", { milestoneId: ms!.id, size: 3 });
+    await backfillMilestoneHistory(c.db);
+    expect(await c.scopes(ms!.id)).toEqual([]);
     const joined = (await c.history(ms!.id)).filter((e) => e.kind === "joined" && e.ticketId === ticket.id);
     expect(joined).toHaveLength(1);
     expect(joined[0]).toMatchObject({ estimated: false, actorKind: "owner" });

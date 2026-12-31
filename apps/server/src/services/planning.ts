@@ -16,7 +16,7 @@ import { heldReadyTickets } from "./agent-wip.js";
 import { readingsFor } from "./key-result-readings.js";
 import { planSaveCheck, planShown } from "./plan-refs.js";
 import { ticketsOfMilestones } from "./milestone-tickets.js";
-import { roadmapMilestoneHistory, recordMilestoneDateChange, syncMilestoneDone, syncMilestoneMembership, type MilestoneActor } from "./milestone-history.js";
+import { prepareMilestoneMembership, roadmapMilestoneHistory, recordMilestoneDateChange, syncMilestoneDone, syncMilestoneMembership, type MilestoneActor } from "./milestone-history.js";
 import { burnupWeeks, paceFromBurnup } from "./roadmap-burnup.js";
 import { resolveRefs } from "./card-refs.js";
 
@@ -377,6 +377,7 @@ export function planningService(db: Db, deps: { release: (ticketId: string) => P
       const affected = [...new Set(fallbacks.map((f) => f.milestoneId).filter((mid): mid is string => !!mid && mid !== id))];
       const at = new Date();
       await db.transaction(async (tx) => {
+        await prepareMilestoneMembership(tx, affected);
         const [m] = await tx.delete(milestones).where(eq(milestones.id, id)).returning({ id: milestones.id });
         if (!m) throw new WorkError(404, "No such milestone.");
         if (affected.length) {

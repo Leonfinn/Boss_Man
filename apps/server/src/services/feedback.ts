@@ -11,7 +11,7 @@ import { commitIsLive, goLiveWaitOf } from "./go-live-wait.js";
 import { featureForecasts } from "./feature-forecast.js";
 import { progressForGroups } from "./feature-progress.js";
 import { ticketsOfMilestones } from "./milestone-tickets.js";
-import { syncMilestoneDone, syncMilestoneMembership } from "./milestone-history.js";
+import { prepareMilestoneMembership, syncMilestoneDone, syncMilestoneMembership } from "./milestone-history.js";
 import { agents, companies, deploys, deployTargets, feedbackCustomers, feedbackNotes, feedbackSettings, featureAreas, featureDrivers, features, insights, milestones, objectives, portalConfirmedAddresses, tickets } from "../db/schema.js";
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -415,6 +415,8 @@ export function feedbackService(
       const u = await db.transaction(async (tx) => {
         const [before] = await tx.select({ milestoneId: features.milestoneId }).from(features).where(eq(features.id, id)).for("update");
         if (!before) throw new FeedbackError(404, "No such feature.");
+        const ids = patch.milestoneId !== undefined && patch.milestoneId !== before.milestoneId
+          ? await prepareMilestoneMembership(tx, [before.milestoneId, patch.milestoneId]) : [];
         const [u] = await tx
           .update(features)
           .set({
@@ -431,13 +433,10 @@ export function feedbackService(
           .where(eq(features.id, id))
           .returning();
         // BOS-4925: moving a feature into or out of a milestone moves its tickets, so each join or leave is recorded.
-        if (patch.milestoneId !== undefined && patch.milestoneId !== before.milestoneId) {
-          const ids = [...new Set([before.milestoneId, u!.milestoneId].filter((x): x is string => !!x))];
-          if (ids.length) {
-            const at = now();
-            await syncMilestoneMembership(tx, ids, at, { kind: "system" });
-            await syncMilestoneDone(tx, ids, at);
-          }
+        if (ids.length) {
+          const at = now();
+          await syncMilestoneMembership(tx, ids, at, { kind: "system" });
+          await syncMilestoneDone(tx, ids, at);
         }
         return u!;
       });
@@ -447,8 +446,10 @@ export function feedbackService(
     },
     async removeFeature(id: string) {
       await db.transaction(async (tx) => {
-        const [f] = await tx.delete(features).where(eq(features.id, id)).returning();
+        const [f] = await tx.select({ milestoneId: features.milestoneId }).from(features).where(eq(features.id, id)).for("update");
         if (!f) throw new FeedbackError(404, "No such feature.");
+        await prepareMilestoneMembership(tx, [f.milestoneId]);
+        await tx.delete(features).where(eq(features.id, id));
         // BOS-4925: its tickets lose the feature, so they leave the feature's milestone that day.
         if (f.milestoneId) {
           const at = now();

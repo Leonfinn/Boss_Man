@@ -12,7 +12,7 @@ import { lineEvent } from "./merge-line.js";
 import { clearCeoCheckWatch, clearLiveFixTrusted } from "./ceo-check-watch.js";
 import { tellOnce } from "./tell-once.js";
 import { WorkError } from "./ticket-links.js";
-import { milestoneActorFor, milestoneIdsOfTicket, syncMilestoneDone, syncMilestoneMembership } from "./milestone-history.js";
+import { milestoneActorFor, prepareTicketMilestones, syncMilestoneDone, syncMilestoneMembership } from "./milestone-history.js";
 // A cycle (watching-state → ticket-transition → here), used only inside functions, so it is safe at load time.
 import { ensureWatchingColumn } from "./watching-state.js";
 
@@ -312,9 +312,12 @@ async function writeMove(db: Db, ticketId: string, to: SystemState | null, opts:
     (changed && (target === "done" || t.systemState === "done")) || set.outcome !== t.outcome;
   const [updated] = affectsScope ? await db.transaction(async (tx) => {
     const [before] = await tx.select().from(tickets).where(eq(tickets.id, ticketId)).for("update");
+    const ids = before ? await prepareTicketMilestones(tx, before, {
+      milestoneId: set.milestoneId === undefined ? before.milestoneId : set.milestoneId,
+      featureId: set.featureId === undefined ? before.featureId : set.featureId,
+    }) : [];
     const rows = await save(tx);
     if (before && rows[0]) {
-      const ids = [...await milestoneIdsOfTicket(tx, before), ...await milestoneIdsOfTicket(tx, rows[0])];
       await syncMilestoneMembership(tx, ids, at, milestoneActorFor(opts.by, opts.internal));
       await syncMilestoneDone(tx, ids, at);
     }

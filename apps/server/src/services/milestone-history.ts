@@ -112,24 +112,30 @@ export async function milestoneIdsOfTicket(db: Db, ticket: { milestoneId: string
   return [...ids];
 }
 
-/** BOS-4925: a new ticket joins the milestone it counts under (its own, or its feature's) the day it is created. */
-export async function syncNewTicketMilestones(db: Db, ticket: { milestoneId: string | null; featureId: string | null }, at: Date, actor: MilestoneActor): Promise<void> {
-  const ids = await milestoneIdsOfTicket(db, ticket);
+/** Resolve feature links while locked, before inserting or moving the ticket. */
+export async function prepareTicketMilestones(db: Db, ...links: { milestoneId: string | null; featureId: string | null }[]) {
+  const ids: string[] = [];
+  for (const link of links) ids.push(...await milestoneIdsOfTicket(db, link));
+  return prepareMilestoneMembership(db, ids);
+}
+
+/** Called inside the writer's transaction. Only the pre-write rows can establish
+ * the old scope. Keep the locks through reconciliation, in the same order as sync. */
+export async function prepareMilestoneMembership(db: Db, links: (string | null)[]) {
+  const ids = [...new Set(links.filter((id): id is string => !!id))].sort();
+  if (!ids.length) return ids;
+  const [guard] = await db.select({ key: settings.key }).from(settings).where(eq(settings.key, MILESTONE_HISTORY_BACKFILL_DONE));
+  if (!guard) await recoverMilestones(db, { ids });
+  return ids;
+}
+
+/** Record the factual changes after the write. */
+export async function syncNewTicketMilestones(db: Db, ids: string[], at: Date, actor: MilestoneActor): Promise<void> {
   if (!ids.length) return;
   await syncMilestoneMembership(db, ids, at, actor);
   await syncMilestoneDone(db, ids, at);
 }
 
-async function hasMilestoneHistory(db: Db, milestoneId: string): Promise<boolean> {
-  const [row] = await db.select({ id: milestoneHistory.id }).from(milestoneHistory).where(eq(milestoneHistory.milestoneId, milestoneId)).limit(1);
-  return !!row;
-}
-
-/**
- * Reconciles the recorded membership of each milestone with its tickets now, recording a join or a leave with who and
- * when. A milestone with no history yet (one that existed before BOS-4925 and has not been backfilled) starts with
- * estimated joins from each ticket's creation time, so nothing it cannot know is shown as fact.
- */
 export async function syncMilestoneMembership(db: Db, milestoneIds: string[], at: Date, actor: MilestoneActor = { kind: "system" }): Promise<void> {
   const ids = [...new Set(milestoneIds.filter(Boolean))];
   if (!ids.length) return;
@@ -151,26 +157,9 @@ async function reconcileMembers(db: Db, ids: string[], at: Date, actor: Mileston
     m.set(r.ticketId, r);
     stored.set(r.milestoneId, m);
   }
-  // Once the one-time backfill has run, a milestone with no history rows is a new one (not an unbackfilled old one),
-  // so its joins are recorded as fact rather than estimated from ticket creation times.
-  let backfilled: boolean | null = null;
-  const backfillDone = async () => {
-    if (backfilled === null) {
-      const [guard] = await db.select({ key: settings.key }).from(settings).where(eq(settings.key, MILESTONE_HISTORY_BACKFILL_DONE));
-      backfilled = !!guard;
-    }
-    return backfilled;
-  };
   for (const id of ids) {
     const nowRows = current.get(id) ?? [];
     const mine = stored.get(id) ?? new Map();
-    if (!mine.size && nowRows.length && !(await backfillDone()) && !(await hasMilestoneHistory(db, id))) {
-      for (const t of nowRows) {
-        await db.insert(milestoneMembers).values({ milestoneId: id, ticketId: t.id, joinedAt: t.createdAt, estimated: true }).onConflictDoNothing();
-        await db.insert(milestoneHistory).values({ milestoneId: id, kind: "joined", ticketId: t.id, at: t.createdAt, actorKind: "system", estimated: true, reason: "Estimated from when the ticket was created" });
-      }
-      continue;
-    }
     const currentIds = new Set(nowRows.map((t) => t.id));
     for (const t of nowRows) {
       if (mine.has(t.id)) continue;
@@ -254,7 +243,7 @@ export async function recordMilestoneDateChange(
   // Both edit paths hold the milestone lock. Recover the pre-edit baseline
   // before a live event can cause the background pass to skip this milestone.
   const [guard] = await db.select({ key: settings.key }).from(settings).where(eq(settings.key, MILESTONE_HISTORY_BACKFILL_DONE));
-  if (!guard) await recoverMilestones(db, input);
+  if (!guard) await recoverMilestones(db, { ids: [input.milestoneId], oldDate: input.oldDate });
   const [prior] = await db.select({ id: milestoneHistory.id }).from(milestoneHistory).where(and(eq(milestoneHistory.milestoneId, input.milestoneId), eq(milestoneHistory.kind, "date_set"))).limit(1);
   const kind = !prior && input.oldDate === null && input.newDate !== null ? "date_set" : "date_change";
   const estimated = input.estimated ?? false;
@@ -494,12 +483,12 @@ export async function backfillMilestoneHistory(db: Db, log: (message: string) =>
   }
 }
 
-async function recoverMilestones(db: Db, live?: { milestoneId: string; oldDate: string | null }) {
+async function recoverMilestones(db: Db, live?: { ids: string[]; oldDate?: string | null }) {
   const all = await db
     .select({ id: milestones.id, title: milestones.title, targetDate: milestones.targetDate, companyId: objectives.companyId })
     .from(milestones)
     .innerJoin(objectives, eq(objectives.id, milestones.objectiveId));
-  const selected = live ? all.filter(m => m.id === live.milestoneId) : all;
+  const selected = live ? all.filter(m => live.ids.includes(m.id)).sort((a, b) => a.id.localeCompare(b.id)) : all;
   const companyIds = [...new Set(selected.map((m) => m.companyId))];
   const pages = companyIds.length
     ? await db
@@ -561,15 +550,13 @@ async function recoverMilestones(db: Db, live?: { milestoneId: string; oldDate: 
   }
   let filled = 0;
   for (const m of selected) {
-    if (live) m.targetDate = live.oldDate;
+    if (live?.oldDate !== undefined) m.targetDate = live.oldDate;
     // One transaction per milestone: a failure part way leaves none of its history behind, so the retry writes it all.
     const didFill = await db.transaction(async (tx) => {
       await tx.select({ id: milestones.id }).from(milestones).where(eq(milestones.id, m.id)).for("no key update");
-      const [prior] = await tx
-        .select({ id: milestoneHistory.id })
-        .from(milestoneHistory)
-        .where(and(eq(milestoneHistory.milestoneId, m.id), inArray(milestoneHistory.kind, ["created", "date_set", "date_change"])))
-        .limit(1);
+      // A factual join can be the first event for an empty legacy milestone.
+      // Never use that new member's creation date to invent an earlier scope on retry.
+      const [prior] = await tx.select({ id: milestoneHistory.id }).from(milestoneHistory).where(eq(milestoneHistory.milestoneId, m.id)).limit(1);
       if (prior) return false;
       const members = (await currentMilestoneMembers(tx, [m.id])).get(m.id) ?? [];
       const reviews = reviewsByCompany.get(m.companyId) ?? [];

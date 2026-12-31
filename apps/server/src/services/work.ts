@@ -47,7 +47,7 @@ import { bookCeoCheckWatch, clearCeoCheckWatch, clearLiveFixTrusted, setLiveFixT
 import { workingHoursNotes } from "./working-hours-note.js";
 import { purposeToggleOn } from "./purpose.js";
 import { checkPlace, CARRY_ON_NOTE, hhmm, ownLiveCheck, pendingFallback } from "./check-wording.js";
-import { milestoneActorFor, recordMilestoneCreated, recordMilestoneDateChange, syncNewTicketMilestones, type MilestoneActor } from "./milestone-history.js";
+import { milestoneActorFor, recordMilestoneCreated, recordMilestoneDateChange, prepareTicketMilestones, syncNewTicketMilestones, type MilestoneActor } from "./milestone-history.js";
 import { isDeliveryTicket } from "./feedback.js";
 import { markSystemTicket } from "./system-tickets.js";
 
@@ -714,6 +714,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       // BOS-4466: urgent that comes from the owner's Priority 1 feature is the owner's mark, whoever makes the ticket.
       const keptColumns = featureP1 && ownerUrgent ? await keptMarkColumns(db, { owner: true }, now()) : ownerUrgent || input.urgent || input.fixesLive?.trim() ? await keptMarkColumns(db, { owner: ownerUrgent || !!input.markedByOwner, system: !!input.keptBySystem, agentId: input.createdByAgentId }, now()) : {};
       const [t] = await db.transaction(async (tx) => {
+        const ids = await prepareTicketMilestones(tx, { milestoneId: input.milestoneId ?? null, featureId });
         const rows = await tx
           .insert(tickets)
           .values({
@@ -751,7 +752,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
           .returning();
         // BOS-4925: a ticket created inside a milestone (or a feature in one) joins it that day.
         const actor = milestoneActorFor(input.createdByAgentId);
-        await syncNewTicketMilestones(tx, rows[0]!, now(), actor);
+        await syncNewTicketMilestones(tx, ids, now(), actor);
         return rows;
       });
       if (input.createdBySystem) await markSystemTicket(db, p.companyId, t!.id);

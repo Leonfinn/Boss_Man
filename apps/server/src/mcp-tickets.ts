@@ -38,7 +38,7 @@ import { reviewTicketWriteRefusal } from "./services/skill-proposals.js";
 import { unstartedReviewRefusal, wipQueuedNote } from "./services/agent-wip.js";
 import { forgetMergeFix, startMergeCheckFix } from "./services/merge-check-fix.js";
 import { moveTicket, needsPlanApproval, PLAN_APPROVAL_REFUSAL } from "./services/ticket-moves.js";
-import { syncNewTicketMilestones } from "./services/milestone-history.js";
+import { prepareTicketMilestones, syncNewTicketMilestones } from "./services/milestone-history.js";
 import { keptMarkColumns } from "./services/kept-mark.js";
 import { planSaveCheck } from "./services/plan-refs.js";
 import { ceoMoveNote, ceoPlanText, IN_PROGRESS_BLOCKED_WARNING, leavesPlan, planHoldsAlerts, planMoveWarning, REVIEW_BLOCKED_REFUSAL, unexpiredPlan, urgentBackwards } from "./services/ceo-plan.js";
@@ -350,12 +350,13 @@ export function registerTicketAdmin(server: McpServer, db: Db, { work, engagemen
       const gateAdded = addsUsabilityCriterion(acceptanceCriteria ?? [], gate);
       const criteria = withUsabilityCriterion(acceptanceCriteria ?? [], gate);
       const [t] = await db.transaction(async (tx) => {
+        const ids = await prepareTicketMilestones(tx, { milestoneId: null, featureId });
         const rows = await tx
           .insert(tickets)
           .values({ companyId: scope.companyId, projectId: p.id, title, body, engagementId: engagementId ?? null, createdByAgentId: scope.agentId, risk: risk ?? null, size: isTaskSize(size) ? size : null, planFirst: planFirst ?? (risk ? planFirstByDefault(risk) : false), featureId, parentTicketId: parentTask?.id ?? null, ...(checked ? { checksTicketId: checked.id, checksCriterion: checksCriterion!.criterion } : {}), ...(criteria.length ? { acceptanceCriteria: criteria } : {}), ...(noCodeSet ? { noCode: true } : {}), ...(ownerSetup?.trim() ? { ownerSetup: ownerSetup.trim(), ownerSetupOverride: setup.override, ownerSetupWhy: ownerSetupWhy?.trim() || null, ownerSetupIfSkipped: ownerSetupIfSkipped?.trim() || null } : {}), ...(fixesLive?.trim() ? { fixesLive: fixesLive.trim(), ...(await keptMarkColumns(tx, { agentId: scope.agentId }, new Date())) } : {}) })
           .returning({ id: tickets.id });
         // BOS-4925: a ticket created inside a milestone (or a feature in one) joins it that day, with the agent as who did it.
-        await syncNewTicketMilestones(tx, { milestoneId: null, featureId }, new Date(), scope.agentId ? { kind: "agent", agentId: scope.agentId } : { kind: "system" });
+        await syncNewTicketMilestones(tx, ids, new Date(), scope.agentId ? { kind: "agent", agentId: scope.agentId } : { kind: "system" });
         return rows;
       });
 
