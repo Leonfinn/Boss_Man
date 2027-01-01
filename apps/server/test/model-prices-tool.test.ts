@@ -120,7 +120,7 @@ describe("a held price", () => {
   });
 
   it("says plainly when nothing is held, and refuses a decision with no model", async () => {
-    expect((await call(ctx.ceo.id, { action: "list" })).content[0]!.text).toContain("No price is held");
+    expect((await call(ctx.ceo.id, { action: "list" })).content[0]!.text).toBe("No price proposals are waiting for a decision.");
     const bad = await call(ctx.ceo.id, { action: "apply" });
     expect(bad.isError).toBe(true);
     const none = await call(ctx.ceo.id, { action: "keep", priceProvider: "ollama", priceModel: "nothing-here" });
