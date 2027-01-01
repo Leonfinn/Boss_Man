@@ -474,6 +474,9 @@ describe("a price that moves by more than 2x", () => {
     expect(await rowFor("kimi-k3.1-pro")).toMatchObject({ status: "held", inputPerM: null, heldInputPerM: 9 });
     expect(held[0]).toMatchObject({ previousFrom: "built-in list", previous: { input: 2, output: 10 } });
     expect(await fetchedPriceFor(db, "ollama", "ollama-cloud/kimi-k3.1-pro")).toBeNull();
+    expect((await service().view("ollama")).prices).toEqual([
+      expect.objectContaining({ input: 2, output: 10, sourceKind: "built-in list", lastCheckedAt: new Date(clock).toISOString() }),
+    ]);
   });
 
   it("shows the built-in figures, not 'being looked up', while a first read is held and after it is refused", async () => {

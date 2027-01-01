@@ -370,13 +370,12 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
       if (visited.has(identity)) continue;
       visited.add(identity);
       const row = await rowOf(provider, key);
-      if (row) {
-        // A run saved after the price was applied, so the re-cost made then did not see it.
-        if (row.inputPerM !== null && row.outputPerM !== null) {
-          await recost(provider, key);
-        }
+      // The run may have landed after a fetch or before its built-in fallback was available.
+      if (builtInPrice(provider, key) || (row && row.inputPerM !== null && row.outputPerM !== null)) {
+        await recost(provider, key);
         continue;
       }
+      if (row) continue;
       started++;
       await ensure(r.provider, r.model).catch((err: unknown) => log(`price lookup for ${r.model} failed: ${err instanceof Error ? err.message : String(err)}`));
     }
@@ -583,8 +582,8 @@ export type ModelPricesView = { prices: ModelPriceView[] };
 const iso = (d: Date | null) => (d ? d.toISOString() : null);
 
 export function priceView(r: Row): ModelPriceView {
-  // A model never read whose first figure is held is costed from the built-in list meanwhile: that is the price in use.
-  const builtIn = r.status === "held" && r.inputPerM === null ? builtInPrice(r.provider, r.model) : null;
+  // A failed or held first read leaves the built-in price in use.
+  const builtIn = r.inputPerM === null && (r.status === "held" || r.status === "applied") ? builtInPrice(r.provider, r.model) : null;
   const active = builtIn ?? (r.inputPerM !== null && r.outputPerM !== null
     ? fetchedListPrice({ input: r.inputPerM, output: r.outputPerM, cacheRead: r.cacheReadPerM, cacheWrite: r.cacheWritePerM })
     : null);
