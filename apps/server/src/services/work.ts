@@ -47,6 +47,7 @@ import { bookCeoCheckWatch, clearCeoCheckWatch, clearLiveFixTrusted, setLiveFixT
 import { workingHoursNotes } from "./working-hours-note.js";
 import { purposeToggleOn } from "./purpose.js";
 import { checkPlace, CARRY_ON_NOTE, hhmm, ownLiveCheck, pendingFallback } from "./check-wording.js";
+import { milestoneActorFor, recordMilestoneCreated, recordMilestoneDateChange, prepareTicketMilestones, syncNewTicketMilestones, type MilestoneActor } from "./milestone-history.js";
 import { isDeliveryTicket } from "./feedback.js";
 import { markSystemTicket } from "./system-tickets.js";
 
@@ -715,41 +716,49 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const ownerUrgent = (input.urgent ?? featureP1) && (input.urgentByOwner ?? featureP1);
       // BOS-4466: urgent that comes from the owner's Priority 1 feature is the owner's mark, whoever makes the ticket.
       const keptColumns = featureP1 && ownerUrgent ? await keptMarkColumns(db, { owner: true }, now()) : ownerUrgent || input.urgent || input.fixesLive?.trim() ? await keptMarkColumns(db, { owner: ownerUrgent || !!input.markedByOwner, system: !!input.keptBySystem, agentId: input.createdByAgentId }, now()) : {};
-      const [t] = await db
-        .insert(tickets)
-        .values({
-          companyId: p.companyId,
-          projectId,
-          title: input.title,
-          body: input.body ?? null,
-          systemState: col.systemState,
-          columnId: col.id,
-          outcome: col.systemState === "done" ? (input.outcome ?? "completed") : null,
-          assigneeAgentId: input.assigneeAgentId ?? null,
-          assignedToOwner: input.assignedToOwner ?? false,
-          milestoneId: input.milestoneId ?? null,
-          keyResultId: input.keyResultId ?? null,
-          dueDate: input.dueDate ?? null,
-          customFields: input.customFields ?? {},
-          acceptanceCriteria: criteria,
-          noCode: input.noCode ?? false,
-          ownerSetup: input.ownerSetup?.trim() || null,
-          fixesLive: input.fixesLive?.trim() || null,
-          // BOS-1516: a ticket made in a Priority 1 feature carries the owner's mark from the start.
-          urgent: input.urgent ?? featureP1,
-          urgentByOwner: (input.urgent ?? featureP1) && (input.urgentByOwner ?? featureP1),
-          // BOS-4466: the owner's Priority 1 mark (a feature's, or the owner's own) and the CEO's urgent or live-fix mark take a kept place; an agent's does not.
-          ...keptColumns,
-          lastActivityAt: now(),
-          risk: input.risk ?? null,
-          size: input.size ?? null,
-          // Graded planning: high and critical work is planned first unless the creator says otherwise.
-          planFirst: input.planFirst ?? (input.risk ? planFirstByDefault(input.risk) : false),
-          featureId,
-          parentTicketId: parent?.id ?? null,
-          createdByAgentId: input.createdByAgentId ?? null,
-        })
-        .returning();
+      const [t] = await db.transaction(async (tx) => {
+        const ids = await prepareTicketMilestones(tx, { milestoneId: input.milestoneId ?? null, featureId });
+        // Both createdAt and lastActivityAt default to the transaction time. A later
+        // activity timestamp would tell startRefusal this ticket was handed over.
+        const rows = await tx
+          .insert(tickets)
+          .values({
+            companyId: p.companyId,
+            projectId,
+            title: input.title,
+            body: input.body ?? null,
+            systemState: col.systemState,
+            columnId: col.id,
+            outcome: col.systemState === "done" ? (input.outcome ?? "completed") : null,
+            assigneeAgentId: input.assigneeAgentId ?? null,
+            assignedToOwner: input.assignedToOwner ?? false,
+            milestoneId: input.milestoneId ?? null,
+            keyResultId: input.keyResultId ?? null,
+            dueDate: input.dueDate ?? null,
+            customFields: input.customFields ?? {},
+            acceptanceCriteria: criteria,
+            noCode: input.noCode ?? false,
+            ownerSetup: input.ownerSetup?.trim() || null,
+            fixesLive: input.fixesLive?.trim() || null,
+            // BOS-1516: a ticket made in a Priority 1 feature carries the owner's mark from the start.
+            urgent: input.urgent ?? featureP1,
+            urgentByOwner: (input.urgent ?? featureP1) && (input.urgentByOwner ?? featureP1),
+            // BOS-4466: the owner's Priority 1 mark (a feature's, or the owner's own) and the CEO's urgent or live-fix mark take a kept place; an agent's does not.
+            ...keptColumns,
+            risk: input.risk ?? null,
+            size: input.size ?? null,
+            // Graded planning: high and critical work is planned first unless the creator says otherwise.
+            planFirst: input.planFirst ?? (input.risk ? planFirstByDefault(input.risk) : false),
+            featureId,
+            parentTicketId: parent?.id ?? null,
+            createdByAgentId: input.createdByAgentId ?? null,
+          })
+          .returning();
+        // BOS-4925: a ticket created inside a milestone (or a feature in one) joins it that day.
+        const actor = milestoneActorFor(input.createdByAgentId);
+        await syncNewTicketMilestones(tx, ids, now(), actor);
+        return rows;
+      });
       if (input.createdBySystem) await markSystemTicket(db, p.companyId, t!.id);
       if (t!.fixesLive && t!.systemState !== "done") {
         // work.createTicket is called by owner routes (or managers via admin tools); mark trusted for queue priority.
@@ -757,6 +766,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         if (!t!.noCode) await bookCeoCheckWatch(db, { companyId: p.companyId, ticketId: t!.id, trigger: "fixesLive" }, now());
       }
       await record(db, { companyId: p.companyId, ticketId: t!.id, kind: "ticket_created", summary: `Created "${t!.title}" in ${t!.systemState}${t!.assigneeAgentId ? ", assigned" : ""}`, at: now() });
+
       // BOS-2682: joining a released (baselined) feature is only for an exception, and the reason is kept on the ticket.
       if (featureExceptionReason && featureId) await record(db, { companyId: p.companyId, ticketId: t!.id, agentId: input.createdByAgentId ?? null, kind: "reorganised", summary: `Joined the released feature "${(await db.select({ title: features.title }).from(features).where(eq(features.id, featureId)))[0]?.title ?? featureId}" as an exception: ${featureExceptionReason}`, at: now() });
       if (parent) await this.waitOnSubtask(parent, t!.id, input.createdByAgentId ?? null);
@@ -1113,6 +1123,7 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
         }
       }
       if (updated!.assigneeAgentId && updated!.assigneeAgentId !== t.assigneeAgentId && updated!.systemState !== "done" && !opts.holdAssignWake) await hooks.onAssigned?.(updated!);
+
       if ((updated!.ownerSetup ?? null) !== (t.ownerSetup ?? null))
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: "reorganised", agentId: patch.byAgentId ?? undefined, summary: `${patch.byAgentId ? ((await db.select({ name: agents.name }).from(agents).where(eq(agents.id, patch.byAgentId)))[0]?.name ?? "An agent") : "The owner"} changed the owner's setup steps`, at: now() });
       return updated;
@@ -1240,9 +1251,16 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       return k!;
     },
 
-    async addMilestone(objectiveId: string, input: { title: string; targetDate?: string; horizon?: "now" | "next" | "later" }) {
-      const [m] = await db.insert(milestones).values({ objectiveId, title: input.title, targetDate: input.targetDate ?? null, horizon: input.horizon ?? null }).returning();
-      return m!;
+    async addMilestone(objectiveId: string, input: { title: string; targetDate?: string; horizon?: "now" | "next" | "later" }, meta?: { by?: MilestoneActor; reason?: string | null }) {
+      const at = now();
+      const actor: MilestoneActor = meta?.by ?? { kind: "owner" };
+      // BOS-4925: making the milestone and recording its first date and scope are one write, so a failure leaves neither.
+      return db.transaction(async (tx) => {
+        const [m] = await tx.insert(milestones).values({ objectiveId, title: input.title, targetDate: input.targetDate ?? null, horizon: input.horizon ?? null }).returning();
+        await recordMilestoneCreated(tx, m!.id, at, actor);
+        if (input.targetDate) await recordMilestoneDateChange(tx, { milestoneId: m!.id, oldDate: null, newDate: input.targetDate, at, actor, reason: meta?.reason ?? "Date set when the milestone was added" });
+        return m!;
+      });
     },
 
     async objectivesTree(companyId: string) {

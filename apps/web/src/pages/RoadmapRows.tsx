@@ -234,6 +234,119 @@ export function ReasonText({ text, tickets }: { text: string; tickets: Array<{ r
 }
 
 const finishedOn = (m: RoadmapMilestone) => (m.finishedAt ? m.finishedAt.slice(0, 10) : null);
+// History stays readable years later, even when a milestone started and ended in the same year.
+const historyDate = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" });
+const historyDay = (iso: string) => historyDate.format(Date.parse(iso));
+const estimated = (on: boolean) => (on ? " (estimated)" : "");
+const countOf = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+const ADDED_TICKETS_SHOWN = 6;
+
+const addedSincePhrase = (h: NonNullable<RoadmapMilestone["history"]>): string | null => {
+  if (!h.scope) return h.addedSince?.partial ? "since tracking began" : null;
+  const when = historyDay(h.scope.at);
+  const est = estimated(h.scope.estimated);
+  return h.scope.kind === "date_change" ? `since its date last changed on ${when}${est}` : `since its date was set on ${when}${est}`;
+};
+const ticketWithPoints = (t: { ref: string; points: number }) => `${t.ref} (${t.points ? countOf(t.points, "point", "points") : "no size"})`;
+
+/** BOS-4925: the tickets and points added since the milestone's date was set, so nobody works it out by hand. */
+export function addedSinceText(m: RoadmapMilestone, open = false): string | null {
+  const h = m.history;
+  const since = h ? addedSincePhrase(h) : null;
+  if (!h?.addedSince || !since) return null;
+  const { partial, count, points, tickets } = h.addedSince;
+  if (count === 0) return partial ? null : `No tickets added ${since}`;
+  const mixed = partial && tickets.some(t => !t.points);
+  const total = mixed ? countOf(points, "known point", "known points") : countOf(points, "point", "points");
+  const added = `${countOf(count, "ticket", "tickets")}${points > 0 ? ` (${total})` : ""} added ${since}`;
+  const summary = partial
+    ? `Boss Man has no record of the starting ticket list. ${added} ${count === 1 ? "is" : "are"} still in this milestone`
+    : added;
+  // A backfilled milestone can have many added tickets; point to the expanded list rather than repeat it in the row.
+  if (count > ADDED_TICKETS_SHOWN) {
+    const hint = partial ? " Open it to see the list." : " Open this milestone to see the list.";
+    return `${summary}.${open ? "" : hint}`;
+  }
+  return `${summary}: ${tickets.map(ticketWithPoints).join(", ")}`;
+}
+
+/** BOS-4925: the full added list on expansion when the summary could not show it, so every added ticket and its points can be read once. */
+export function AddedSinceAll({ m }: { m: RoadmapMilestone }) {
+  const h = m.history;
+  const since = h ? addedSincePhrase(h) : null;
+  if (!h?.addedSince || !since || h.addedSince.count <= ADDED_TICKETS_SHOWN) return null;
+  return (
+    <div className="rm-added-all" data-testid="rm-added-all">
+      <h4>Added tickets</h4>
+      <ul>
+        {h.addedSince.tickets.map((t) => (
+          <li key={t.id}>{ticketWithPoints(t)}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** BOS-4925: the milestone's history as plain lines: first date, every change, the scope it had and the done day. */
+export function historyLines(m: RoadmapMilestone): string[] {
+  const h = m.history;
+  if (!h) return [];
+  const lines: string[] = [];
+  if (h.dateSetAt) {
+    const first = h.firstTargetDate ? historyDay(h.firstTargetDate) : "none";
+    lines.push(`First target date ${first}, set on ${historyDay(h.dateSetAt)}${h.dateSetEstimated ? " (both estimated)" : ""}.`);
+  } else if (m.targetDate || h.dateChanges.length > 0) {
+    lines.push("When its first target date was set is not recorded.");
+  } else {
+    lines.push("No target date has been set.");
+  }
+  for (const c of h.dateChanges) {
+    const what =
+      c.oldDate && c.newDate
+        ? `date moved from ${historyDay(c.oldDate)} to ${historyDay(c.newDate)}`
+        : c.oldDate
+          ? `date ${historyDay(c.oldDate)} removed`
+          : c.newDate
+            ? `date set to ${historyDay(c.newDate)}`
+            : "date changed";
+    const base = `${historyDay(c.at)}${estimated(c.estimated)}: ${what}${c.who ? ` by ${c.who}` : ""}`;
+    const reason = c.reason?.trim() ?? "";
+    if (!reason) lines.push(`${base}.`);
+    else lines.push(`${base}. Reason: ${reason}${/[.?!]$/.test(reason) ? "" : "."}`);
+  }
+  if (h.scope) {
+    const when = `when its date ${h.scope.kind === "date_change" ? "last changed" : "was set"} on ${historyDay(h.scope.at)}${estimated(h.scope.estimated)}`;
+    if (h.scope.ticketCount === 0) lines.push(`It had no tickets ${when}.`);
+    else {
+      const count = countOf(h.scope.ticketCount, "ticket", "tickets");
+      const points = h.scope.points > 0 ? ` (${countOf(h.scope.points, "point", "points")})` : " (no sizes yet)";
+      lines.push(`It had ${count}${points} ${when}.`);
+    }
+  }
+  if (h.doneAt) {
+    if (m.status === "done") {
+      lines.push(`The milestone became Done on ${historyDay(h.doneAt)}${estimated(h.doneEstimated)}.`);
+      if (h.lastFinishedAt && h.lastFinishedAt.slice(0, 10) !== h.doneAt.slice(0, 10))
+        lines.push(`Its last ticket finished on ${historyDay(h.lastFinishedAt)}${estimated(h.doneEstimated)}.`);
+    } else lines.push(`It was done on ${historyDay(h.doneAt)}${estimated(h.doneEstimated)}, but is not done now.`);
+  }
+  return lines;
+}
+
+export function MilestoneHistoryDetails({ m }: { m: RoadmapMilestone }) {
+  const lines = historyLines(m);
+  if (!lines.length) return null;
+  return (
+    <div className="rm-history" data-testid="rm-history">
+      <h4>Milestone history</h4>
+      <ul>
+        {lines.map((line, i) => (
+          <li key={i}>{line}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}
 
 /**
  * BOS-2581: "CEO manages at risk" for one milestone, off by default. Off, the switch is a small tick under the reason
@@ -331,9 +444,17 @@ export function MilestoneRows({ ms, range, now, selected, onSelect, detail, onCh
                       <span className="rm-plan-label">CEO&apos;s plan:</span>{" "}{m.ceoPlan}
                     </p>
                   )}
+                  {/* BOS-4925: the tickets and points added since the date was set, shown for every open milestone. */}
+                  {addedSinceText(m, isOpen) && (
+                    <p className="rm-added" data-testid="rm-added">
+                      {addedSinceText(m, isOpen)}
+                    </p>
+                  )}
                   <MilestoneRiskSwitch m={m} onChanged={onChanged} />{/* BOS-2581 */}
                   {isOpen && (
                     <div className="rm-open">
+                      <AddedSinceAll m={m} />
+                      <MilestoneHistoryDetails m={m} />
                       <h4>Progress over the last 8 weeks</h4>
                       <p className="rm-legend">
                         <span><i className="solid" aria-hidden="true" /> Points done</span>
@@ -356,7 +477,7 @@ export function MilestoneRows({ ms, range, now, selected, onSelect, detail, onCh
           </p>
         </>
       )}
-      <OwnerWords ids={["points", "no-size", "pace"]} />
+      <OwnerWords ids={["points", "no-size", "pace", "estimated"]} />
       <details className="rm-rules">
         <summary>How the status is worked out</summary>
         <ul>
@@ -381,6 +502,7 @@ export function MilestoneRows({ ms, range, now, selected, onSelect, detail, onCh
                   {finishedOn(m) ? `Finished ${short(finishedOn(m)!)}` : "Finished"}
                   {m.targetDate ? ` · due ${short(m.targetDate)}` : ""}
                 </span>
+                {historyLines(m).length > 0 && <span className="muted rm-done-history" data-testid="rm-done-history">{historyLines(m).join(" ")}</span>}
               </li>
             ))}
           </ul>

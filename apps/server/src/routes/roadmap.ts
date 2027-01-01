@@ -107,7 +107,7 @@ export function objectiveRoutes(
   owner.post("/api/objectives/:id/milestones", async (req, reply) => {
     const { id } = IdParam.parse(req.params);
     const body = z.object({ title: z.string().trim().min(1).max(200), targetDate: DateStr.optional(), horizon: z.enum(HORIZONS).optional() }).parse(req.body);
-    const m = await work.addMilestone(id, body);
+    const m = await work.addMilestone(id, body, { by: { kind: "owner" } });
     const [o] = await db.select({ companyId: objectives.companyId, title: objectives.title }).from(objectives).where(eq(objectives.id, id));
     if (o) await teamCheck(o.companyId, `added a milestone, "${body.title}", under the objective "${o.title}"`);
     return reply.code(201).send(m);
@@ -158,8 +158,9 @@ export function roadmapRoutes(
   owner.get("/api/milestones/:id/tickets", async (req) => planning.milestoneTickets(IdParam.parse(req.params).id));
   owner.patch("/api/milestones/:id", async (req) => {
     const { id } = IdParam.parse(req.params);
-    const b = z.object({ title: z.string().trim().min(1).max(200), targetDate: DateStr.nullable(), objectiveId: Uuid, horizon: z.enum(HORIZONS).nullable(), ceoManagesRisk: z.boolean(), ceoPlan: z.string().trim().min(1).max(240).nullable() }).partial().parse(req.body);
-    return planning.updateMilestone(id, b);
+    const b = z.object({ title: z.string().trim().min(1).max(200), targetDate: DateStr.nullable(), objectiveId: Uuid, horizon: z.enum(HORIZONS).nullable(), ceoManagesRisk: z.boolean(), ceoPlan: z.string().trim().min(1).max(240).nullable(), reason: z.string().trim().min(1).max(240).optional() }).partial().parse(req.body);
+    const { reason, ...patch } = b;
+    return planning.updateMilestone(id, patch, { by: { kind: "owner" }, reason });
   });
   owner.delete("/api/milestones/:id", async (req, reply) => {
     await planning.deleteMilestone(IdParam.parse(req.params).id);

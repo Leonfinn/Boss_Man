@@ -404,7 +404,7 @@ export const OWNER_FIELDS = {
     // The order of the project list (BOS-2463).
     "Sort by",
   ],
-  Roadmap: ["Milestone", "Target date", "New milestone", "Company", "New objective", "Priority", "Where", "Show done work", "Key result", "Current", "Target", "Unit", "Objective"],
+  Roadmap: ["Milestone", "Target date", "Reason for changing the target date (optional)", "New milestone", "Company", "New objective", "Priority", "Where", "Show done work", "Key result", "Current", "Target", "Unit", "Objective"],
   Wiki: [
     "Title", "Folder", "Page text, in Markdown", "Search the wiki", "Search by meaning as well as words",
     "Also search your past answers by meaning", "Also search tickets and the CEO's earlier advice by meaning", "Provider address",

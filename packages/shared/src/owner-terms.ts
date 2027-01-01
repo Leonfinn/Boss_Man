@@ -43,6 +43,13 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     glossary: { guide: "How Boss Man works", path: "/guides/how-boss-man-works#features-tasks-and-sub-tasks" },
   },
   {
+    // BOS-4925: a figure filled in from older records rather than a dated note made at the time.
+    id: "estimated",
+    term: "Estimated",
+    meaning: "Boss Man worked this out from older records, not from a dated note made at the time, so treat it as a best guess.",
+    pattern: /\bestimated\b/i,
+  },
+  {
     // BOS-3742: the ticket's Status tag and the Review column on every screen (BOS-3711).
     id: "in-review",
     term: "In review",

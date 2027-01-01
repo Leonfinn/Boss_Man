@@ -192,6 +192,8 @@ reads:
 
 ## #/roadmap
 sections: 
+  - Added tickets
+  - Milestone history
   - Progress over the last 8 weeks
   - Roadmap
   - What's left: …

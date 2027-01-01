@@ -1961,6 +1961,13 @@
       "when": 1798636969920,
       "tag": "0298_decisions_shared_gate_fault",
       "breakpoints": true
+    },
+    {
+      "idx": 299,
+      "version": "7",
+      "when": 1798744826589,
+      "tag": "0299_silent_squirrel_girl",
+      "breakpoints": true
     }
   ]
 }
