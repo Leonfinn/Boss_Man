@@ -594,8 +594,9 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
         const position = j.state === "queued" ? queuedAll.filter((q) => q.queuedAt.getTime() < j.queuedAt.getTime()).length + 1 : undefined;
         checks.set(j.ticketId, [...(checks.get(j.ticketId) ?? []), { from: j.queuedAt, to: live ? null : (j.endedAt ?? j.queuedAt), ...(position ? { position } : {}) }]);
       }
-      // BOS-1836: GitHub's CI before review (ci-preflight.ts). Its "started" row is a wait until a result (or deferral) row for
-      // the same head follows; a start with no result for PREFLIGHT_MAX_WAIT_MS counts as lost (a restart that recover() missed), so it can't hide a stall.
+      // BOS-1836: GitHub's CI before review (ci-preflight.ts). Its "started" row is a wait until a result row for the same head,
+      // or a newer not-applicable/deferral row on any commit (BOS-4423, matching recover()), follows; a start with no end for
+      // PREFLIGHT_MAX_WAIT_MS counts as lost (a restart that recover() missed), so it can't hide a stall.
       const pre = await db
         .select({ ticketId: checkResults.ticketId, sha: checkResults.sha, kind: checkResults.kind, at: checkResults.at })
         .from(checkResults)
@@ -608,7 +609,7 @@ export function watchdogService(db: Db, deps: WatchdogDeps) {
           started.set(r.ticketId, { sha: r.sha, at: r.at });
         } else {
           const s = started.get(r.ticketId);
-          if (!s || s.sha !== r.sha) continue;
+          if (!s || (r.kind === PREFLIGHT_KIND && s.sha !== r.sha)) continue;
           started.delete(r.ticketId);
           checks.set(r.ticketId, [...(checks.get(r.ticketId) ?? []), { from: s.at, to: r.at }]);
         }

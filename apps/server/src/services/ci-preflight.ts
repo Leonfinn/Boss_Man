@@ -11,6 +11,8 @@ import { serverIsGoLive } from "./go-live-wait.js";
 import { CI_TIMING, CiPublishError, needsEarlyGithubRun, publishAndWait, timedOutJobs, touchesGithubOnlyJobs, touchesWorkflows, type CiOutcome, type CiPauseGate, type CiTarget, type CiTiming } from "./ci-publish.js";
 import { SAFE_TEST_PATH, repoRelative } from "./ci-flake.js";
 import type { CiRun, GitHostConfig, gitHostService } from "./git-hosts.js";
+import { GithubWaitCancelled } from "./github-rate-limit.js";
+import { ciBudgetWaitWords, type GithubWriteWait } from "./github-write-limiter.js";
 
 /**
  * BOS-4255: the target of the pre-review GitHub run. Its Actions writes (re-running a cancelled or timed-out run) use the second
@@ -44,6 +46,12 @@ export const PREFLIGHT_ACTIVITY = "ci_preflight";
 export const PREFLIGHT_WAITING_KIND = "ci_preflight_waiting";
 /** BOS-2284: the quick check on this sha did not pass, so GitHub's run was never started (kept so the skip is recorded once). */
 export const PREFLIGHT_SKIPPED_KIND = "ci_preflight_skipped";
+
+/** BOS-4423: one run's handle on its own push: abort() cancels it while it still waits for budget; `cancelled` says it was. */
+type PushControl = { ac: AbortController; why?: string; settled?: boolean; cancelled?: boolean };
+
+/** BOS-4423: what a pre-flight push is given so the hourly GitHub write limiter can cancel it and report its wait. */
+export type PreflightPush = { signal?: AbortSignal; onWait?: (wait: GithubWriteWait | null) => void };
 
 /**
  * BOS-4231: GitHub's run could not start for a reason no branch caused (the git host refused the push or was unreachable, or a
@@ -117,8 +125,12 @@ export type PreflightContext = {
   target: CiTarget;
   /** workspace.merge phase "prepare": the branch merged with main, kept, not pushed. */
   prepare: () => Promise<MergeResult>;
-  /** workspace.merge phase "publish": push that commit to bossman-ci/<ticket>. */
-  publish: (commit: string, needsMainWorkflows?: boolean) => Promise<MergeResult>;
+  /**
+   * workspace.merge phase "publish": push that commit to bossman-ci/<ticket>.
+   * BOS-4423: `push.signal` cancels the push while it still waits for GitHub write budget (it then pushes nothing and spends no
+   * slot, and rejects), and `push.onWait` is told when the hourly GitHub write limiter holds it and when the slot opens (null).
+   */
+  publish: (commit: string, needsMainWorkflows?: boolean, push?: PreflightPush) => Promise<MergeResult>;
   /**
    * BOS-2300: the runner pushes the commit with main's workflow files (feature "ci-publish-main-workflows"), so a branch that
    * edits workflows can have its early run too. Absent: such a branch gets none before review.
@@ -250,8 +262,17 @@ const WORKFLOW_MARK = "wf";
 
 export function ciPreflightService(db: Db, deps: PreflightDeps) {
   // ticket → head being run and its promise; lost on restart, so a "started" row is kept and recover() restarts the run.
-  const running = new Map<string, { head: string; done: Promise<void> }>();
+  const running = new Map<string, { head: string; projectId: string; done: Promise<void>; push: PushControl }>();
+  // BOS-4423: ticket → when its queued push may go, shown on the ticket.
+  // shortcut: lost on restart, harmless because recover() queues the push again and it reports the new slot.
+  const budgetWaits = new Map<string, number>();
   const timing = deps.timing ?? CI_TIMING;
+  /** BOS-4423: cancels a run's push while it still waits (for the rate-limit gate or the hourly write budget); a push already sent is left alone. */
+  const abortQueuedPush = (push: PushControl, why: string) => {
+    if (push.settled || push.ac.signal.aborted) return;
+    push.why = why;
+    push.ac.abort();
+  };
 
   const latest = async (ticketId: string, kind: string, sha?: string) => {
     const rows = await db.select().from(checkResults).where(and(eq(checkResults.ticketId, ticketId), eq(checkResults.kind, kind))).orderBy(desc(checkResults.at)).limit(20);
@@ -381,12 +402,25 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
   }
 
   /** Returns "superseded" when a newer push replaced this run: nothing was kept, and the branch now belongs to that push. */
-  async function run(t: { id: string; companyId: string; projectId: string }, agentId: string, head: string, ctx: PreflightContext, needsMain = false): Promise<"superseded" | void> {
+  async function run(t: { id: string; companyId: string; projectId: string }, agentId: string, head: string, ctx: PreflightContext, needsMain = false, pushCtl: PushControl = { ac: new AbortController() }): Promise<"superseded" | void> {
     let passed = false;
     let pushed = false;
     let deferred = false;
     let deferredMessage = "";
     let text: string;
+    // BOS-4423: the push's wait for GitHub write budget is told on the ticket once per slot time, as the merge gate's is.
+    let budgetAnnouncedAt: number | null = null;
+    const push: PreflightPush = {
+      signal: pushCtl.ac.signal,
+      onWait: (w) => {
+        // The limiter sends null when the slot opens and when a cancelled push leaves its queue.
+        if (!w) return void budgetWaits.delete(t.id);
+        budgetWaits.set(t.id, w.nextSlotAt);
+        if (budgetAnnouncedAt === w.nextSlotAt) return;
+        budgetAnnouncedAt = w.nextSlotAt;
+        void record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `GitHub CI before review: ${ciBudgetWaitWords(w.nextSlotAt)}. Nothing to do: Boss Man pushes the branch by itself then, and the ticket's agent is woken with the result.` }).catch(() => undefined);
+      },
+    };
     // BOS-4255: the second account's token was refused as suspended while the run went (or the pause was already on): the run is
     // skipped, not failed, so the ticket goes on to review. Kept as a not-applicable row, which the hold reads as passed.
     let skipped: string | null = null;
@@ -404,9 +438,16 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
             target: ctx.target,
             timing,
             publish: async (commit) => {
-              const res = needsMain ? await ctx.publish(commit, true) : await ctx.publish(commit);
-              if (res.status === "published" && res.hasWorkflows === true) pushed = true;
-              return res;
+              try {
+                const res = await ctx.publish(commit, needsMain ? true : undefined, push);
+                if (res.status === "published" && res.hasWorkflows === true) pushed = true;
+                return res;
+              } catch (err) {
+                if (err instanceof GithubWaitCancelled) pushCtl.cancelled = true;
+                throw err;
+              } finally {
+                pushCtl.settled = true; // the push is over (sent or refused): a later abort has nothing queued to cancel
+              }
             },
             announce: async (branch) => {
               pushedBranch = branch;
@@ -452,6 +493,13 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         }
       }
     } catch (err) {
+      // BOS-4423: the push was cancelled while it waited for GitHub write budget (a newer run replaced it, or its job was released).
+      // Nothing was pushed and no slot spent. Like a superseded run, it keeps no result and wakes no one: the newer run reports.
+      if (pushCtl.cancelled) {
+        await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `GitHub CI before review: the push for commit ${short(head)} was cancelled while it waited its turn, because ${pushCtl.why ?? "it was no longer needed"}. Nothing was sent to GitHub, and there is nothing to do.` }).catch(() => undefined);
+        deps.log?.(`GitHub CI pre-check: push for ticket ${short(t.id)} (${short(head)}) cancelled while waiting for GitHub budget (${pushCtl.why ?? "replaced"})`);
+        return "superseded";
+      }
       // BOS-4231: a refused push (a suspended account, 401/403) or an unreachable host is no failure of the branch. Only the git
       // push's own error counts (see hostRefusedPush): a secrets-scan block, a runner-local error or CiPublishError is still sent back.
       if (!(err instanceof CiPublishError) && hostRefusedPush((err as Error).message ?? "")) {
@@ -503,11 +551,21 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       deps.log?.(`GitHub CI pre-check: not started for ticket ${short(t.id)}: the branch edits workflow files and the runner can't push main's instead`);
       return false;
     }
-    const before = running.get(t.id)?.done ?? Promise.resolve();
+    const prev = running.get(t.id);
+    const before = prev?.done ?? Promise.resolve();
+    // BOS-4423: a run for a newer head replaces the older one's push if that is still waiting for GitHub write budget: it is
+    // dropped from the limiter's queue at once (no push, no slot spent) instead of pushing a commit nobody wants any more.
+    if (prev && prev.head !== head) abortQueuedPush(prev.push, `a newer commit, ${short(head)}, replaced it`);
+    const push: PushControl = { ac: new AbortController() };
     const done: Promise<void> = before
       .then(async () => {
+        // Replaced before it began (it still waited for the older run): nothing to start, the newer run reports.
+        if (push.ac.signal.aborted) {
+          deps.log?.(`GitHub CI pre-check: run for ticket ${short(t.id)} (${short(head)}) dropped before it began (${push.why ?? "replaced"})`);
+          return;
+        }
         await db.insert(checkResults).values({ companyId: t.companyId, ticketId: t.id, sha: head, kind: PREFLIGHT_STARTED_KIND, passed: false, detail: needsMain ? `${agentId}|${WORKFLOW_MARK}` : agentId });
-        await run(t, agentId, head, ctx, needsMain);
+        await run(t, agentId, head, ctx, needsMain, push);
       })
       .catch(() => undefined)
       .finally(async () => {
@@ -515,7 +573,7 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         // BOS-3118: with the result recorded, a merge held for this run may push its own copy (a newer one if the branch is gone).
         await Promise.resolve(deps.releaseHolds?.(t.id)).catch(() => undefined);
       });
-    running.set(t.id, { head, done });
+    running.set(t.id, { head, projectId: t.projectId, done, push });
     return true;
   }
 
@@ -527,6 +585,9 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
   async function launchOrDefer(t: { id: string; companyId: string; projectId: string }, agentId: string, head: string, ctx: PreflightContext, needsMain: boolean): Promise<"started" | "deferred" | "unavailable"> {
     const fixes = await Promise.resolve(deps.fixes?.(t.id)).catch(() => undefined);
     if (fixes?.length) {
+      // BOS-4423: the newer commit replaces an older one's queued push here too, though no run starts for it yet.
+      const prev = running.get(t.id);
+      if (prev && prev.head !== head) abortQueuedPush(prev.push, `a newer commit, ${short(head)}, replaced it`);
       await defer(t, head, agentId, needsMain, "fix", fixHoldText(fixes));
       return "deferred";
     }
@@ -613,6 +674,12 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
   }
 
   return {
+    /** BOS-4423: the words for a ticket whose push before review waits for GitHub write budget, else null. */
+    budgetWait(ticketId: string): string | null {
+      const nextSlotAt = budgetWaits.get(ticketId);
+      return nextSlotAt === undefined ? null : ciBudgetWaitWords(nextSlotAt);
+    },
+
     /** BOS-4308: true while this process has an active GitHub CI pre-review run for `ticketId`, so the branch sweep never deletes its branch. */
     isRunning(ticketId: string): boolean {
       return running.has(ticketId);
@@ -667,6 +734,8 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         .where(and(eq(tickets.projectId, projectId), inArray(checkResults.kind, [PREFLIGHT_STARTED_KIND, PREFLIGHT_WAITING_KIND, PREFLIGHT_DEFERRED_KIND])))
         .orderBy(desc(checkResults.at))
         .limit(500);
+      // BOS-4423: cancel every queued push of the project, whatever its head: the rows below look at the newest one per ticket.
+      for (const live of running.values()) if (live.projectId === projectId) abortQueuedPush(live.push, "the project's GitHub CI setting was changed");
       const released: string[] = [];
       const seen = new Set<string>();
       for (const r of rows) {
@@ -748,11 +817,12 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
         seen.add(s.ticketId); // only the newest start per ticket matters
         if (running.has(s.ticketId)) continue;
         if (await latest(s.ticketId, PREFLIGHT_KIND, s.sha)) continue;
-        // BOS-4231: a run held after this start is not lost; retryDeferred owns it.
-        const held = await latest(s.ticketId, PREFLIGHT_DEFERRED_KIND, s.sha);
+        // BOS-4231: a run held after this start is not lost; retryDeferred owns it. BOS-4423: so does a newer commit held since.
+        const held = await latest(s.ticketId, PREFLIGHT_DEFERRED_KIND);
         if (held && held.at >= s.at) continue;
         // BOS-4243: released by a change of the project's GitHub CI setting (releaseProject): no run is coming back.
-        const released = await latest(s.ticketId, PREFLIGHT_NA_KIND, s.sha);
+        // BOS-4423: a mark on any commit since this start counts, or a push cancelled by it would come back after a restart.
+        const released = await latest(s.ticketId, PREFLIGHT_NA_KIND);
         if (released && released.at >= s.at) continue;
         const [t] = await db.select().from(tickets).where(eq(tickets.id, s.ticketId));
         if (!t || (t.systemState !== "in_progress" && t.systemState !== "review")) continue;
@@ -833,6 +903,12 @@ export function ciPreflightService(db: Db, deps: PreflightDeps) {
       if (reason) {
         await db.insert(checkResults).values({ companyId: t.companyId, ticketId: t.id, sha: d.head, kind: PREFLIGHT_NA_KIND, passed: true, detail: reason.slice(0, 500) });
         await record(db, { companyId: t.companyId, ticketId: t.id, kind: PREFLIGHT_ACTIVITY, summary: `The author marked GitHub's CI jobs before review as not applicable: ${reason.slice(0, 300)}` }).catch(() => undefined);
+        // BOS-4423: no run is wanted any more. A cancelled run settles nothing itself, so the hold is settled here.
+        const live = running.get(t.id);
+        if (live) {
+          abortQueuedPush(live.push, "the ticket's agent marked GitHub's CI as not needed for this change");
+          await Promise.resolve(deps.settleHold?.(t.id)).catch(() => undefined);
+        }
         return "GitHub's CI jobs are marked not applicable with your reason; the ticket is no longer held for them.";
       }
       if (running.get(t.id)?.head === d.head) return "GitHub's CI jobs for this commit are already running; you will be woken with the result.";
