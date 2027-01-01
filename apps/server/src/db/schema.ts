@@ -504,7 +504,7 @@ export const milestoneHistory = pgTable(
     at: timestamp("at", { withTimezone: true }).notNull(),
     oldDate: date("old_date"),
     newDate: date("new_date"),
-    /** owner, agent or system (Boss Man, or the one-time estimate). */
+    /** owner, agent, system or ceo (a historical role from a review, without an agent id). */
     actorKind: text("actor_kind").notNull().default("system"),
     agentId: uuid("agent_id").references(() => agents.id, { onDelete: "set null" }),
     reason: text("reason"),

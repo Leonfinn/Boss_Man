@@ -835,7 +835,7 @@ describe("existing milestone history backfill (BOS-4925)", () => {
       body: [
         "# Milestone review log",
         `### Review 2: ${reviewHeading(secondReview)}`,
-        `| Observed launch | ${dayMonth(secondTarget)} | On track |`,
+        `| Observed launch | ${dayMonth(secondTarget)} (the CEO moved it from ${dayMonth(firstTarget)}) | On track |`,
         `### Review 1: ${reviewHeading(firstReview)}`,
         `| Observed launch | ${dayMonth(firstTarget)} | On track |`,
       ].join("\n"),

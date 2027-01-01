@@ -292,7 +292,8 @@ export async function roadmapMilestoneHistory(db: Db, ms: Array<{ id: string; ta
         at: e.at.toISOString(),
         oldDate: e.oldDate,
         newDate: e.newDate,
-        who: e.actorKind === "owner" ? "the owner" : e.actorKind === "agent" ? (e.agentId ? (agentNames.get(e.agentId) ?? "an agent") : "an agent") : null,
+        who: e.actorKind === "owner" ? "the owner" : e.actorKind === "ceo" ? "the CEO"
+          : e.actorKind === "agent" ? (e.agentId ? (agentNames.get(e.agentId) ?? "an agent") : "an agent") : null,
         reason: e.reason,
         estimated: e.estimated,
       }));
@@ -409,6 +410,12 @@ function datesOnLine(line: string, entryAt: Date) {
 
 /** The target date a review-log entry records for a milestone, or null when the entry gives none. */
 export function targetDateFromReviewEntry(entry: { at: Date; text: string }, title: string, allowShort = false): string | null {
+  return reviewObservation(entry, title, allowShort)?.targetDate ?? null;
+}
+
+type ReviewObservation = { at: Date; targetDate: string; ceoMovedFrom?: string };
+
+function reviewObservation(entry: { at: Date; text: string }, title: string, allowShort: boolean): ReviewObservation | null {
   const lines = entry.text.split(/\r?\n/);
   // The later columns contain forecasts and references to other milestones.
   // Prefer the recorded target over any dates in the surrounding commentary.
@@ -420,8 +427,23 @@ export function targetDateFromReviewEntry(entry: { at: Date; text: string }, tit
     const matches = created
       ? normaliseTitle(created[1]!) === normaliseTitle(title) || matchesShortTitle(normaliseTitle(created[1]!), title, allowShort)
       : titleMatches(name, title, allowShort);
-    if (matches) return datesOnLine(target ?? "", entry.at)[0]?.date ?? null;
+    if (!matches) continue;
+    if (!target) return null;
+    const [current, previous] = datesOnLine(target, entry.at);
+    if (!current) return null;
+    // Only the matched target cell ties the role to this move. Managing
+    // risk alone says nothing about who set the date.
+    const observation: ReviewObservation = { at: entry.at, targetDate: current.date };
+    if (previous && /^\s*\(\s*(?:the\s+)?CEO moved it from\s+$/i.test(target.slice(current.end, previous.index))) {
+      observation.ceoMovedFrom = previous.date;
+    }
+    return observation;
   }
+  const targetDate = proseTarget(lines, entry, title, allowShort);
+  return targetDate ? { at: entry.at, targetDate } : null;
+}
+
+function proseTarget(lines: string[], entry: { at: Date }, title: string, allowShort: boolean): string | null {
   for (const line of lines) {
     if (line.trimStart().startsWith("|")) continue;
     // Creation bullets put the target either immediately after the quoted
@@ -458,7 +480,7 @@ type PlannedDateEvent = {
   at: Date;
   oldDate: string | null;
   newDate: string | null;
-  actorKind: "owner" | "agent" | "system";
+  actorKind: "owner" | "agent" | "system" | "ceo";
   agentId: string | null;
   reason: string | null;
   estimated: boolean;
@@ -469,12 +491,12 @@ type PlannedDateEvent = {
  * A confirmed decision wins over an estimate of the same move; missing old dates stay unset.
  */
 export function planMilestoneDateHistory(
-  observations: Array<{ at: Date; targetDate: string }>,
+  observations: ReviewObservation[],
   confirmed: Array<{ at: Date; oldDate: string | null; newDate: string | null; reason: string | null }>,
 ): PlannedDateEvent[] {
   const items = [
     ...confirmed.map((c) => ({ type: "decision" as const, at: c.at, oldDate: c.oldDate, newDate: c.newDate, reason: c.reason })),
-    ...observations.map((o) => ({ type: "observation" as const, at: o.at, targetDate: o.targetDate })),
+    ...observations.map((o) => ({ type: "observation" as const, ...o })),
   ].sort((a, b) => a.at.getTime() - b.at.getTime() || Number(a.type === "observation") - Number(b.type === "observation"));
   const out: PlannedDateEvent[] = [];
   for (const item of items) {
@@ -493,7 +515,8 @@ export function planMilestoneDateHistory(
       out.push({
         kind: last ? "date_change" : "date_set",
         at: item.at, oldDate: last?.newDate ?? null, newDate: item.targetDate,
-        actorKind: "system", agentId: null, estimated: true,
+        // Preserve the historical role without assigning it to today's CEO.
+        actorKind: item.ceoMovedFrom && item.ceoMovedFrom === last?.newDate ? "ceo" : "system", agentId: null, estimated: true,
         reason: last ? null : "Estimated from the first milestone review that names it",
       });
     }
@@ -602,8 +625,8 @@ async function recoverMilestones(db: Db, live?: { ids: string[]; oldDate?: strin
       const allowShort = !all.some((other) => other.companyId === m.companyId && other.id !== m.id
         && (shortTitle(other.title) === short || bareTitle(other.title) === short));
       const observations = reviews
-        .map((r) => ({ at: r.at, targetDate: targetDateFromReviewEntry(r, m.title, allowShort) }))
-        .filter((o): o is { at: Date; targetDate: string } => o.targetDate !== null);
+        .map((r) => reviewObservation(r, m.title, allowShort))
+        .filter((o): o is ReviewObservation => o !== null);
       const confirmed = (decisionsByMilestone.get(m.id) ?? []).slice().sort((a, b) => a.at.getTime() - b.at.getTime());
       let timeline = planMilestoneDateHistory(observations, confirmed);
       if (!timeline.length) {

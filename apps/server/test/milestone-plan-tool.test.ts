@@ -160,6 +160,43 @@ describe("the CEO's plan for a milestone (BOS-2627)", () => {
     }
   });
 
+  it("keeps the CEO's explicit move on both reads across restarts without inferring it from risk management", async () => {
+    const date = (offset: number) => new Date(daysFromToday(offset) + "T21:00:00Z").toUTCString().slice(5, 16);
+    const oldDate = daysFromToday(14);
+    const newDate = daysFromToday(3);
+    const cases = [
+      { title: "Ready for anyone to install", note: `the CEO moved it from ${date(14).slice(0, 6)} and manages its risk`, who: "the CEO" },
+      { title: "Public beta", note: "CEO manages risk", who: null },
+      { title: "Release", note: `the CEO moved it from ${date(12).slice(0, 6)}`, who: null },
+    ];
+    await ctx.db.insert(milestones).values(cases.map(({ title }) => ({ objectiveId: ctx.objective.id, title, targetDate: newDate })));
+    await ctx.db.insert(wikiPages).values({
+      companyId: ctx.company.id, slug: "product/milestone-review-log", title: "Reviews",
+      body: [
+        `### Review 2: ${date(-5)}, 21:00 UTC`,
+        ...cases.map(({ title }) => `| ${title} | ${date(14).slice(0, 6)} | On track (CEO manages risk) |`),
+        `### Review 3: ${date(-2)}, 21:00 UTC`,
+        ...cases.map(({ title, note, who }) => `| ${title} | ${date(3).slice(0, 6)} (${note}) | At risk | ${who ? "the CEO set this date, so I left it." : ""} |`),
+      ].join("\n"),
+    });
+    const c = await agent();
+    try {
+      for (const applied of [true, false]) {
+        expect((await backfillMilestoneHistory(ctx.db)).applied).toBe(applied);
+        const list = JSON.parse(textOf(await c.callTool({ name: "roadmap", arguments: { action: "list" } })));
+        const page = (await ctx.req("GET", "/api/roadmap")).json()[0].objectives;
+        for (const objectives of [list, page]) {
+          for (const { title, who } of cases) {
+            const row = objectives[0].milestones.find((m: { title: string }) => m.title === title);
+            expect(row.history.dateChanges).toMatchObject([{ oldDate, newDate, who, estimated: true }]);
+          }
+        }
+      }
+    } finally {
+      await c.close();
+    }
+  });
+
   it.each(["short bullet", "comma", "parentheses", "new row"])("keeps the first target (%s) on both reads across restarts", async (format) => {
     const date = (offset: number) => new Date(daysFromToday(offset) + "T21:05:00Z");
     const heading = (offset: number) => date(offset).toUTCString().slice(5, 16) + ", 21:05 UTC";
