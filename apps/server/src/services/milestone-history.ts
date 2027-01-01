@@ -579,6 +579,7 @@ async function recoverMilestones(db: Db, live?: { ids: string[]; oldDate?: strin
     : [];
   // add_milestone logged names, not IDs. Require a complete objective and a
   // one-to-one match even when recovering just one milestone during a live edit.
+  // not state: each recovery rebuilds this index from saved Roadmap activity.
   const creations = new Map<string, ReviewObservation | null>();
   for (const row of roadmapActivity) {
     const match = /^[^":]+ added the milestone "(.+?)"(?: \((\d{4}-\d{2}-\d{2})\))? under "(.+?)":/.exec(row.summary);
