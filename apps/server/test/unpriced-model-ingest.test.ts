@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { eq, inArray } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
-import { costEvents, decisions, fundingSources, modelPrices, runners, runs } from "../src/db/schema.js";
+import { costEvents, decisions, engagements, fundingSources, modelPrices, projects, runners, runs, tickets } from "../src/db/schema.js";
 import { MAX_ATTEMPTS } from "../src/services/model-prices.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
@@ -40,10 +40,10 @@ async function setup(page?: string) {
   const [runnerRow] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
   let seq = 0;
   /** Starts a run on a source with a model, then ends it with tokens and no cost, as an Ollama run does. */
-  async function endRun(sourceId: string, model: string, runId: string = crypto.randomUUID()) {
+  async function endRun(sourceId: string, model: string, runId: string = crypto.randomUUID(), work?: { engagementId: string; runTicketId: string }) {
     await built.runners.ingest(runnerRow!, { seq: ++seq, at: new Date().toISOString(), event: { type: "run.started", runId, agentId: ceo.id, acpSessionId: "s", model } });
-    await db.update(runs).set({ fundingSourceId: sourceId }).where(eq(runs.id, runId));
-    await built.runners.ingest(runnerRow!, { seq: ++seq, at: new Date().toISOString(), event: { type: "run.ended", runId, stopReason: "end_turn", error: null, usage: { inputTokens: 40_000, outputTokens: 2_000, cachedReadTokens: 0, cachedWriteTokens: 0 } } });
+    await db.update(runs).set({ fundingSourceId: sourceId, ...work }).where(eq(runs.id, runId));
+    await built.runners.ingest(runnerRow!, { seq: ++seq, at: new Date().toISOString(), event: { type: "run.ended", runId, stopReason: "end_turn", error: null, usage: { inputTokens: 40_000, outputTokens: 2_000, cachedReadTokens: 0, cachedWriteTokens: work ? 10_000 : 0 } } });
     return runId;
   }
   /** Moves the clock to each pending price's retry time and runs the due retries, until none is pending. */
@@ -121,6 +121,44 @@ describe("a run on a model the built-in list lacks, when the provider's page can
     ["c", "$1", "-", "$2"],
     ["d", "$1", "-", "$2"],
   ].map(([m, i, c2, o]) => `<tr><td>${m}</td><td>${i}</td><td>${c2}</td><td>${o}</td></tr>`).join("")}</table>`;
+
+  it("charges the same companies and projects for immediate and delayed engagement pricing", async () => {
+    const c = (ctx = await setup());
+    const [source] = await c.db.insert(fundingSources).values({ name: "Ollama", kind: "api_payg", provider: "ollama" }).returning();
+    const { company: requester } = (await c.req("POST", "/api/companies", { name: "Requester" })).json() as { company: { id: string } };
+    const [requesterProject, providerProject] = await c.db.insert(projects).values([
+      { companyId: requester.id, name: "Requester project" },
+      { companyId: c.company.id, name: "Provider project" },
+    ]).returning();
+    async function work() {
+      const [engagement] = await c.db.insert(engagements).values({
+        requesterCompanyId: requester.id, requesterProjectId: requesterProject!.id, providerCompanyId: c.company.id,
+        title: "Work", scope: "Test", budgetCapMicros: 50_000,
+      }).returning();
+      const [ticket] = await c.db.insert(tickets).values({ companyId: c.company.id, projectId: providerProject!.id, title: "Work" }).returning();
+      await c.db.insert(costEvents).values({ fundingSourceId: source!.id, companyId: c.company.id, chargedCompanyId: requester.id,
+        chargedProjectId: requesterProject!.id, engagementId: engagement!.id, costMicros: 20_000 });
+      return { engagementId: engagement!.id, runTicketId: ticket!.id };
+    }
+    const delayed = await c.endRun(source!.id, "unpriced-model-one", undefined, await work());
+    const charges = async (runId: string) => (await c.db.select({
+      costMicros: costEvents.costMicros, companyId: costEvents.companyId, projectId: costEvents.projectId,
+      chargedCompanyId: costEvents.chargedCompanyId, chargedProjectId: costEvents.chargedProjectId,
+    }).from(costEvents).where(eq(costEvents.runId, runId))).sort((a, b) => a.costMicros - b.costMicros);
+    expect(await charges(delayed)).toEqual([]);
+    c.site.page = page;
+    await c.retryAll();
+    const immediate = await c.endRun(source!.id, "unpriced-model-one", undefined, await work());
+    const expected = [
+      { costMicros: 18_000, companyId: c.company.id, projectId: providerProject!.id, chargedCompanyId: null, chargedProjectId: null },
+      { costMicros: 30_000, companyId: c.company.id, projectId: providerProject!.id, chargedCompanyId: requester.id, chargedProjectId: requesterProject!.id },
+    ];
+    expect(await charges(immediate)).toEqual(expected);
+    expect(await charges(delayed)).toEqual(expected);
+    await c.modelPrices.sweepUnpriced();
+    await (await c.restart()).sweepUnpriced();
+    expect(await charges(delayed)).toEqual(expected);
+  });
 
   it("resumes a pending lookup after an app restart, alerts both companies and closes the faults after recovery", async () => {
     const c = (ctx = await setup());

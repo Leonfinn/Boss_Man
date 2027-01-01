@@ -163,11 +163,19 @@ describe("ModelTable coverage (BOS-3381)", () => {
     const one = { runs: 1, pricedRuns: 0, unpricedRuns: 1, unpricedModels: ["shared"], unpricedTokens: 10 };
     const coverage = combineCoverage([
       { ...one, lookingUpRuns: 1, lookingUp: ["shared"] },
-      { ...one, unknownModels: ["shared"] },
+      one,
     ]);
     const { container } = render(<MoneyFigure micros={0} coverage={coverage} />);
     expect(container.textContent).toContain("1 run on shared: price being looked up");
     expect(container.textContent).toContain("1 run on shared: no price known");
+  });
+
+  it("keeps pending and failed models distinct when only pending rows supply lookup fields", () => {
+    const pending = { runs: 1, pricedRuns: 0, unpricedRuns: 1, unpricedModels: ["pending"], unpricedTokens: 10, lookingUpRuns: 1, lookingUp: ["pending"] };
+    const failed = { runs: 1, pricedRuns: 0, unpricedRuns: 1, unpricedModels: ["failed"], unpricedTokens: 10 };
+    const { container } = render(<MoneyFigure micros={0} coverage={combineCoverage([pending, failed])} />);
+    expect(container.textContent).toContain("1 run on pending: price being looked up");
+    expect(container.textContent).toContain("1 run on failed: no price known");
   });
 });
 

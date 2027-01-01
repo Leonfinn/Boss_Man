@@ -6,7 +6,7 @@ import { AddonReport, capRunFence, DOLLAR_KINDS, isInfiniteModel, OPENCODE_STORE
 import { hashToken } from "../auth.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
-import { checkEndedRun, checkUnpricedRun, isUnpricedCheck, reconcileRunCost, type UnpricedFinding } from "./cost-check.js";
+import { bookListEstimate, checkEndedRun, checkUnpricedRun, isUnpricedCheck, reconcileRunCost, type UnpricedFinding } from "./cost-check.js";
 import { fetchedPriceFor } from "./model-price-read.js";
 import { recordChatgpt } from "./chatgpt-signin.js";
 import { closeConnection, openConnection } from "./runner-connections.js";
@@ -213,38 +213,16 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     const [src] = await tx.select({ provider: fundingSources.provider, kind: fundingSources.kind }).from(fundingSources).where(eq(fundingSources.id, run.fundingSourceId));
     const delta = await reconcileRunCost(tx, runId, src?.provider ?? null, src?.kind ?? null);
     if (delta === null) return;
-    const [eng] = run.engagementId ? await tx.select().from(engagements).where(eq(engagements.id, run.engagementId)) : [];
-    const ticketId = run.ticketId ?? run.runTicketId;
-    const [ticketRow] = ticketId ? await tx.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, ticketId)) : [];
-    // Engagement work is charged to the requester up to its cap, as the per-turn path does; a negative delta is
-    // shared the same way (a correction that lowers the total reduces the requester's charge first).
-    const base = {
+    await bookListEstimate(tx, {
       fundingSourceId: run.fundingSourceId,
       companyId,
-      projectId: ticketRow?.projectId ?? null,
       runId,
-      agentId: run.agentId ?? null,
-      engagementId: run.engagementId ?? null,
+      agentId: run.agentId,
+      engagementId: run.engagementId,
       model: run.model,
-      basis: "list_estimate" as const,
+      basis: "list_estimate",
       occurredAt: at,
-    };
-    if (!eng || eng.budgetCapMicros == null) {
-      await funding.recordCost({ ...base, costMicros: delta }, tx);
-      return;
-    }
-    // Keep the requester's share within the cap on both an increase and a decrease: only the part already charged to
-    // them can be given back, and only the room left can be moved to them.
-    const [sum] = await tx
-      .select({ total: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` })
-      .from(costEvents)
-      .where(and(eq(costEvents.engagementId, eng.id), isNotNull(costEvents.chargedCompanyId)));
-    const chargedSoFar = Number(sum?.total ?? 0);
-    const left = Math.max(0, eng.budgetCapMicros - chargedSoFar);
-    const toRequester = delta > 0 ? Math.min(delta, left) : Math.max(delta, -chargedSoFar);
-    if (toRequester !== 0) await funding.recordCost({ ...base, costMicros: toRequester, chargedCompanyId: eng.requesterCompanyId, chargedProjectId: eng.requesterProjectId }, tx);
-    const rest = delta - toRequester;
-    if (rest !== 0) await funding.recordCost({ ...base, costMicros: rest }, tx);
+    }, delta, run.ticketId ?? run.runTicketId);
   }
 
   /**
@@ -470,7 +448,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
         // model's provider decides, not whether this table happens to price it (the table is Anthropic's prices only).
         const [provider] = event.fundingSourceId ? await tx.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, event.fundingSourceId)) : [];
         if (!recordsPlanCost(provider?.provider, run?.model ?? event.model)) return [];
-        const [eng] = run?.engagementId ? await tx.select().from(engagements).where(eq(engagements.id, run.engagementId)) : [];
+        const [eng] = run?.engagementId ? await tx.select().from(engagements).where(eq(engagements.id, run.engagementId)).for("update") : [];
         // The project the run worked on (BOS-1564), so a project spending limit counts it.
         const ticketId = run?.ticketId ?? run?.runTicketId;
         const [ticketRow] = ticketId ? await tx.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, ticketId)) : [];

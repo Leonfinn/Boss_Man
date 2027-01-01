@@ -2,13 +2,14 @@
 // source and time, earlier runs of the model are costed once, a lookup that keeps failing ends as "failed" with one CEO
 // card, and a price that moves by more than 2x is held.
 import { readFileSync } from "node:fs";
+import { builtInReadOn, expectedCostMicros, fetchedListPrice, standardCostMicros } from "@boss-man/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { companies, costEvents, fundingSources, modelPrices, runs } from "../src/db/schema.js";
 import { checkEndedRun, checkUnpricedRun, coverageFromRows, NO_LIST_PRICE_CHECK, repriceRunsOnSourceChange, repriceUnpricedRuns, unpricedFindingsFor, unpricedGoneReason, unpricedModelKey } from "../src/services/cost-check.js";
 import { fetchedPriceFor } from "../src/services/model-price-read.js";
-import { FAILED_RETRY_MS, MAX_ATTEMPTS, modelPricesService, movedBeyondFactor, PRICE_REFRESH_KEY, RETRY_DELAYS_MS, type PriceFailure, type PriceHeld, type PriceUnread } from "../src/services/model-prices.js";
+import { companiesUsingPrice, FAILED_RETRY_MS, MAX_ATTEMPTS, modelPricesService, movedBeyondFactor, PRICE_REFRESH_KEY, RETRY_DELAYS_MS, type PriceFailure, type PriceHeld, type PriceUnread } from "../src/services/model-prices.js";
 import { PriceSourceError, sourcesFor } from "../src/services/price-sources.js";
 
 const fixture = (name: string) => readFileSync(new URL(`./fixtures/price-sources/${name}`, import.meta.url), "utf8");
@@ -82,6 +83,53 @@ const costRows = (runId: string) => db.select().from(costEvents).where(eq(costEv
 const rowFor = async (key: string) => (await db.select().from(modelPrices).where(and(eq(modelPrices.provider, "ollama"), eq(modelPrices.model, key))))[0];
 
 describe("a run still unpriced after its model's price was applied", () => {
+  it("discovers and repairs old missing, zero and misplaced costs after a failed lookup", async () => {
+    const model = "ollama-cloud/ergo";
+    const startedAt = new Date(clock - 120 * 86_400_000);
+    const missing = await unpricedRun(model, ollamaSource, startedAt);
+    const zero = await unpricedRun(model, ollamaSource, startedAt);
+    const misplaced = await unpricedRun(model, ollamaSource, startedAt);
+    const legacy = await unpricedRun(model, ollamaSource, startedAt);
+    const valid = await unpricedRun(model, ollamaSource, startedAt);
+    await db.update(runs).set({ fundingSourceId: null }).where(eq(runs.id, legacy));
+    await db.insert(costEvents).values([
+      { runId: zero, companyId, fundingSourceId: ollamaSource, costMicros: 0 },
+      { runId: misplaced, companyId, fundingSourceId: subscriptionSource, costMicros: 8_000_000 },
+      { runId: legacy, companyId, fundingSourceId: ollamaSource, costMicros: 0 },
+      { runId: valid, companyId, fundingSourceId: ollamaSource, costMicros: 1_700_000 },
+    ]);
+    reach = false;
+    await service().sweepUnpriced();
+    expect(await rowFor("ergo")).toMatchObject({ status: "pending" });
+    expect(await repriceRunsOnSourceChange(db)).toMatchObject({ runs: [] });
+    const restarted = service();
+    for (const delay of RETRY_DELAYS_MS) {
+      clock += delay;
+      await restarted.retryDue();
+    }
+    expect(failures).toHaveLength(1);
+    expect(await unpricedFindingsFor(db, { provider: "ollama", key: "ergo" }, failures[0]!.reason)).toHaveLength(1);
+    reach = true;
+    clock += FAILED_RETRY_MS;
+    await restarted.retryDue();
+    await restarted.sweepUnpriced();
+    await service().sweepUnpriced();
+    for (const id of [missing, zero, misplaced, legacy]) {
+      expect(await costRows(id)).toEqual([expect.objectContaining({ costMicros: 1_430_000, fundingSourceId: ollamaSource })]);
+    }
+    expect(await costRows(valid)).toEqual([expect.objectContaining({ costMicros: 1_700_000, fundingSourceId: ollamaSource })]);
+  });
+
+  it("uses the same effective write price for checks, booking and holds", () => {
+    const rates = { input: 2, output: 10, cacheRead: 0.2, cacheWrite: null };
+    const price = fetchedListPrice(rates)!;
+    const tokens = { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 1_000_000 };
+    expect(expectedCostMicros("example", tokens, "ollama", price)).toEqual({ lo: 2_000_000, hi: 2_000_000 });
+    expect(standardCostMicros("example", tokens, "ollama", price)).toBe(2_000_000);
+    expect(movedBeyondFactor(price, rates)).toBe(false);
+    expect(movedBeyondFactor(price, { ...rates, cacheWrite: 2.5 })).toBe(true);
+  });
+
   /** Applies the price through one run, then returns a second run stored unpriced afterwards. */
   async function lateRun(svc: ReturnType<typeof service>) {
     await svc.beforeRunEvent({ type: "run.ended", runId: await unpricedRun("ollama-cloud/ergo") });
@@ -432,7 +480,7 @@ describe("a price that moves by more than 2x", () => {
     page = page.replace("$2.00", "$9.00");
     const svc = service();
     await svc.ensure("ollama", "ollama-cloud/kimi-k3.1-pro");
-    const builtIn = { input: 2, output: 10, sourceKind: "built-in list", source: "Boss Man's built-in list, prices as of 7 Dec 2026" };
+    const builtIn = { input: 2, output: 10, sourceKind: "built-in list", source: `Boss Man's built-in list, prices as of ${builtInReadOn("ollama")}` };
     expect((await svc.view("ollama")).prices).toEqual([expect.objectContaining({ ...builtIn, status: "held", held: expect.objectContaining({ input: 9 }) })]);
     await svc.decideHeld("ollama", "kimi-k3.1-pro", "keep", (await rowFor("kimi-k3.1-pro"))!.heldProposalId!);
     expect((await svc.view("ollama")).prices).toEqual([expect.objectContaining({ ...builtIn, held: null })]);
@@ -487,6 +535,42 @@ describe("re-costing earlier runs", () => {
 });
 
 describe("the daily read", () => {
+  it.each(["offline", "missing"] as const)("records the first built-in price check when the list is %s", async (failure) => {
+    const runId = await unpricedRun("ollama-cloud/kimi-k3.1-pro");
+    await db.update(runs).set({ costCheck: "ok" }).where(eq(runs.id, runId));
+    const originalPage = page;
+    if (failure === "offline") reach = false;
+    else page = page.split("\n").filter((line) => !line.includes("kimi-k3.1-pro")).join("\n");
+    await service().refreshAll();
+    expect(await rowFor("kimi-k3.1-pro")).toMatchObject({
+      lastCheckedAt: new Date(clock),
+      lastError: expect.stringContaining(failure === "offline" ? "could not be reached" : "does not list"),
+      inputPerM: null,
+      fetchedAt: null,
+    });
+    expect(await fetchedPriceFor(db, "ollama", "ollama-cloud/kimi-k3.1-pro")).toBeNull();
+    expect(standardCostMicros("ollama-cloud/kimi-k3.1-pro", { input: 1_000_000, output: 0, cacheRead: 0, cacheWrite: 0 }, "ollama")).toBe(2_000_000);
+    clock += 86_400_000;
+    reach = true;
+    page = originalPage;
+    await service().refreshAll();
+    expect(await rowFor("kimi-k3.1-pro")).toMatchObject({ lastCheckedAt: new Date(clock), lastError: null, inputPerM: 2 });
+  });
+
+  it("reaches model checks and recipient companies past 2,000 distinct recorded models", async () => {
+    const [other] = await db.insert(fundingSources).values({ name: "Anthropic", provider: "anthropic", kind: "api_payg" }).returning();
+    for (let first = 0; first < 2_001; first += 250) {
+      await db.insert(runs).values(Array.from({ length: Math.min(250, 2_001 - first) }, (_, index) => ({
+        companyId, fundingSourceId: other!.id, model: `other-${first + index}`, startedAt: new Date(clock),
+      })));
+    }
+    const [recipient] = await db.insert(companies).values({ id: "ffffffff-ffff-4fff-bfff-ffffffffffff", name: "Recipient" }).returning();
+    await db.insert(runs).values({ companyId: recipient!.id, fundingSourceId: ollamaSource, model: "ollama-cloud/kimi-k3.1-pro", startedAt: new Date(clock) });
+    await service().refreshAll(new Set(["ollama"]));
+    expect(await rowFor("kimi-k3.1-pro")).toMatchObject({ inputPerM: 2, lastCheckedAt: new Date(clock) });
+    expect(await companiesUsingPrice(db, { provider: "ollama" })).toEqual([recipient!.id]);
+  });
+
   it("records when each price was last checked, and runs again only after a day (a restart does not reset it)", async () => {
     await db.insert(modelPrices).values({ provider: "ollama", model: "ergo", status: "applied", inputPerM: 1.1, outputPerM: 3.3, cacheReadPerM: 0.033, sourceUrl: "https://ollama.com/pricing", sourceKind: "own page", fetchedAt: new Date(clock - 5 * 86_400_000), lastCheckedAt: new Date(clock - 5 * 86_400_000) });
     expect(await service().refreshIfDue()).toBe(true);

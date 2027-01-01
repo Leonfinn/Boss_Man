@@ -2,10 +2,15 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FUNDING_PROVIDERS, PRICE_SOURCE_PROVIDERS } from "@boss-man/shared";
-import { fetchPage, parseAnthropicPricing, parseLiteLlm, parseOllamaPricing, parseOpenRouterModels, PriceSourceError, sourcesFor } from "../src/services/price-sources.js";
+import { bedrockRegionalSource, fetchPage, parseAnthropicPricing, parseLiteLlm, parseOllamaPricing, parseOpenRouterModels, PriceSourceError, sourcesFor } from "../src/services/price-sources.js";
 
 const fixture = (name: string) => readFileSync(new URL(`./fixtures/price-sources/${name}`, import.meta.url), "utf8");
 const byKey = (rows: Array<{ key: string }>, key: string) => rows.find((r) => r.key === key);
+
+it("reports a malformed Bedrock catalogue without echoing its body", () => {
+  const source = bedrockRegionalSource("arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-micro-v1:0")!;
+  expect(() => source.parse("invalid sample from upstream")).toThrow(/^AWS did not return a regional Bedrock price list$/);
+});
 
 describe("Ollama's price table", () => {
   const rows = parseOllamaPricing(fixture("ollama-pricing.html"));

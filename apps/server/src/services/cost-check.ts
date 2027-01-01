@@ -5,10 +5,10 @@
 import { and, desc, eq, gt, gte, inArray, isNotNull, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
 import { checkRunCost, COST_SKIP_TEXT, DOLLAR_KINDS, hasListPrice, isOllamaPriced, priceKey, priceProviderOf, standardCostMicros } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, companies, costEvents, fundingSources, modelPrices, runs, settings, tickets } from "../db/schema.js";
+import { agents, companies, costEvents, engagements, fundingSources, modelPrices, runs, settings, tickets } from "../db/schema.js";
 import { fetchedPriceFor, modelPriceRow } from "./model-price-read.js";
 import { sourcesFor } from "./price-sources.js";
-import { bookedAccounts, servedAccount } from "./served-account.js";
+import { bookedAccounts, servedAccount, servedAccountId } from "./served-account.js";
 
 /** How many of a company's latest checked runs must all be in band for its alert to close. */
 export const BACK_IN_BAND_RUNS = 5;
@@ -22,6 +22,34 @@ export const NO_LIST_PRICE_CHECK = "skipped:no_list_price";
 export const isUnpricedCheck = (check: string | null | undefined): boolean => check === NO_LIST_PRICE_CHECK;
 
 type Handle = Pick<Db, "select" | "update">;
+
+export async function bookListEstimate(
+  tx: Pick<Db, "select" | "insert">,
+  base: Omit<typeof costEvents.$inferInsert, "costMicros">,
+  delta: number,
+  ticketId: string | null,
+): Promise<void> {
+  const [ticket] = ticketId ? await tx.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, ticketId)) : [];
+  const row = { ...base, projectId: ticket?.projectId ?? null };
+  const [engagement] = base.engagementId
+    ? await tx.select().from(engagements).where(eq(engagements.id, base.engagementId)).for("update")
+    : [];
+  if (!engagement) {
+    await tx.insert(costEvents).values({ ...row, costMicros: delta });
+    return;
+  }
+  if (engagement.budgetCapMicros == null) {
+    await tx.insert(costEvents).values({ ...row, costMicros: delta, chargedCompanyId: engagement.requesterCompanyId, chargedProjectId: engagement.requesterProjectId });
+    return;
+  }
+  const [sum] = await tx.select({ total: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` })
+    .from(costEvents).where(and(eq(costEvents.engagementId, engagement.id), isNotNull(costEvents.chargedCompanyId)));
+  const charged = Number(sum?.total ?? 0);
+  const remaining = Math.max(0, engagement.budgetCapMicros - charged);
+  const requester = delta > 0 ? Math.min(delta, remaining) : Math.max(delta, -charged);
+  if (requester !== 0) await tx.insert(costEvents).values({ ...row, costMicros: requester, chargedCompanyId: engagement.requesterCompanyId, chargedProjectId: engagement.requesterProjectId });
+  if (delta !== requester) await tx.insert(costEvents).values({ ...row, costMicros: delta - requester });
+}
 
 /**
  * Checks one ended run and stores the result on it. Returns the alert to raise after the caller's transaction commits
@@ -256,11 +284,11 @@ export async function repriceUnpricedRuns(
  * would mean guessing a provider, so it is left as the card shows it (BOS-3208). A run with no tokens costs nothing, so
  * it is re-marked `skipped:no_tokens` (never "unpriced") instead of staying on the card as "no price".
  */
-export async function repriceRunsOnSourceChange(db: Db, opts: { dryRun?: boolean; since?: Date } = {}): Promise<{ runs: RepricedRun[]; skipped: number }> {
+export async function repriceRunsOnSourceChange(db: Db, opts: { dryRun?: boolean; since?: Date; only?: { provider: string; key: string } } = {}): Promise<{ runs: RepricedRun[]; skipped: number }> {
   const out: RepricedRun[] = [];
   let skipped = 0;
   try {
-    const since = opts.since ?? new Date(Date.now() - 90 * 86_400_000);
+    const since = opts.since ?? (opts.only ? new Date(0) : new Date(Date.now() - 90 * 86_400_000));
     const rows = await db
       .select({
         id: runs.id,
@@ -269,6 +297,7 @@ export async function repriceRunsOnSourceChange(db: Db, opts: { dryRun?: boolean
         companyId: runs.companyId,
         agentId: runs.agentId,
         ticketId: runs.ticketId,
+        runTicketId: runs.runTicketId,
         engagementId: runs.engagementId,
         input: runs.inputTokens,
         output: runs.outputTokens,
@@ -301,6 +330,11 @@ export async function repriceRunsOnSourceChange(db: Db, opts: { dryRun?: boolean
       }
       const account = accounts.get(served.id);
       const provider = account?.provider ?? null;
+      if (opts.only) {
+        const priceProvider = priceProviderOf(provider, r.model);
+        if (!account || !DOLLAR_KINDS.includes(account.kind) || !priceProvider || !r.model ||
+            priceProvider !== opts.only.provider || priceKey(priceProvider, r.model) !== opts.only.key) continue;
+      }
       // No tokens costs nothing, so it is never "unpriced": re-mark it `no_tokens` with no cost row, so the card stops
       // counting it as "no price" (BOS-3970).
       if (tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite <= 0) {
@@ -312,7 +346,7 @@ export async function repriceRunsOnSourceChange(db: Db, opts: { dryRun?: boolean
       // account's list price replace any $0/no-price reading.
       const fetched = account && DOLLAR_KINDS.includes(account.kind) ? await fetchedPriceFor(db, provider, r.model) : null;
       const costMicros = standardCostMicros(r.model, tokens, provider, fetched);
-      if (costMicros === null || costMicros <= 0) {
+      if (costMicros === null || (costMicros <= 0 && !fetched)) {
         skipped++;
         continue;
       }
@@ -321,33 +355,32 @@ export async function repriceRunsOnSourceChange(db: Db, opts: { dryRun?: boolean
       // re-marked ok.
       const done = await db.transaction(async (tx) => {
         if (!opts.dryRun && !(await lockUnpriced(tx, r.id))) return null;
-        const existing = await tx.select({ id: costEvents.id, fundingSourceId: costEvents.fundingSourceId, costMicros: costEvents.costMicros }).from(costEvents).where(eq(costEvents.runId, r.id));
+        const existing = await tx.select({ id: costEvents.id, fundingSourceId: costEvents.fundingSourceId, costMicros: costEvents.costMicros, basis: costEvents.basis }).from(costEvents).where(eq(costEvents.runId, r.id));
         const onSource = existing.filter((e) => e.fundingSourceId === served.id);
         // A row already on the serving account that is already priced: nothing to add, just mark the run ok.
-        const priced = onSource.find((e) => Number(e.costMicros) > 0);
+        const priced = existing.find((e) => e.basis === "billed") ?? onSource.find((e) => Number(e.costMicros) > 0);
         const settled = { runId: r.id, model: r.model ?? "unknown", fundingSourceId: served.id, costMicros: priced ? Number(priced.costMicros) : costMicros };
         if (opts.dryRun) return settled;
         if (priced) {
           await tx.update(runs).set({ costCheck: "ok" }).where(eq(runs.id, r.id));
           return settled;
         }
+        if (costMicros === 0 && !r.fundingSourceId) await tx.update(runs).set({ fundingSourceId: served.id }).where(eq(runs.id, r.id));
         for (const row of existing) await tx.delete(costEvents).where(eq(costEvents.id, row.id));
-        await tx.insert(costEvents).values({
+        if (costMicros > 0) await bookListEstimate(tx, {
           runId: r.id,
           fundingSourceId: served.id,
           companyId: r.companyId,
           agentId: r.agentId ?? null,
-          projectId: r.ticketId ? (await tx.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, r.ticketId)))[0]?.projectId ?? null : null,
           engagementId: r.engagementId ?? null,
           model: r.model,
           inputTokens: tokens.input,
           outputTokens: tokens.output,
           cacheReadTokens: tokens.cacheRead,
           cacheWriteTokens: tokens.cacheWrite,
-          costMicros,
           basis: "list_estimate",
           occurredAt: r.startedAt,
-        });
+        }, costMicros, r.ticketId ?? r.runTicketId);
         await tx.update(runs).set({ costCheck: "ok" }).where(eq(runs.id, r.id));
         return settled;
       });
@@ -447,16 +480,20 @@ export async function checkUnpricedRun(tx: Handle, runId: string): Promise<Unpri
  */
 export async function unpricedFindingsFor(db: Db, price: { provider: string; key: string }, reason: string | null): Promise<UnpricedFinding[]> {
   const rows = await db
-    .selectDistinctOn([runs.companyId, runs.fundingSourceId, runs.model], { companyId: runs.companyId, model: runs.model, sourceId: runs.fundingSourceId, sourceName: fundingSources.name, sourceKind: fundingSources.kind, sourceProvider: fundingSources.provider, agent: agents.name })
+    .selectDistinctOn([runs.companyId, fundingSources.id, runs.model], { companyId: runs.companyId, model: runs.model, sourceId: fundingSources.id, sourceName: fundingSources.name, sourceKind: fundingSources.kind, sourceProvider: fundingSources.provider, agent: agents.name })
     .from(runs)
-    .innerJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
+    .innerJoin(fundingSources, eq(fundingSources.id, servedAccountId))
     .leftJoin(agents, eq(agents.id, runs.agentId))
     .where(and(
       eq(runs.costCheck, NO_LIST_PRICE_CHECK),
       inArray(fundingSources.kind, [...DOLLAR_KINDS] as Array<(typeof fundingSources.kind.enumValues)[number]>),
-      notExists(db.select({ one: sql`1` }).from(costEvents).where(eq(costEvents.runId, runs.id))),
+      sql`coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0) + coalesce(${runs.cachedReadTokens}, 0) + coalesce(${runs.cachedWriteTokens}, 0) > 0`,
+      notExists(db.select({ one: sql`1` }).from(costEvents).where(and(
+        eq(costEvents.runId, runs.id),
+        or(eq(costEvents.basis, "billed"), and(eq(costEvents.fundingSourceId, fundingSources.id), gt(costEvents.costMicros, 0))),
+      ))),
     ))
-    .orderBy(runs.companyId, runs.fundingSourceId, runs.model, desc(runs.startedAt));
+    .orderBy(runs.companyId, fundingSources.id, runs.model, desc(runs.startedAt));
   const out: UnpricedFinding[] = [];
   for (const r of rows) {
     if (!r.model || !r.sourceId || !DOLLAR_KINDS.includes(r.sourceKind)) continue;

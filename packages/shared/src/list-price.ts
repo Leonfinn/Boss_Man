@@ -219,7 +219,7 @@ export function expectedCostMicros(
     const readPrice = price.cacheRead ? price.cacheRead[side] : inPrice * CACHE_READ[side];
     // Ollama publishes no cache-write price; its runs record none, so that term is nil for it. A fetched price that
     // carries a cache-write figure (OpenRouter, Anthropic) uses it.
-    const writePrice = price.cacheWrite ? price.cacheWrite[side] : price.cacheRead ? inPrice * 1.25 : inPrice * CACHE_WRITE[side];
+    const writePrice = price.cacheWrite ? price.cacheWrite[side] : price.cacheRead ? 0 : inPrice * CACHE_WRITE[side];
     return t.input * inPrice + t.output * price.output[side] + t.cacheRead * readPrice + t.cacheWrite * writePrice;
   };
   // Prices are dollars per million tokens, so tokens x price is already micro-dollars.

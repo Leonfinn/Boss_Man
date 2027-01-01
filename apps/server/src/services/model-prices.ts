@@ -3,18 +3,19 @@
 //   - A run that uses a model with no price starts a lookup when it starts and waits up to LOOKUP_WAIT_MS for it when it
 //     ends, before its cost is saved (beforeRunEvent; never inside the database transaction).
 //   - The price is stored with its source address and the time it was read (`model_prices`), then every earlier run of
-//     that model still reading "no price known" is costed from its tokens (repriceUnpricedRuns).
+//     that model still reading "no price known" is costed from its tokens.
 //   - A lookup that fails is retried at +1 minute, +10 minutes, +1 hour and +6 hours; the fifth failure makes the price
 //     "failed": the screens read "no price known" and the CEO gets one card with the reason (onFailed).
 //   - Every price in use is read again once a day (refreshIfDue). A new price more than 2x above or below the one in
 //     use (or, for a model never read before, below or above the built-in list's) is held for the CEO, not applied.
 // Everything lives in the database (the retry time, the time of the last daily read), so a restart loses nothing.
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, notExists, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, sql } from "drizzle-orm";
 import { builtInReadOn, DOLLAR_KINDS, fetchedListPrice, hasListPrice, isInfiniteModel, listPriceFor, ollamaPriceFor, priceKey, priceProviderOf, priceText, providerLabel, type FetchedPriceRow, type ListPrice } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { costEvents, fundingSources, modelPrices, runs, settings } from "../db/schema.js";
-import { NO_LIST_PRICE_CHECK, repriceUnpricedRuns } from "./cost-check.js";
+import { fundingSources, modelPrices, runs, settings } from "../db/schema.js";
+import { NO_LIST_PRICE_CHECK, repriceRunsOnSourceChange } from "./cost-check.js";
+import { servedAccountId } from "./served-account.js";
 import { fetchedPriceFor, PRICE_REFRESH_KEY, type PriceRefreshState } from "./model-price-read.js";
 import { fetchPage as defaultFetchPage, sourceLabel, sourcesFor, type Fetcher, type PriceSource, type SourcePrice } from "./price-sources.js";
 
@@ -36,6 +37,7 @@ export const HOLD_FACTOR = 2;
 export const LOOKUP_WAIT_MS = 5_000;
 /** The page is read again at most this often within one process: many runs of a new model end together. */
 const CATALOGUE_TTL_MS = 60_000;
+const REFRESH_BATCH_SIZE = 500;
 export { PRICE_REFRESH_KEY };
 
 export type LookupState = "applied" | "pending" | "failed" | "held" | "none";
@@ -250,7 +252,7 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
 
   /** Re-costs the earlier runs of a model whose price was just applied (one list_estimate row each, never a second). */
   async function recost(provider: string, key: string): Promise<number> {
-    const { runs: done } = await repriceUnpricedRuns(db, { only: { provider, key } });
+    const { runs: done } = await repriceRunsOnSourceChange(db, { only: { provider, key } });
     if (done.length) log(`model prices (BOS-3485): costed ${done.length} earlier run${done.length === 1 ? "" : "s"} of ${provider}/${key} at the price just read.`);
     return done.length;
   }
@@ -343,15 +345,14 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
     const rows = await db
       .selectDistinct({ model: runs.model, provider: fundingSources.provider })
       .from(runs)
-      .innerJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
+      .innerJoin(fundingSources, eq(fundingSources.id, servedAccountId))
       .where(and(
         eq(runs.costCheck, NO_LIST_PRICE_CHECK),
         inArray(fundingSources.kind, [...DOLLAR_KINDS] as Array<(typeof fundingSources.kind.enumValues)[number]>),
         isNotNull(runs.model),
         sweepCursor ? sql`(${fundingSources.provider}, ${runs.model}) > (${sweepCursor.provider}, ${sweepCursor.model})` : undefined,
-        // Only runs a re-cost could settle: ones that used tokens and have no cost recorded.
+        // Zero placeholders and bookings on an old account can also be repaired.
         sql`coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0) + coalesce(${runs.cachedReadTokens}, 0) + coalesce(${runs.cachedWriteTokens}, 0) > 0`,
-        notExists(db.select({ one: sql`1` }).from(costEvents).where(eq(costEvents.runId, runs.id))),
       ))
       .orderBy(fundingSources.provider, runs.model)
       .limit(limit);
@@ -400,16 +401,20 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
       wanted.get(group)!.keys.add(key);
     };
     for (const r of await db.select({ provider: modelPrices.provider, model: modelPrices.model }).from(modelPrices).where(inArray(modelPrices.status, ["applied", "held"]))) want(r.provider, r.model);
-    const used = await db
+    const usedQuery = db
       .selectDistinct({ model: runs.model, provider: fundingSources.provider })
       .from(runs)
-      .innerJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
+      .innerJoin(fundingSources, eq(fundingSources.id, servedAccountId))
       .where(and(inArray(fundingSources.kind, [...DOLLAR_KINDS] as Array<(typeof fundingSources.kind.enumValues)[number]>), gte(runs.startedAt, new Date(t.getTime() - 30 * 86_400_000)), isNotNull(runs.model)))
-      .limit(2000);
-    for (const u of used) {
-      if (!u.model || isInfiniteModel(u.model)) continue;
-      const provider = priceProviderOf(u.provider, u.model);
-      if (provider) want(provider, priceKey(provider, u.model));
+      .orderBy(fundingSources.provider, runs.model).$dynamic();
+    for (let offset = 0; ; offset += REFRESH_BATCH_SIZE) {
+      const used = await usedQuery.limit(REFRESH_BATCH_SIZE).offset(offset);
+      for (const u of used) {
+        if (!u.model || isInfiniteModel(u.model)) continue;
+        const provider = priceProviderOf(u.provider, u.model);
+        if (provider) want(provider, priceKey(provider, u.model));
+      }
+      if (used.length < REFRESH_BATCH_SIZE) break;
     }
     let read = 0;
     // not state: a local of this one call
@@ -446,16 +451,18 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
         const reason = tried.map((s) => s.error).join("; ").slice(0, 300);
         failed.set(provider, reason);
         log(`model prices (BOS-3485): the daily read of ${providerLabel(provider)} prices failed: ${reason}`);
-        await db.update(modelPrices).set({ lastError: reason, lastCheckedAt: t }).where(and(eq(modelPrices.provider, provider), inArray(modelPrices.model, [...keys]), inArray(modelPrices.status, ["applied", "held"])));
-        continue;
       }
-      // Models a source no longer lists keep their price; a model with no row and no built-in price is a failed lookup.
+      // Keep both fetched and built-in rates available when the daily check cannot replace them.
       for (const key of left) {
         const existing = await rowOf(provider, key);
         const reason = tried.map((s) => s.error ?? notListed(s.source, key)).join("; ");
         if (existing) {
           await db.update(modelPrices).set({ lastError: reason.slice(0, 300), lastCheckedAt: t }).where(eq(modelPrices.id, existing.id));
-        } else if (!builtInPrice(provider, key)) {
+        } else if (builtInPrice(provider, key)) {
+          const attempt = { lastError: reason.slice(0, 300), lastCheckedAt: t };
+          await db.insert(modelPrices).values({ provider, model: key, status: "applied", ...attempt })
+            .onConflictDoUpdate({ target: [modelPrices.provider, modelPrices.model], set: attempt });
+        } else if (reached) {
           await fail(provider, key, null, reason);
         }
       }
@@ -608,18 +615,22 @@ export type ModelPrices = ReturnType<typeof modelPricesService>;
 
 /** The companies whose runs in the last 30 days used this model (or, with no key, this provider) on a dollar-measured source. */
 export async function companiesUsingPrice(db: Db, price: { provider: string; key?: string }): Promise<string[]> {
-  const rows = await db
+  const query = db
     .selectDistinct({ companyId: runs.companyId, model: runs.model, provider: fundingSources.provider })
     .from(runs)
-    .innerJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
+    .innerJoin(fundingSources, eq(fundingSources.id, servedAccountId))
     .where(and(inArray(fundingSources.kind, [...DOLLAR_KINDS] as Array<(typeof fundingSources.kind.enumValues)[number]>), gte(runs.startedAt, new Date(Date.now() - 30 * 86_400_000)), isNotNull(runs.model)))
-    .limit(2000);
+    .orderBy(runs.companyId, fundingSources.provider, runs.model).$dynamic();
   // not state: a local of this one call
   const out = new Set<string>();
-  for (const r of rows) {
-    if (!r.model) continue;
-    const provider = priceProviderOf(r.provider, r.model);
-    if (provider === price.provider && (price.key === undefined || priceKey(provider, r.model) === price.key)) out.add(r.companyId);
+  for (let offset = 0; ; offset += REFRESH_BATCH_SIZE) {
+    const rows = await query.limit(REFRESH_BATCH_SIZE).offset(offset);
+    for (const r of rows) {
+      if (!r.model) continue;
+      const provider = priceProviderOf(r.provider, r.model);
+      if (provider === price.provider && (price.key === undefined || priceKey(provider, r.model) === price.key)) out.add(r.companyId);
+    }
+    if (rows.length < REFRESH_BATCH_SIZE) break;
   }
   return [...out];
 }

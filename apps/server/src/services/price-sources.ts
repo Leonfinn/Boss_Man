@@ -231,11 +231,17 @@ export function bedrockRegionalSource(key: string): PriceSource | null {
 
 function parseBedrockRegion(body: string, region: string): SourcePrice[] {
   type Dimension = { unit: string; beginRange: string; endRange: string; pricePerUnit?: { USD?: string } };
-  const document = JSON.parse(body) as {
+  type Document = {
     products?: Record<string, { attributes?: Record<string, string> }>;
     terms?: { OnDemand?: Record<string, Record<string, { priceDimensions?: Record<string, Dimension> }>> };
   };
-  if (!document.products || !document.terms?.OnDemand) throw new PriceSourceError("AWS did not return a regional Bedrock price list");
+  let document: Document | null;
+  try {
+    document = JSON.parse(body) as Document | null;
+  } catch {
+    throw new PriceSourceError("AWS did not return a regional Bedrock price list");
+  }
+  if (!document?.products || !document.terms?.OnDemand) throw new PriceSourceError("AWS did not return a regional Bedrock price list");
   const products = Object.entries(document.products);
   const terms = document.terms.OnDemand;
   return bedrockNovaModels.flatMap((model) => {

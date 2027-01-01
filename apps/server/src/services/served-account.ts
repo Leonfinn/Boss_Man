@@ -34,7 +34,7 @@ export async function bookedAccounts(db: Db, runIds: readonly string[]): Promise
     .select({ runId: costEvents.runId, fundingSourceId: costEvents.fundingSourceId })
     .from(costEvents)
     .where(inArray(costEvents.runId, [...runIds]))
-    .orderBy(costEvents.occurredAt);
+    .orderBy(costEvents.occurredAt, costEvents.id);
   for (const r of rows) {
     if (!r.runId) continue;
     const list = out.get(r.runId) ?? [];
@@ -43,6 +43,13 @@ export async function bookedAccounts(db: Db, runIds: readonly string[]): Promise
   }
   return out;
 }
+
+/** SQL equivalent of servedAccount for joins over the run table. */
+export const servedAccountId = sql<string | null>`coalesce(${runs.fundingSourceId}, (
+  select ${costEvents.fundingSourceId} from ${costEvents}
+  where ${costEvents.runId} = ${runs.id}
+  order by ${costEvents.occurredAt}, ${costEvents.id} limit 1
+))`;
 
 /**
  * The `runs` rows this account served, as a `where` part: the run's own account is it, or the run has none and a cost row
