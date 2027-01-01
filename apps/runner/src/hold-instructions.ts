@@ -4,6 +4,8 @@
 import { constants, mkdirSync, writeFileSync } from "node:fs";
 import { open, readdir } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { instructionBundleText, isInstructionFile, type InstructionFileEntry } from "@boss-man/shared";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -41,7 +43,21 @@ export async function checkoutMatches(cwd: string, expected: string | undefined)
         }
       }
     }
-    return createHash("sha256").update(instructionBundleText(files)).digest("hex") === expected;
+    const matches = (entries: InstructionFileEntry[]) => createHash("sha256").update(instructionBundleText(entries)).digest("hex") === expected;
+    if (matches(files)) return true;
+    // Packages can ship their author's local Claude settings. Those apply when
+    // starting Claude in the package, never at this checkout's root. Only omit
+    // ignored, untracked copies outside agent folders. Keep nested notes, rules,
+    // skills and committed settings in the comparison, even in node_modules.
+    const local = files.flatMap(({ path: name }) => {
+      const parent = name.slice(0, -"/.claude/settings.local.json".length);
+      return name.endsWith("/.claude/settings.local.json") && parent.split("/").includes("node_modules") &&
+        !isInstructionFile(parent + "/file") ? [name] : [];
+    });
+    if (!local.length) return false;
+    const { stdout } = await promisify(execFile)("git", ["--literal-pathspecs", "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", ...local], { cwd, timeout: 5000 });
+    const ignored = new Set(stdout.split("\0"));
+    return matches(files.filter((file) => !ignored.has(file.path)));
   } catch {
     return false;
   }

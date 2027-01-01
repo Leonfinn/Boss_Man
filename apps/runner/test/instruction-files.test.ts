@@ -185,6 +185,29 @@ describe("workspace.instructionFiles on the runner", () => {
 const SKILL = { name: "own", files: [{ path: "SKILL.md", content: Buffer.from("own skill\n").toString("base64") }] };
 
 describe("a held run on the runner", () => {
+  it("allows installed package-local settings but still checks nested notes, agent folders and tracked settings", async () => {
+    const cwd = tmp("instructions-deps-");
+    git(cwd, "init", "-q");
+    const empty = createHash("sha256").update("").digest("hex");
+    const pkg = "node_modules/.pnpm/example/node_modules/example";
+    const local = pkg + "/.claude/settings.local.json";
+    const put = (name: string) => {
+      mkdirSync(path.dirname(path.join(cwd, name)), { recursive: true });
+      writeFileSync(path.join(cwd, name), "{}");
+    };
+    put(local);
+    expect(await checkoutMatches(cwd, empty)).toBe(false);
+    writeFileSync(path.join(cwd, ".gitignore"), "node_modules/\n");
+    expect(await checkoutMatches(cwd, empty)).toBe(true);
+    for (const name of [pkg + "/AGENTS.md", pkg + "/.claude/rules/test.md", ".agents/skills/" + local, ".claude/settings.local.json"]) {
+      put(name);
+      expect(await checkoutMatches(cwd, empty)).toBe(false);
+      rmSync(path.join(cwd, name));
+    }
+    git(cwd, "add", "-f", local);
+    expect(await checkoutMatches(cwd, empty)).toBe(false);
+  });
+
   it("checks a fresh fetch, a reused copy after removal, ignored changes, and a server rollback before supplying Codex notes", async () => {
     const remote = tmp("instructions-main-");
     git(remote, "init", "-q", "-b", "main");

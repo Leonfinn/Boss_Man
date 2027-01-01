@@ -235,10 +235,21 @@ async function run(at: { home: string; cwd: string }, verdict: "allow" | "deny" 
 const calls = () => reached.filter((r) => /:(look|change)$/.test(r));
 
 describe("Codex takes no tool settings from the project folder", () => {
-  it("a held Codex run keeps both the project notes and the repository skill description out of model requests", { timeout: RUN_MS }, async () => {
+  it("a held Codex run keeps notes and skills out on fresh and reused copies, including after Allow", { timeout: 3 * RUN_MS }, async () => {
     const at = place();
     put(path.join(at.cwd, ".agents", "skills", "example", "SKILL.md"), "---\nname: example\ndescription: repository-skill-sentinel\n---\nExample\n");
     await run(at, "allow", undefined, undefined, { holdProjectInstructions: true });
+    expect(modelRequests.length).toBeGreaterThan(0);
+    expect(modelSaw).not.toContain(NOTES);
+    expect(modelSaw).not.toContain("repository-skill-sentinel");
+    const allowed = await run(at, "allow");
+    expect(modelSaw).toContain(NOTES);
+    expect(modelSaw).toContain("repository-skill-sentinel");
+    expect(allowed.started.acpSessionId).toBeTruthy();
+    modelSaw = "";
+    modelRequests = [];
+    const held = await run(at, "allow", allowed.started.acpSessionId, undefined, { holdProjectInstructions: true });
+    expect(held.started.acpSessionId).not.toBe(allowed.started.acpSessionId);
     expect(modelRequests.length).toBeGreaterThan(0);
     expect(modelSaw).not.toContain(NOTES);
     expect(modelSaw).not.toContain("repository-skill-sentinel");
@@ -433,11 +444,18 @@ describe("the hook in front of the Codex adapter", () => {
   });
 
   it("disables repo skills discovered even in untrusted folders and fails closed on discovery errors", () => {
-    const client = '{ listSkills: async () => ({data:[{skills:[{scope:"repo",path:"example/SKILL.md"},{scope:"system",path:"own/SKILL.md"}]}]}) }';
+    const client = '{ listSkills: async () => ({data:[{cwd:projectPath,errors:[],skills:[{scope:"repo",path:"example/SKILL.md"},{scope:"system",path:"own/SKILL.md"}]}]}) }';
     const source = adapter('trust_level: "trusted"', "[]", client);
     expect(JSON.parse(start(source, root, true))).toMatchObject({ project_doc_max_bytes: 0, skills: { config: [{ path: "example/SKILL.md", enabled: false }] } });
     expect(JSON.parse(start(source, root)).skills).toBeUndefined();
-    expect(() => start(source.replace("skills:[", "errors:[{}],skills:["), root, true)).toThrow();
+    const message = "This run couldn't start because Codex couldn't check the project's skills. Try the run again. If it still fails, switch the agent to Claude Code or OpenCode if available.";
+    for (const broken of [
+      source.replace("errors:[]", "errors:[{}]"),
+      source.replace("cwd:projectPath", 'cwd:"another"'),
+      source.replace("errors:[],", ""),
+      source.replace('path:"example/SKILL.md"', "path:null"),
+      adapter('trust_level: "trusted"', "[]", '{ listSkills: async () => { throw new Error("unreadable"); } }'),
+    ]) expect(() => start(broken, root, true)).toThrow(message);
   });
 
   it("says why when an entry under an attached server's name can't be removed", () => {

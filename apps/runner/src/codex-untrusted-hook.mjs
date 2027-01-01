@@ -19,9 +19,15 @@ const PATCHES = [
 // skill in thread/start. Never start with a partial or unreadable discovery result.
 globalThis.__bossmanHeldSkills = async (client, cwd, config) => {
   if (process.env.BOSSMAN_HOLD_CODEX_SKILLS !== "1") return {};
-  const result = await client.listSkills({ cwds: [cwd], forceReload: true });
-  const [entry] = result.data;
-  if (result.data.length !== 1 || entry.errors?.length) throw new Error("Codex couldn't check this project's skills. This run didn't start.");
+  // Discovery errors can quote untrusted file contents. Give the same safe next step
+  // for an unreadable skill, an incomplete response and a failed request.
+  const entry = await client.listSkills({ cwds: [cwd], forceReload: true })
+    .then(({ data }) => Array.isArray(data) && data.length === 1 ? data[0] : null)
+    .catch(() => null);
+  if (entry?.cwd !== cwd || !Array.isArray(entry.errors) || entry.errors.length ||
+      !Array.isArray(entry.skills) || entry.skills.some((s) => !s?.scope || typeof s.path !== "string" || !s.path)) {
+    throw new Error("This run couldn't start because Codex couldn't check the project's skills. Try the run again. If it still fails, switch the agent to Claude Code or OpenCode if available.");
+  }
   const disabled = entry.skills.filter((s) => s.scope === "repo").map(({ path }) => ({ path, enabled: false }));
   return { project_doc_max_bytes: 0, skills: { ...config?.skills, config: [...(config?.skills?.config ?? []), ...disabled] } };
 };
