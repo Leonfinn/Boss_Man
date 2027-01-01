@@ -3,7 +3,7 @@ import { dateIn, isTimeZone, ticketRef } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { agents, companies, costEvents, features, fundingSources, projects, runs, tickets } from "../db/schema.js";
 import { reconcilePeriod, type PeriodReconcile } from "./spend-reconcile.js";
-import { coverageFromRows, pricedCoverage, type PricedCoverage } from "./cost-check.js";
+import { coverageFromRows, pendingPrices, pricedCoverage, type PricedCoverage } from "./cost-check.js";
 import { servedByKind } from "./served-account.js";
 
 export const SPEND_REPORT_PERIODS = [7, 30, 90] as const;
@@ -259,11 +259,13 @@ export async function spendReport(db: Db, companyId: string, opts: { days: numbe
   const coverageFrom = new Date(Date.parse(`${first}T00:00:00Z`) - 86_400_000);
   // Grouped by model and check once, so the period total and each model's figure come from the one query and the one rule.
   const coverageRows = await db
-    .select({ model: runs.model, check: runs.costCheck, n: sql<number>`count(*)::int`, tokens: sql<string>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)` })
+    .select({ model: runs.model, provider: fundingSources.provider, check: runs.costCheck, n: sql<number>`count(*)::int`, tokens: sql<string>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)` })
     .from(runs)
+    .leftJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
     .where(and(eq(runs.companyId, companyId), gte(runs.startedAt, coverageFrom), lt(runs.startedAt, now), sql`not ${servedByKind("subscription", coverageFrom)}`))
-    .groupBy(runs.model, runs.costCheck);
-  const coverage = coverageFromRows(coverageRows);
+    .groupBy(runs.model, runs.costCheck, fundingSources.provider);
+  const pending = await pendingPrices(db); // BOS-3485: a price being looked up reads that way, not "no price known"
+  const coverage = coverageFromRows(coverageRows, pending);
   // BOS-3381: the previous period's coverage, the same window of runs the previous total was built from.
   const prevCoverageFrom = new Date(Date.parse(`${prevDays[0]!}T00:00:00Z`) - 86_400_000);
   const prevCoverage = await pricedCoverage(db, and(eq(runs.companyId, companyId), gte(runs.startedAt, prevCoverageFrom), lt(runs.startedAt, coverageFrom), sql`not ${servedByKind("subscription", prevCoverageFrom)}`));
@@ -271,7 +273,7 @@ export async function spendReport(db: Db, companyId: string, opts: { days: numbe
   // BOS-3381: each model's coverage, from the same grouped rows, so the model table's figures carry it too.
   const modelCoverage: Record<string, PricedCoverage> = {};
   for (const model of new Set(coverageRows.map((r) => r.model ?? UNKNOWN_MODEL))) {
-    modelCoverage[model] = coverageFromRows(coverageRows.filter((r) => (r.model ?? UNKNOWN_MODEL) === model));
+    modelCoverage[model] = coverageFromRows(coverageRows.filter((r) => (r.model ?? UNKNOWN_MODEL) === model), pending);
   }
   return { previous, timeZone, days, rows, totalMicros, topTickets, models, modelDays, reconciliation, pricedCoverage: coverage, modelCoverage };
 }

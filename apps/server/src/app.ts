@@ -62,7 +62,10 @@ import { updateStages } from "./services/update-stages.js";
 import { watchEndsFor } from "./services/watch-end.js";
 import { failuresForStatus } from "./services/merge-failures.js";
 import { estimateStatus, mergeEstimateService } from "./services/merge-estimates.js";
-import { raiseCostAlert, raiseUnpricedAlert } from "./services/cost-check.js";
+import { raiseCostAlert, raiseUnpricedAlert, unpricedFindingsFor, unpricedModelKey, type UnpricedFinding } from "./services/cost-check.js";
+import { companiesUsingPrice, heldPriceCard, modelPricesService, unreadPricesCard } from "./services/model-prices.js";
+import { pricedModelKeys } from "./services/model-price-read.js";
+import { makeFetchPage } from "./services/price-sources.js";
 import { addonsService, mergeHostAddons, unknownAddons } from "./services/addons.js";
 import { probeColours } from "./services/bluegreen.js";
 import { createStallMonitor } from "./services/stall-monitor.js";
@@ -300,6 +303,12 @@ export type AppOptions = {
   diskLimits?: Partial<DiskLimits>;
   /** Outbound HTTP, e.g. phone pushes; tests replace it. */
   fetch?: typeof fetch;
+  /**
+   * BOS-3485: read a model's price from the provider's own price list when a run uses a model with none. On in the
+   * real server (main.ts); off by default so a test that ends a run never reaches the internet. A test turns it on with
+   * its own `fetch`.
+   */
+  priceLookups?: boolean;
   /** BOS-1070: shorter waits for GitHub CI at the merge gate; tests only. */
   ciTiming?: Partial<CiTiming>;
   /** The portal's own address for share links, e.g. http://192.0.2.10:3111; without it links use the owner's address. */
@@ -1734,7 +1743,48 @@ export async function buildApp(opts: AppOptions) {
   // the ledger's one fault writer (BOS-3249, design 3.2) so it carries a fault key.
   runners.setCostAlertHook((a) => raiseCostAlert((input) => ledger.raiseFault({ kind: "cost_out_of_band", input: input as unknown as Parameters<typeof alerts.raise>[0] }), a));
   // BOS-3383: the first run on a funding source whose model has no list price raises one fault per source and model.
-  runners.setUnpricedAlertHook((a) => raiseUnpricedAlert((input) => ledger.raiseFault({ kind: "unpriced_model", input: input as unknown as Parameters<typeof alerts.raise>[0] }), a));
+  async function raiseUnpricedFault(finding: UnpricedFinding) {
+    const legacyKey = unpricedModelKey(finding.fundingSourceId, finding.model);
+    const [legacy] = await db.select({ id: decisions.id }).from(decisions).where(and(
+      eq(decisions.companyId, finding.companyId), eq(decisions.dedupeKey, legacyKey), eq(decisions.status, "open"),
+    ));
+    if (legacy) return;
+    await raiseUnpricedAlert((input) => ledger.raiseFault({ kind: "unpriced_model", input: input as unknown as Parameters<typeof alerts.raise>[0] }), finding, true);
+  }
+  runners.setUnpricedAlertHook(raiseUnpricedFault);
+  // BOS-3485: Boss Man reads a model's price from the provider's own list. A price that keeps failing raises BOS-3383's
+  // one fault per source and model (with the reason); a price that moved by more than 2x is held with one CEO card.
+  const modelPrices = modelPricesService(db, {
+    fetchPage: makeFetchPage(opts.fetch),
+    now: opts.now,
+    log: (m) => app.log.warn(m),
+    onFailed: async (f) => {
+      const findings = await unpricedFindingsFor(db, f, f.reason);
+      const deliveries = await Promise.allSettled(findings.map(raiseUnpricedFault));
+      const failed = deliveries.find((delivery) => delivery.status === "rejected");
+      if (failed) throw failed.reason;
+    },
+    onHeld: async (h) => {
+      const companyId = await serverCo();
+      if (!companyId) return false;
+      const card = heldPriceCard(companyId, h);
+      const raised = await alerts.raise(card);
+      if (raised) return true;
+      // A new proposal can arrive before the previous card has been cleared.
+      const [updated] = await db.update(decisions).set({
+        question: card.question,
+        context: sql`jsonb_set(${decisions.context}, '{items}', ${JSON.stringify([{ question: card.question, at: (opts.now?.() ?? new Date()).toISOString() }])}::jsonb)`,
+      }).where(and(eq(decisions.companyId, companyId), eq(decisions.dedupeKey, card.dedupeKey), eq(decisions.status, "open")))
+        .returning({ id: decisions.id });
+      return !!updated;
+    },
+    onUnread: async (u) => {
+      const companyIds = await companiesUsingPrice(db, { provider: u.provider });
+      for (const companyId of companyIds) await alerts.raise(unreadPricesCard(companyId, u) as Parameters<typeof alerts.raise>[0]);
+      return companyIds.length > 0;
+    },
+  });
+  if (opts.priceLookups) runners.setPriceLookupHook((ev) => modelPrices.beforeRunEvent(ev));
   // BOS-4245: hourly counts of every GitHub call the server makes (90-day retention, 20 MB ceiling and >5 refused/hour CEO alerts).
   const githubCalls = githubCallsService(db, {
     alert: (input) => alerts.raise(input),
@@ -2359,7 +2409,7 @@ export async function buildApp(opts: AppOptions) {
   ciSweepEvery.unref();
   app.addHook("onClose", async () => { clearTimeout(ciSweepFirst); clearInterval(ciSweepEvery); });
   // BOS-2627: the roadmap tool lists each milestone's status and CEO plan as the page shows them, so it gets the roadmap's own service.
-  await mcpRoutes(app, db, { decisions: decisionsSvc, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, review, notes, chapters, work, planning: planningService(db, planningHooks), feedback, ticketChat, wiki, skills: skillsSvc, skillProposals, agents: agentsSvc, pa, images, watchdog, alerts, retro, serverStatus, launcher: launch, funding, now: opts.now, hostFacts, deviceProfiles, addons: addonFacts, selfDeployCards: () => selfDeploy.cardFacts(), afterHoldRelease: (h) => selfDeploy.afterHoldRelease(h), checkRequests, githubWatch, ownerAnswerEmbedder: (companyId) => semantic.ownerAnswerEmbedder(companyId), ticketEmbedder: (companyId) => semantic.ticketEmbedder(companyId), gitTokenProbe }, { onTicketDone: (ticketId, runId) => Promise.all([scheduler.onTicketDone(ticketId, runId), decisionsSvc.withdrawMergeCardsForTicket(ticketId)]), onTicketReview: async (ticketId, agentId, runId) => ((await review.keptRound(ticketId).catch(() => false)) ? undefined : scheduler.onTicketReview(ticketId, agentId, runId)), nudge: (i) => scheduler.nudge(i), wake: (agentId, i) => scheduler.notify(agentId, i), onRunTicket: (ticketId, runId) => work.attachRun(ticketId, runId), reconsiderPriorityHold: (ticketId) => scheduler.reconsiderPriorityHold(ticketId) });
+  await mcpRoutes(app, db, { decisions: decisionsSvc, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, review, notes, chapters, work, planning: planningService(db, planningHooks), feedback, ticketChat, wiki, skills: skillsSvc, skillProposals, agents: agentsSvc, pa, images, watchdog, alerts, retro, serverStatus, launcher: launch, funding, now: opts.now, hostFacts, deviceProfiles, addons: addonFacts, selfDeployCards: () => selfDeploy.cardFacts(), afterHoldRelease: (h) => selfDeploy.afterHoldRelease(h), checkRequests, githubWatch, ownerAnswerEmbedder: (companyId) => semantic.ownerAnswerEmbedder(companyId), ticketEmbedder: (companyId) => semantic.ticketEmbedder(companyId), gitTokenProbe, modelPrices }, { onTicketDone: (ticketId, runId) => Promise.all([scheduler.onTicketDone(ticketId, runId), decisionsSvc.withdrawMergeCardsForTicket(ticketId)]), onTicketReview: async (ticketId, agentId, runId) => ((await review.keptRound(ticketId).catch(() => false)) ? undefined : scheduler.onTicketReview(ticketId, agentId, runId)), nudge: (i) => scheduler.nudge(i), wake: (agentId, i) => scheduler.notify(agentId, i), onRunTicket: (ticketId, runId) => work.attachRun(ticketId, runId), reconsiderPriorityHold: (ticketId) => scheduler.reconsiderPriorityHold(ticketId) });
   // The feedback portal's public API, on this listener too, so the owner can try it here.
   await portalRoutes(app, { feedback, secureCookies: opts.secureCookies ?? true, limits: opts.portalLimits, now: opts.now ? () => opts.now!().getTime() : undefined, mailer, portalUrl: opts.portalUrl });
 
@@ -3149,10 +3199,15 @@ export async function buildApp(opts: AppOptions) {
       return reply.code(201).send(saved.row);
     });
 
-    owner.get("/api/funding-sources", async () => funding.list());
+    // BOS-3485: the model forms' "no price" warning stays quiet for a price already read.
+    const withPricedModels = async <T,>(rows: T[]) => {
+      const pricedModels = await pricedModelKeys(db);
+      return pricedModels.length ? rows.map((s) => ({ ...s, pricedModels })) : rows;
+    };
+    owner.get("/api/funding-sources", async () => withPricedModels(await funding.list()));
     // BOS-3586 review: the funding sources a company can actually use, for the Agents page's Paid from forms.
     // BOS-4861: each also carries the login env names the account really gives this company.
-    owner.get("/api/companies/:id/funding-sources", async (req) => companyFundingSources(db, IdParam.parse(req.params).id, await funding.list()));
+    owner.get("/api/companies/:id/funding-sources", async (req) => withPricedModels(await companyFundingSources(db, IdParam.parse(req.params).id, await funding.list())));
 
     /**
      * BOS-3609: a read-only view of the run-source repair, so the owner and Data & Analytics can read which runs were
@@ -3255,7 +3310,11 @@ export async function buildApp(opts: AppOptions) {
       const { id } = IdParam.parse(req.params);
       // Days follow the server's own zone (TZ), the same on every screen; the page says which (BOS-3385). `tz` is an override for tests and scripts only.
       const { tz } = z.object({ tz: z.string().max(64).optional() }).parse(req.query);
-      return (await funding.status(id, new Date(), timeZoneOr(tz, OWNER_TZ))) ?? reply.code(404).send({ error: "not_found" });
+      const status = await funding.status(id, new Date(), timeZoneOr(tz, OWNER_TZ));
+      if (!status) return reply.code(404).send({ error: "not_found" });
+      // BOS-3485: the prices Boss Man read from this provider's own list, each with where and when ("Prices used"). Left out when there are none.
+      const prices = await modelPrices.view(status.source.provider);
+      return prices.prices.length ? { ...status, prices } : status;
     });
 
     // BOS-3536: what each kind of work outside tickets cost, per funding source, over the last `days` days (at most 14, as runs history).
@@ -4413,5 +4472,5 @@ export async function buildApp(opts: AppOptions) {
   const briefUpkeep = () => refreshBriefs(db, { work, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "check")).GIT_TOKEN, log: (m) => app.log.warn(m) });
   /** BOS-2159: removes login rows past their expiry (they are refused already; this stops the table growing). Returns how many. */
   const sweepExpiredSessions = async () => (await db.delete(sessions).where(lte(sessions.expiresAt, new Date())).returning({ h: sessions.tokenHash })).length;
-  return { app, webhooks, linkSameLogin, sweepExpiredSessions, mailer, weeklySummary, ciPreflight, launcher: launch, companyDelete, setupReadback, githubWatch, githubCalls, githubWrites, githubRateLimit, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, releaseResultWatch, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chatPush, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, skillsAttention, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
+  return { app, modelPrices, webhooks, linkSameLogin, sweepExpiredSessions, mailer, weeklySummary, ciPreflight, launcher: launch, companyDelete, setupReadback, githubWatch, githubCalls, githubWrites, githubRateLimit, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, releaseResultWatch, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chatPush, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, skillsAttention, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
 }

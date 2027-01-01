@@ -2,11 +2,12 @@
 import { randomBytes } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, isNull, like, lt, max, sql } from "drizzle-orm";
 import { z } from "zod";
-import { AddonReport, capRunFence, isInfiniteModel, OPENCODE_STORE_USAGE_FEATURE, recordsPlanCost, REPO_URL_COMMAND_TYPES, standardCostMicros, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
+import { AddonReport, capRunFence, DOLLAR_KINDS, isInfiniteModel, OPENCODE_STORE_USAGE_FEATURE, recordsPlanCost, REPO_URL_COMMAND_TYPES, standardCostMicros, type JournalEntry, type RUNNER_FEATURES, type RunnerCommand, type RunnerEvent, type SandboxReport } from "@boss-man/shared";
 import { hashToken } from "../auth.js";
 import type { Db } from "../db/client.js";
 import { record } from "./activity.js";
-import { checkEndedRun, checkUnpricedRun, isUnpricedCheck, reconcileRunCost, type UnpricedFinding } from "./cost-check.js";
+import { bookListEstimate, checkEndedRun, checkUnpricedRun, isUnpricedCheck, reconcileRunCost, type UnpricedFinding } from "./cost-check.js";
+import { fetchedPriceFor } from "./model-price-read.js";
 import { recordChatgpt } from "./chatgpt-signin.js";
 import { closeConnection, openConnection } from "./runner-connections.js";
 import { recordRunChangeAfterEnd } from "./run-changes.js";
@@ -72,6 +73,8 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
   let branchHead: ((ticketId: string) => Promise<string | null>) | null = null;
   let onCostAlert: ((alert: { companyId: string; question: string }) => Promise<unknown>) | null = null;
   let onUnpricedAlert: ((finding: UnpricedFinding) => Promise<unknown>) | null = null;
+  // BOS-3485: reads the provider's price for a model with none, before the run's start or end is applied (never inside the transaction).
+  let beforeRunEvent: ((ev: { type: "run.started" | "run.ended"; runId: string; model?: string | null }) => Promise<unknown>) | null = null;
   let onGoogleSignin: ((companyId: string, reading: GoogleReading) => Promise<unknown>) | null = null;
   let onChatgptSignin: ((companyId: string, lapsed: boolean) => Promise<unknown>) | null = null;
   const listeners: Array<(runner: Runner, event: RunnerEvent) => void> = [];
@@ -207,41 +210,19 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     if (isInfiniteModel(run.model)) return;
     // The model is priced by its funding provider: an Ollama Cloud run by ollama.com/pricing (BOS-3377), a Claude run by
     // Anthropic's list price. The provider is read here rather than stored on the run.
-    const [src] = await tx.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, run.fundingSourceId));
-    const delta = await reconcileRunCost(tx, runId, src?.provider ?? null);
+    const [src] = await tx.select({ provider: fundingSources.provider, kind: fundingSources.kind }).from(fundingSources).where(eq(fundingSources.id, run.fundingSourceId));
+    const delta = await reconcileRunCost(tx, runId, src?.provider ?? null, src?.kind ?? null);
     if (delta === null) return;
-    const [eng] = run.engagementId ? await tx.select().from(engagements).where(eq(engagements.id, run.engagementId)) : [];
-    const ticketId = run.ticketId ?? run.runTicketId;
-    const [ticketRow] = ticketId ? await tx.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, ticketId)) : [];
-    // Engagement work is charged to the requester up to its cap, as the per-turn path does; a negative delta is
-    // shared the same way (a correction that lowers the total reduces the requester's charge first).
-    const base = {
+    await bookListEstimate(tx, {
       fundingSourceId: run.fundingSourceId,
       companyId,
-      projectId: ticketRow?.projectId ?? null,
       runId,
-      agentId: run.agentId ?? null,
-      engagementId: run.engagementId ?? null,
+      agentId: run.agentId,
+      engagementId: run.engagementId,
       model: run.model,
-      basis: "list_estimate" as const,
+      basis: "list_estimate",
       occurredAt: at,
-    };
-    if (!eng || eng.budgetCapMicros == null) {
-      await funding.recordCost({ ...base, costMicros: delta }, tx);
-      return;
-    }
-    // Keep the requester's share within the cap on both an increase and a decrease: only the part already charged to
-    // them can be given back, and only the room left can be moved to them.
-    const [sum] = await tx
-      .select({ total: sql<string>`coalesce(sum(${costEvents.costMicros}), 0)` })
-      .from(costEvents)
-      .where(and(eq(costEvents.engagementId, eng.id), isNotNull(costEvents.chargedCompanyId)));
-    const chargedSoFar = Number(sum?.total ?? 0);
-    const left = Math.max(0, eng.budgetCapMicros - chargedSoFar);
-    const toRequester = delta > 0 ? Math.min(delta, left) : Math.max(delta, -chargedSoFar);
-    if (toRequester !== 0) await funding.recordCost({ ...base, costMicros: toRequester, chargedCompanyId: eng.requesterCompanyId, chargedProjectId: eng.requesterProjectId }, tx);
-    const rest = delta - toRequester;
-    if (rest !== 0) await funding.recordCost({ ...base, costMicros: rest }, tx);
+    }, delta, run.ticketId ?? run.runTicketId);
   }
 
   /**
@@ -255,9 +236,10 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     try {
       const [run] = await tx.select().from(runs).where(eq(runs.id, runId));
       if (!run || !isUnpricedCheck(run.costCheck) || isInfiniteModel(run.model)) return;
-      const [src] = await tx.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, fundingSourceId));
+      const [src] = await tx.select({ provider: fundingSources.provider, kind: fundingSources.kind }).from(fundingSources).where(eq(fundingSources.id, fundingSourceId));
       const tokens = { input: run.inputTokens ?? 0, output: run.outputTokens ?? 0, cacheRead: run.cachedReadTokens ?? 0, cacheWrite: run.cachedWriteTokens ?? 0 };
-      const costMicros = standardCostMicros(run.model, tokens, src?.provider ?? null);
+      const fetched = src && DOLLAR_KINDS.includes(src.kind) ? await fetchedPriceFor(tx, src.provider, run.model) : null;
+      const costMicros = standardCostMicros(run.model, tokens, src?.provider ?? null, fetched);
       if (costMicros === null || costMicros <= 0) return;
       const existing = await tx.select({ id: costEvents.id, fundingSourceId: costEvents.fundingSourceId, costMicros: costEvents.costMicros }).from(costEvents).where(eq(costEvents.runId, runId));
       if (existing.some((e) => e.fundingSourceId === fundingSourceId && Number(e.costMicros) > 0)) {
@@ -466,7 +448,7 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
         // model's provider decides, not whether this table happens to price it (the table is Anthropic's prices only).
         const [provider] = event.fundingSourceId ? await tx.select({ provider: fundingSources.provider }).from(fundingSources).where(eq(fundingSources.id, event.fundingSourceId)) : [];
         if (!recordsPlanCost(provider?.provider, run?.model ?? event.model)) return [];
-        const [eng] = run?.engagementId ? await tx.select().from(engagements).where(eq(engagements.id, run.engagementId)) : [];
+        const [eng] = run?.engagementId ? await tx.select().from(engagements).where(eq(engagements.id, run.engagementId)).for("update") : [];
         // The project the run worked on (BOS-1564), so a project spending limit counts it.
         const ticketId = run?.ticketId ?? run?.runTicketId;
         const [ticketRow] = ticketId ? await tx.select({ projectId: tickets.projectId }).from(tickets).where(eq(tickets.id, ticketId)) : [];
@@ -592,6 +574,13 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       // be retried for ever. Counting only on failure also means the normal path costs no extra write
       // and a resent event that has already landed leaves nothing behind (BOS-606).
       try {
+        // BOS-3485: a run on a model with no price has its price read from the provider now, before the transaction opens,
+        // so a slow site never holds a lock and the run's cost is saved with the price. Never throws and waits at most
+        // a few seconds; a failed lookup leaves the run unpriced exactly as before and is retried later.
+        if (beforeRunEvent && (entry.event.type === "run.started" || entry.event.type === "run.ended")) {
+          const ev = entry.event;
+          await beforeRunEvent({ type: ev.type, runId: ev.runId, model: ev.type === "run.started" ? ev.model : null }).catch(() => undefined);
+        }
         const { inserted, afterCommit } = await db.transaction(async (tx) => {
           const rows = await tx
             .insert(runnerEvents)
@@ -971,6 +960,9 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
       onCostAlert = hook;
     },
     /** Where the unpriced-model fault goes (BOS-3383); app.ts gives it the stuck-work ledger's fault writer. */
+    setPriceLookupHook(hook: (ev: { type: "run.started" | "run.ended"; runId: string; model?: string | null }) => Promise<unknown>) {
+      beforeRunEvent = hook;
+    },
     setUnpricedAlertHook(hook: (finding: UnpricedFinding) => Promise<unknown>) {
       onUnpricedAlert = hook;
     },

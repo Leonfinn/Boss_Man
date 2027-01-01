@@ -317,7 +317,12 @@ export function combineCoverage(list: Array<PricedCoverage | undefined>): Priced
     out.unpricedRuns += c.unpricedRuns;
     out.unpricedTokens += c.unpricedTokens;
     for (const m of c.unpricedModels) if (!out.unpricedModels.includes(m)) out.unpricedModels.push(m);
+    if (c.lookingUpRuns !== undefined) out.lookingUpRuns = (out.lookingUpRuns ?? 0) + c.lookingUpRuns;
+    for (const m of c.lookingUp ?? []) if (!(out.lookingUp ?? []).includes(m)) out.lookingUp = [...(out.lookingUp ?? []), m];
+    const unknown = c.unknownModels ?? c.unpricedModels.filter((model) => !c.lookingUp?.includes(model));
+    if (unknown.length > 0) out.unknownModels = [...new Set([...(out.unknownModels ?? []), ...unknown])];
   }
+  if (!out.lookingUpRuns) delete out.unknownModels;
   out.unpricedModels.sort();
   return out;
 }

@@ -108,6 +108,7 @@ reads:
   - /api/decisions/answered
   - /api/decisions/can-take-back
   - /api/decisions/tally
+  - /api/funding-sources
   - /api/runs/:id/transcript
   - /api/setup-progress
   - /api/tickets/:id

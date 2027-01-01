@@ -148,6 +148,14 @@ describe("weekly email", () => {
     const lines = dayLines({ merged: [], spentMicros: 0, spentCoverage: unpriced, avgMicros: 0, waiting: 0, oldestWaitingMs: null });
     expect(lines.join("\n")).toContain("Spent yesterday: no price known: cost not counted");
   });
+
+  it("shows prices still being looked up in both scheduled summaries", () => {
+    const pending = { runs: 1, pricedRuns: 0, unpricedRuns: 1, unpricedModels: ["ergo"], unpricedTokens: 1000, lookingUp: ["ergo"], lookingUpRuns: 1 };
+    const daily = dayLines({ merged: [], spentMicros: 0, spentCoverage: pending, avgMicros: 0, waiting: 0, oldestWaitingMs: null });
+    expect(daily[0]).toContain("Spent yesterday: price being looked up: cost not counted yet");
+    const weekly = weeklyText({ merged: [], spentMicros: 0, beforeMicros: 0, spentCoverage: pending, beforeCoverage: noUnpriced, released: [], waiting: 0, oldestWaitingMs: null });
+    expect(weekly.text).toContain("Spent this week: price being looked up: cost not counted yet");
+  });
 });
 
 describe("in-app view (BOS-2390)", () => {

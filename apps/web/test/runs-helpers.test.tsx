@@ -81,6 +81,11 @@ describe("usage", () => {
     expect(usage(run({ fundingKind: "api" as never, costMicros: 1_500_000 }))).toEqual({ text: "$1.50", title: undefined });
     expect(usage(run({ fundingKind: "api" as never, costMicros: undefined }))).toEqual({ text: "$0.00", title: undefined });
   });
+  it("uses the pending price state for the money cell and its tooltip", () => {
+    const unpriced = run({ model: "ergo", costCheck: "skipped:no_list_price" });
+    expect(usage({ ...unpriced, priceLookingUp: true })).toEqual({ text: "price being looked up: cost not counted yet", title: "Boss Man is looking up the price for ergo. This run’s cost isn’t counted yet." });
+    expect(usage(unpriced)).toEqual({ text: "no price known: cost not counted", title: "No price known for ergo. This run’s cost isn’t counted." });
+  });
   it("says Subscription when tokens weren't recorded", () => {
     const u = usage(run({ fundingKind: "subscription" as never, inputTokens: undefined, outputTokens: 5 }));
     expect(u.text).toBe("Subscription");

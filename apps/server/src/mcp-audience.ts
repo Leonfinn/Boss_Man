@@ -53,6 +53,7 @@ export const FIGURES_READING_DENIED =
 export const TOOL_AUDIENCE: Readonly<Record<string, Audience>> = {
   company_settings: { roles: CEO, refusal: "Only the CEO reads the company's saved Settings." },
   permission_report: { roles: CEO, refusal: "Only the CEO reads the permission report." },
+  model_prices: { roles: CEO, refusal: "Only the CEO responsible for this server can decide a held price." },
   model_options: { roles: CEO, refusal: "Only your company's CEO can read the model choices." },
   propose_hire: { roles: CEO, refusal: "Only your company's CEO can hire." },
   propose_team: { roles: CEO, refusal: "Only your company's CEO can propose a team." },

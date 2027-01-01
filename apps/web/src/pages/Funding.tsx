@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, usd, type BudgetRow, type Company, type FundingSharesView, type FundingSource, type FundingStatus, type TokenBreakdown as Tokens } from "../api";
 import { usePoll } from "../hooks";
-import { agyRealResetDate, breakdown, byCompanyBreakdown, compareAgyWindowKeys, fundingKindLabel, fundingTokensBreakdown, GOOGLE_NO_CREDITS, GOOGLE_SIGNIN_COPY_READ, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, planShareBreakdown, providerLabel, shareLending, whoUsedItBreakdown, windowHasReset, windowLabel, WORK_KIND_ORDER, WORK_KINDS, type Breakdown, type CompanyStanding, type ShareStanding, type ShareStep, type WorkKindSpend } from "@boss-man/shared";
+import { agyRealResetDate, breakdown, byCompanyBreakdown, compareAgyWindowKeys, fundingKindLabel, fundingTokensBreakdown, GOOGLE_NO_CREDITS, GOOGLE_SIGNIN_COPY_READ, isMadeUpReading, OLLAMA_PRICE_SOURCE, ownerTerm, planShareBreakdown, priceText, providerLabel, shareLending, whoUsedItBreakdown, windowHasReset, windowLabel, WORK_KIND_ORDER, WORK_KINDS, type Breakdown, type CompanyStanding, type ShareStanding, type ShareStep, type WorkKindSpend } from "@boss-man/shared";
 import { LeftoverLine } from "../components/Breakdown";
 import { ChatgptAccount } from "../components/ChatgptAccount";
 import { ageLabel } from "../age";
@@ -135,10 +135,97 @@ function UnpricedRuns({ s }: { s: FundingStatus }) {
   if (!u || u.runs <= 0) return null;
   const models = u.models.join(", ");
   const tokens = u.tokens > 0 ? ` (${shortTokens(u.tokens)} tokens)` : "";
+  // BOS-3485: while a price lookup is being retried the card says so; "no price known" is only the last resort after the retries.
+  const looking = u.models.filter((m) => u.lookingUp?.includes(m));
+  const unknown = u.models.filter((m) => !u.lookingUp?.includes(m));
+  const runs = `${u.runs} run${u.runs === 1 ? "" : "s"}`;
+  const text =
+    looking.length === 0
+      ? `${runs}, no price known for ${models}: cost not counted${tokens}.`
+      : unknown.length === 0
+        ? `${runs}, price being looked up for ${models}: cost not counted yet${tokens}. Boss Man keeps trying and adds the cost by itself.`
+        : `${runs} on ${models}: cost not counted${tokens}. Price being looked up for ${looking.join(", ")}. No price known for ${unknown.join(", ")}.`;
   return (
     <span role="status" style={{ fontSize: 13, color: "var(--amber-ink)" }}>
-      {u.runs} run{u.runs === 1 ? "" : "s"}, no price known for {models}: cost not counted{tokens}.
+      {text}
     </span>
+  );
+}
+
+const perMillion = (n: number | null) => (n === null ? "none" : priceText(n));
+
+/**
+ * BOS-3485: the prices in use for this provider, each with where it came from and when that was last read, so a figure
+ * on the card can be checked against the page. Nothing here is typed in by anyone. A price that moved by more than 2x is
+ * shown as held, with the figure still in use. Not shown when no price was read for the source.
+ */
+function PricesUsed({ s }: { s: FundingStatus }) {
+  const p = s.prices;
+  if (!p || p.prices.length === 0) return null;
+  const when = (iso: string | null) => (iso ? dayAndTime(iso) : "not yet");
+  return (
+    <details className="weeks">
+      <summary>Prices used</summary>
+      <p className="muted" style={{ fontSize: 13, margin: "8px 0" }}>
+        Dollars per million tokens. Each price shows where it came from. Boss Man checks the price lists once a day.
+      </p>
+      <div className="table-wrap" tabIndex={0} role="region" aria-label="Prices used">
+        <table className="stack-table">
+          <thead>
+            <tr>
+              <th scope="col">Model</th>
+              <th scope="col">In</th>
+              <th scope="col">Cached in</th>
+              <th scope="col">Out</th>
+              <th scope="col">Read from</th>
+              <th scope="col">Last checked</th>
+            </tr>
+          </thead>
+          <tbody>
+            {p.prices.map((m) => {
+              const noPrice = m.status === "pending" || m.status === "failed" || m.input === null;
+              return (
+                <tr key={`${m.provider}/${m.model}`}>
+                  <td data-label="Model">
+                    <div>
+                      <span className="mono">{m.model}</span>
+                      {m.held && (
+                        <div className="muted" style={{ fontSize: 12 }}>
+                          A new rate is waiting for CEO approval. Boss Man still uses the current rates.
+                        </div>
+                      )}
+                      {!noPrice && m.lastError && (
+                        <div className="muted" style={{ fontSize: 12 }}>
+                          Not updated at the last check: {m.lastError}. The price shown stays in use.
+                        </div>
+                      )}
+                    </div>
+                  </td>
+                  {noPrice ? (
+                    <td colSpan={5} data-label="Price">
+                      {m.status === "failed" ? "No price known" : "Price being looked up"}
+                      {m.lastError ? `: ${m.lastError}` : ""}
+                      {m.status === "failed" ? "" : ". Boss Man tries again by itself."}
+                    </td>
+                  ) : (
+                    <>
+                      <td className="mono" data-label="In">{perMillion(m.input)}</td>
+                      <td className="mono" data-label="Cached in">{perMillion(m.cacheRead)}</td>
+                      <td className="mono" data-label="Out">{perMillion(m.output)}</td>
+                      <td data-label="Read from">
+                        {m.source}
+                        {m.sourceKind === "community catalogue" ? " (a public price list, not the provider's own page)" : ""}
+                      </td>
+                      <td data-label="Last checked">{when(m.lastCheckedAt)}</td>
+                    </>
+                  )}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </details>
   );
 }
 
@@ -401,7 +488,7 @@ function WhoUsedIt({ s }: { s: FundingStatus }) {
       {w.totalTokens.total <= 0 && w.totalMicros <= 0 ? (
         runsThisWeek > 0 ? (
           <span className="muted">
-            {runsThisWeek} run{runsThisWeek === 1 ? "" : "s"} in the last 7 days, but no cost recorded for them (no price known for the model).
+            {runsThisWeek} run{runsThisWeek === 1 ? "" : "s"} in the last 7 days, but no cost counted for {runsThisWeek === 1 ? "it" : "them"}: Boss Man has no price for the model yet.
           </span>
         ) : (
           <span className="muted">Not used in the last 7 days</span>
@@ -1735,6 +1822,7 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
       <Daily s={s} />
       <ByCompany s={s} />
       <WhoUsedIt s={s} />
+      <PricesUsed s={s} />
       <Weeks s={s} />
       {/* BOS-4144 (design BOS-4131 4.2/4.4): the token breakdown, the footnotes and the API-credit same-period note all
           fold under one "How these figures are counted", always last on the card. Only drawn when there is at least one
@@ -1779,7 +1867,7 @@ export function SourceCard({ s, onFundingChanged }: { s: FundingStatus; onFundin
             )}
             {s.source.provider === "ollama" && (
               <span className="muted" style={{ fontSize: 12 }}>
-                Cost is the runs' tokens at Ollama Cloud's published prices ({OLLAMA_PRICE_SOURCE}), a list-price estimate, not a
+                Cost is the runs' tokens at Ollama Cloud's published prices ({s.prices?.prices.length ? "read from Ollama's own price list, each with its date under Prices used" : OLLAMA_PRICE_SOURCE}), a list-price estimate, not a
                 bill. The estimate prices every token, including any your plan's included credit covers. Cached input has its
                 own per-model price, and there is no separate cache-write price. Spend outside Boss Man, and Ollama's off-peak
                 rates, aren't included; see the usage page at{" "}
@@ -2118,7 +2206,7 @@ export function BudgetLimits({ companies }: { companies: Company[] }) {
                       {usd(b.status.usedMicros)} / {usd(b.status.limitMicros)} · {pct(b.status.fractionUsed)}
                       {b.status.unpriced && b.status.unpriced.runs > 0 && (
                         <div className="muted" style={{ fontSize: 12, color: "var(--amber-ink)", marginTop: 2 }}>
-                          Not measurable for {b.status.unpriced.runs} {b.status.unpriced.runs === 1 ? "run" : "runs"}: no price known for {b.status.unpriced.models.join(", ") || "a model"}, so their cost isn't counted.
+                          Not measurable for {b.status.unpriced.runs} {b.status.unpriced.runs === 1 ? "run" : "runs"}: Boss Man has no price for {b.status.unpriced.models.join(", ") || "a model"} yet, so the cost isn't counted.
                         </div>
                       )}
                     </td>

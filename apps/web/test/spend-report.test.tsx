@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
+import { MoneyFigure } from "../src/components/MoneyFigure";
 import { ModelTable, ReconcileLine, SpendChart, SpendTable, changeText, chartData, combineCoverage, headlineText, stacksBy, toCsv, toModelCsv, totalsBy, withPrevious, type ReconcileAgent, type SpendData, type SpendModelRow, type SpendPrevious, type SpendRow } from "../src/pages/SpendReport";
 
 // BOS-2194: the Spend page's totals, stacks, table and CSV.
@@ -156,6 +157,25 @@ describe("ModelTable coverage (BOS-3381)", () => {
     const b = { runs: 1, pricedRuns: 0, unpricedRuns: 1, unpricedModels: ["a"], unpricedTokens: 5 };
     expect(combineCoverage([a, b])).toEqual({ runs: 3, pricedRuns: 1, unpricedRuns: 2, unpricedModels: ["a", "b"], unpricedTokens: 15 });
     expect(combineCoverage([undefined, undefined])).toBeUndefined();
+  });
+
+  it("shows pending and failed runs even when two providers use the same model name", () => {
+    const one = { runs: 1, pricedRuns: 0, unpricedRuns: 1, unpricedModels: ["shared"], unpricedTokens: 10 };
+    const coverage = combineCoverage([
+      { ...one, lookingUpRuns: 1, lookingUp: ["shared"] },
+      one,
+    ]);
+    const { container } = render(<MoneyFigure micros={0} coverage={coverage} />);
+    expect(container.textContent).toContain("1 run on shared: price being looked up");
+    expect(container.textContent).toContain("1 run on shared: no price known");
+  });
+
+  it("keeps pending and failed models distinct when only pending rows supply lookup fields", () => {
+    const pending = { runs: 1, pricedRuns: 0, unpricedRuns: 1, unpricedModels: ["pending"], unpricedTokens: 10, lookingUpRuns: 1, lookingUp: ["pending"] };
+    const failed = { runs: 1, pricedRuns: 0, unpricedRuns: 1, unpricedModels: ["failed"], unpricedTokens: 10 };
+    const { container } = render(<MoneyFigure micros={0} coverage={combineCoverage([pending, failed])} />);
+    expect(container.textContent).toContain("1 run on pending: price being looked up");
+    expect(container.textContent).toContain("1 run on failed: no price known");
   });
 });
 

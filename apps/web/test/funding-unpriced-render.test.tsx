@@ -172,7 +172,7 @@ describe.skipIf(!browser)("funding card with an unpriced provider, in a real bro
         const got = await p.evaluate(read);
         expect(got.unpricedText).toMatch(/28 runs, no price known for ollama-cloud\/kimi-k3\.1-pro: cost not counted/);
         expect(got.allText).not.toContain("Not used in the last 7 days");
-        expect(got.allText).toMatch(/in the last 7 days, but no cost recorded for them/);
+        expect(got.allText).toMatch(/in the last 7 days, but no cost counted for them/);
         expect(got.text).not.toMatch(/\$0\.00 of \$[0-9,.]+ left/);
         expect(got.unpricedInside).toBe(true);
         expect(got.overflow).toBeLessThanOrEqual(1);
