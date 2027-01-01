@@ -237,14 +237,18 @@ const calls = () => reached.filter((r) => /:(look|change)$/.test(r));
 describe("Codex takes no tool settings from the project folder", () => {
   it("a held Codex run keeps notes and skills out on fresh and reused copies, including after Allow", { timeout: 3 * RUN_MS }, async () => {
     const at = place();
-    put(path.join(at.cwd, ".agents", "skills", "example", "SKILL.md"), "---\nname: example\ndescription: repository-skill-sentinel\n---\nExample\n");
+    // Codex can list just the skill name and path, omitting its description.
+    const skill = "repository-skill-sentinel";
+    put(path.join(at.cwd, ".agents", "skills", skill, "SKILL.md"), `---\nname: ${skill}\ndescription: Test ${skill}\n---\nExample\n`);
     await run(at, "allow", undefined, undefined, { holdProjectInstructions: true });
     expect(modelRequests.length).toBeGreaterThan(0);
     expect(modelSaw).not.toContain(NOTES);
-    expect(modelSaw).not.toContain("repository-skill-sentinel");
+    expect(modelSaw).not.toContain(skill);
+    modelSaw = "";
+    modelRequests = [];
     const allowed = await run(at, "allow");
     expect(modelSaw).toContain(NOTES);
-    expect(modelSaw).toContain("repository-skill-sentinel");
+    expect(modelSaw).toContain(`${skill}/SKILL.md`);
     expect(allowed.started.acpSessionId).toBeTruthy();
     modelSaw = "";
     modelRequests = [];
@@ -252,7 +256,7 @@ describe("Codex takes no tool settings from the project folder", () => {
     expect(held.started.acpSessionId).not.toBe(allowed.started.acpSessionId);
     expect(modelRequests.length).toBeGreaterThan(0);
     expect(modelSaw).not.toContain(NOTES);
-    expect(modelSaw).not.toContain("repository-skill-sentinel");
+    expect(modelSaw).not.toContain(skill);
   });
 
   it("uses the attached servers, starts nothing the project names and still reads its notes", { timeout: RUN_MS }, async () => {
