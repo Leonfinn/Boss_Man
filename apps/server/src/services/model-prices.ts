@@ -516,7 +516,7 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
         rejectedCacheReadPerM: row.heldCacheReadPerM, rejectedCacheWritePerM: row.heldCacheWritePerM,
       }).where(current).returning({ model: modelPrices.model });
       if (!updated) return stale;
-      return { ok: true, message: `Kept the price in use for ${provider}/${key}; the held figure will not be held again while the provider still lists it.` };
+      return { ok: true, message: `Rejected the proposed rates for ${provider}/${key}.` };
     }
     const [updated] = await db.update(modelPrices).set({
       ...clearedHold,
@@ -662,7 +662,7 @@ export function heldPriceCard(companyId: string, h: PriceHeld): import("./alert-
   return {
     companyId,
     kind: "price_change_held",
-    question: `A new rate for ${h.key} needs your approval. ${current} Rates if approved (source: ${sourceLabel(h.sourceUrl)}): ${rates(h.proposed)} per million tokens. Check the source for the proposed rates. Then decide with the model_prices tool: action "apply" uses the new price from now on, action "keep" stays with the current price and does not ask again about this figure. Your choice applies to every company on this server. No action is needed from the owner. This closes by itself once you have decided, or if the published rate returns to the range Boss Man can apply automatically.`,
+    question: `A new rate for ${h.key} needs your approval. ${current} Rates if approved (source: ${sourceLabel(h.sourceUrl)}): ${rates(h.proposed)} per million tokens. Check the source for the proposed rates. In the model_prices tool, choose ‘apply’ to use the proposed rates or ‘keep’ to reject them. Boss Man closes this request after you decide. Your choice applies to every company on this server. No action is needed from the owner.`,
     from: "ceo",
     why: "Large changes need a check before they affect cost estimates.",
     dedupeKey: `price-held:${h.provider}:${h.key}`,

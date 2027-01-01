@@ -74,6 +74,7 @@ describe("a held price", () => {
     });
     expect(card.question).toContain("A new rate for ergo needs your approval. Current rates unavailable.");
     expect(card.question).not.toContain("Boss Man still uses the current rates");
+    expect(card.question).toContain("In the model_prices tool, choose ‘apply’ to use the proposed rates or ‘keep’ to reject them. Boss Man closes this request after you decide.");
     expect(card.question).toContain("$0.0000001 in / $3.30 out / $0.05 cache read / $0 cache write");
   });
 
@@ -128,7 +129,9 @@ describe("a held price", () => {
     await ctx.modelPrices.refreshAll();
     const listed = await call(ctx.ceo.id, { action: "list" });
     const [proposal] = JSON.parse(listed.content[0]!.text);
-    expect((await call(ctx.ceo.id, { action: "keep", priceProvider: "ollama", priceModel: "ergo", proposalId: proposal.proposalId })).isError).toBeFalsy();
+    const rejected = await call(ctx.ceo.id, { action: "keep", priceProvider: "ollama", priceModel: "ergo", proposalId: proposal.proposalId });
+    expect(rejected.isError).toBeFalsy();
+    expect(rejected.content[0]!.text).toBe("Rejected the proposed rates for ollama/ergo.");
     clock.at += 86_400_000;
     await ctx.modelPrices.refreshAll();
     expect((await ctx.db.select().from(modelPrices))[0]).toMatchObject({ inputPerM: 1.1, heldInputPerM: null, rejectedInputPerM: 5 });
