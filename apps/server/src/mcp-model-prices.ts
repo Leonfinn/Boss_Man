@@ -12,7 +12,7 @@ import { TOOL_AUDIENCE } from "./mcp-audience.js";
 import { fail, text, type Scope } from "./mcp-common.js";
 
 export const MODEL_PRICES_DESCRIPTION =
-  'For the CEO responsible for this server. Use action "list" to see held prices. Boss Man holds a price when any token rate, including cache reads and writes, rises to more than double its previous rate or falls below half. Check the provider’s published price. Use action "apply" to use the new price and cost earlier unpriced runs, or "keep" to continue using the current price. Your decision applies to every company on this server. Copy provider into priceProvider, model into priceModel, and proposalId from the list.';
+  'For the CEO responsible for this server. Use action "list" to see held prices. Boss Man waits for approval if any token rate is more than double the highest current rate of that type or less than half the lowest. This includes cache reads and writes. Check the source for the proposed rates. Use action "apply" to use the new price and cost earlier unpriced runs, or "keep" to continue using the current price. Your decision applies to every company on this server. Copy provider into priceProvider, model into priceModel, and proposalId from the list.';
 
 export function registerModelPrices(server: Pick<McpServer, "registerTool">, db: Db, prices: Pick<ModelPrices, "listHeld" | "decideHeld">, scope: Scope) {
   server.registerTool(

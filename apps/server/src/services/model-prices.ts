@@ -641,15 +641,18 @@ export function unreadPricesCard(companyId: string, u: PriceUnread): Record<stri
 
 /** The CEO's card for a held price (one per company, provider and model; a repeat folds into it). */
 export function heldPriceCard(companyId: string, h: PriceHeld): Record<string, unknown> {
-  const rates = (p: BillableRates) => `${priceText(p.input)} in / ${priceText(p.output)} out / ${priceText(p.cacheRead)} cache read / ${priceText(p.cacheWrite)} cache write`;
-  const was = h.previous ? rates(h.previous) : "no earlier figure";
+  const rateText = (rate: number) => rate > 0 && rate < 0.000001
+    ? `$${rate.toLocaleString("en-US", { maximumSignificantDigits: 6, useGrouping: false })}`
+    : priceText(rate);
+  const rates = (p: BillableRates) => `${rateText(p.input)} in / ${rateText(p.output)} out / ${rateText(p.cacheRead)} cache read / ${rateText(p.cacheWrite)} cache write`;
   const from = h.previousFrom === "built-in list" ? "Boss Man's built-in list" : h.previousFrom;
+  const current = h.previous ? `Current rates (${from}): ${rates(h.previous)} per million tokens.` : "Current rates unavailable.";
   return {
     companyId,
     kind: "price_change_held",
-    question: `${providerLabel(h.provider)}'s published price for ${h.key} is more than double, or less than half, the price Boss Man uses. In use (${from}): ${was} per million tokens. Now on ${sourceLabel(h.sourceUrl)}: ${rates(h.proposed)} per million tokens. Boss Man has not applied the new price, so runs are still costed at the one in use. Check the page, then decide with the model_prices tool: action "apply" uses the new price from now on, action "keep" stays with the current price and does not ask again about this figure. Your choice applies to every company on this server. No action is needed from the owner. This closes by itself once you have decided, or if the published price comes back to between half and double the one in use.`,
+    question: `A new rate for ${h.key} needs your approval. Boss Man still uses the current rates to estimate costs. ${current} Rates if approved (source: ${sourceLabel(h.sourceUrl)}): ${rates(h.proposed)} per million tokens. Check the source for the proposed rates. Then decide with the model_prices tool: action "apply" uses the new price from now on, action "keep" stays with the current price and does not ask again about this figure. Your choice applies to every company on this server. No action is needed from the owner. This closes by itself once you have decided, or if the published rate returns to the range Boss Man can apply automatically.`,
     from: "ceo",
-    why: "a price that jumped by more than 2x is more likely a misreading of the page than a real change, so the CEO checks it before it changes any cost figure",
+    why: "Large changes need a check before they affect cost estimates.",
     dedupeKey: `price-held:${h.provider}:${h.key}`,
     clearWhen: [{ kind: "priceHeldGone", provider: h.provider, model: h.key }],
     context: { type: "question" },

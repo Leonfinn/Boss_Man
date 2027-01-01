@@ -150,7 +150,7 @@ describe.skipIf(!browser)("funding card prices used, in a real browser (BOS-3485
         expect(got.text).toContain("$2.00");
         expect(got.text).toContain("ollama.com/pricing");
         expect(got.text).toContain("github.com/BerriAI/litellm (a public price list, not the provider's own page)");
-        expect(got.text).toContain("New price not used yet: $5.00 in / $3.30 out.");
+        expect(got.text).toContain("A new rate is waiting for CEO approval. Boss Man still uses the current rates.");
         expect(got.text).toContain("Price being looked up: ollama.com could not be reached (offline). Boss Man tries again by itself.");
         expect(got.text).toContain("No price known: ollama.com/pricing does not list gone-model");
         expect(got.lookingText).toMatch(/12 runs, price being looked up for brand-new-model: cost not counted yet/);

@@ -61,7 +61,7 @@ describe("checkUnpricedRun", () => {
     // BOS-3485: says what Boss Man tried and why it failed, and asks for nothing the product could do itself.
     expect(found!.question).toContain("Boss Man could not find a price");
     expect(found!.question).toContain("Reason: ollama.com could not be reached (offline)");
-    expect(found!.question).toContain("tried at least five times over about 7 hours");
+    expect(found!.question).toContain("Boss Man couldn’t read a price for this model after several tries. It checks again daily.");
     expect(found!.question).not.toMatch(/add a price for the model/);
   });
 

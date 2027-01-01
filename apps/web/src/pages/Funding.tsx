@@ -191,7 +191,7 @@ function PricesUsed({ s }: { s: FundingStatus }) {
                       <span className="mono">{m.model}</span>
                       {m.held && (
                         <div className="muted" style={{ fontSize: 12 }}>
-                          New price not used yet: {perMillion(m.held.input)} in / {perMillion(m.held.output)} out. It is more than double, or less than half, the price shown here, so the CEO checks it first.
+                          A new rate is waiting for CEO approval. Boss Man still uses the current rates.
                         </div>
                       )}
                       {!noPrice && m.lastError && (
