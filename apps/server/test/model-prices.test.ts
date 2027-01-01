@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { companies, costEvents, fundingSources, modelPrices, runs } from "../src/db/schema.js";
-import { checkEndedRun, checkUnpricedRun, coverageFromRows, NO_LIST_PRICE_CHECK, repriceRunsOnSourceChange, repriceUnpricedRuns, unpricedGoneReason } from "../src/services/cost-check.js";
+import { checkEndedRun, checkUnpricedRun, coverageFromRows, NO_LIST_PRICE_CHECK, repriceRunsOnSourceChange, repriceUnpricedRuns, unpricedFindingsFor, unpricedGoneReason, unpricedModelKey } from "../src/services/cost-check.js";
 import { fetchedPriceFor } from "../src/services/model-price-read.js";
 import { FAILED_RETRY_MS, MAX_ATTEMPTS, modelPricesService, PRICE_REFRESH_KEY, RETRY_DELAYS_MS, type PriceFailure, type PriceHeld, type PriceUnread } from "../src/services/model-prices.js";
 import { PriceSourceError } from "../src/services/price-sources.js";
@@ -266,6 +266,32 @@ describe("when every lookup fails", () => {
     await restarted.tick();
     await restarted.tick();
     expect(failures).toEqual([{ provider: "ollama", key: "ergo", reason: "offline" }]);
+    expect((await rowFor("ergo"))!.failureToldAt).not.toBeNull();
+  });
+
+  it("retries a partial two-company delivery on the next tick without a new run", async () => {
+    const [other] = await db.insert(companies).values({ name: "Other" }).returning();
+    await unpricedRun("ollama-cloud/ergo");
+    const second = await unpricedRun("ollama-cloud/ergo");
+    await db.update(runs).set({ companyId: other!.id }).where(eq(runs.id, second));
+    await db.insert(modelPrices).values({ provider: "ollama", model: "ergo", status: "failed", lastCheckedAt: new Date(clock), lastError: "offline", nextTryAt: new Date(clock + FAILED_RETRY_MS) });
+    const cards = new Set<string>();
+    let unreachable = true;
+    reach = false;
+    const onFailed = async (failure: PriceFailure) => {
+      const affected = await unpricedFindingsFor(db, failure, failure.reason);
+      for (const finding of affected) {
+        if (finding.companyId === other!.id && unreachable) continue;
+        cards.add(unpricedModelKey(finding.fundingSourceId, finding.model, finding.companyId));
+      }
+      if (unreachable) throw new Error("the second delivery failed");
+    };
+    await modelPricesService(db, { fetchPage, now: () => new Date(clock), onFailed }).tick();
+    expect(cards.size).toBe(1);
+    expect((await rowFor("ergo"))!.failureToldAt).toBeNull();
+    unreachable = false;
+    await modelPricesService(db, { fetchPage, now: () => new Date(clock), onFailed }).tick();
+    expect(cards.size).toBe(2);
     expect((await rowFor("ergo"))!.failureToldAt).not.toBeNull();
   });
 

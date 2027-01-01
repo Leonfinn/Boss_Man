@@ -138,7 +138,8 @@ describe("a run on a model the built-in list lacks, when the provider's page can
     }
     expect((await price()).status).toBe("failed");
     const cards = async () => (await c.db.select().from(decisions)).filter((d) => d.dedupeKey?.endsWith(`:${source!.id}:${model}`));
-    expect((await cards()).map((card) => card.companyId).sort()).toEqual([c.company.id, other.id].sort());
+    const raised = await cards();
+    expect(raised.map((card) => card.companyId).sort()).toEqual([c.company.id, other.id].sort());
     c.site.page = page;
     c.clock.at = (await price()).nextTryAt!.getTime();
     for (let day = 0; day < 7; day++, c.clock.at += 86_400_000) {
@@ -148,8 +149,9 @@ describe("a run on a model the built-in list lacks, when the provider's page can
       expect(costs.map((cost) => cost.costMicros).sort((a, b) => a - b)).toEqual([48_000, 1_000_000]);
     }
     await c.req("POST", "/api/sweep");
-    expect(await cards()).toHaveLength(2);
-    expect((await cards()).every((card) => card.status !== "open")).toBe(true);
+    const after = await c.db.select().from(decisions).where(inArray(decisions.id, raised.map((card) => card.id)));
+    expect(after).toHaveLength(2);
+    expect(after.every((card) => card.status !== "open")).toBe(true);
   });
 
   it("costs the run with the price read before its cost is saved, stores the source, raises no card, and costs the earlier runs", async () => {
