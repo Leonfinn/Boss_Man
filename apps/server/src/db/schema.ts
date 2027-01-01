@@ -1214,6 +1214,8 @@ export const modelPrices = pgTable(
     /** A held price the CEO chose not to apply: the same figure is not held again by the next daily read. */
     rejectedInputPerM: doublePrecision("rejected_input_per_m"),
     rejectedOutputPerM: doublePrecision("rejected_output_per_m"),
+    rejectedCacheReadPerM: doublePrecision("rejected_cache_read_per_m"),
+    rejectedCacheWritePerM: doublePrecision("rejected_cache_write_per_m"),
     attempts: integer("attempts").notNull().default(0),
     nextTryAt: timestamp("next_try_at", { withTimezone: true }),
     failureToldAt: timestamp("failure_told_at", { withTimezone: true }),

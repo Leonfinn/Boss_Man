@@ -8,8 +8,8 @@ import { openPglite } from "../src/db/client.js";
 import { companies, costEvents, fundingSources, modelPrices, runs } from "../src/db/schema.js";
 import { checkEndedRun, checkUnpricedRun, coverageFromRows, NO_LIST_PRICE_CHECK, repriceRunsOnSourceChange, repriceUnpricedRuns, unpricedFindingsFor, unpricedGoneReason, unpricedModelKey } from "../src/services/cost-check.js";
 import { fetchedPriceFor } from "../src/services/model-price-read.js";
-import { FAILED_RETRY_MS, MAX_ATTEMPTS, modelPricesService, PRICE_REFRESH_KEY, RETRY_DELAYS_MS, type PriceFailure, type PriceHeld, type PriceUnread } from "../src/services/model-prices.js";
-import { PriceSourceError } from "../src/services/price-sources.js";
+import { FAILED_RETRY_MS, MAX_ATTEMPTS, modelPricesService, movedBeyondFactor, PRICE_REFRESH_KEY, RETRY_DELAYS_MS, type PriceFailure, type PriceHeld, type PriceUnread } from "../src/services/model-prices.js";
+import { PriceSourceError, sourcesFor } from "../src/services/price-sources.js";
 
 const fixture = (name: string) => readFileSync(new URL(`./fixtures/price-sources/${name}`, import.meta.url), "utf8");
 
@@ -105,7 +105,7 @@ describe("a run still unpriced after its model's price was applied", () => {
     const missing = Array.from({ length: 200 }, (_, i) => `a-missing-${i}`);
     await db.insert(modelPrices).values(missing.map((model) => ({ provider: "ollama", model, status: "pending" })));
     await db.insert(runs).values(missing.map((model) => ({ companyId, model, fundingSourceId: ollamaSource, startedAt: new Date(clock), endedAt: new Date(clock), inputTokens: 1, costCheck: NO_LIST_PRICE_CHECK })));
-    expect(await svc.sweepUnpriced()).toBe(0);
+    for (let batch = 0; batch < 11; batch++) expect(await svc.sweepUnpriced()).toBe(0);
     expect(await costRows(late)).toHaveLength(1);
   });
 
@@ -322,17 +322,23 @@ describe("when every lookup fails", () => {
   });
 
   it("is picked up for a model that already has unpriced runs but no price row (runs from before this existed)", async () => {
-    const run = await unpricedRun("ollama-cloud/ergo");
+    const run = await unpricedRun("ollama-cloud/ergo", ollamaSource, new Date(clock - 45 * 86_400_000));
     const svc = service();
     expect(await svc.sweepUnpriced()).toBe(1);
-    expect(await costRows(run)).toHaveLength(1);
-    expect(await svc.sweepUnpriced()).toBe(0);
+    expect(await service().sweepUnpriced()).toBe(0);
+    expect((await costRows(run)).map((row) => row.costMicros)).toEqual([1_430_000]);
   });
 });
 
 describe("a price that moves by more than 2x", () => {
+  it("checks cache write changes against both explicit and implicit rates", () => {
+    const base = { input: { lo: 2, hi: 2 }, output: { lo: 10, hi: 10 } };
+    expect(movedBeyondFactor(base, { input: 2, output: 10, cacheWrite: 5 })).toBe(false);
+    expect(movedBeyondFactor(base, { input: 2, output: 10, cacheWrite: 6 })).toBe(true);
+    expect(movedBeyondFactor({ ...base, cacheWrite: { lo: 6, hi: 6 } }, { input: 2, output: 10 })).toBe(true);
+  });
   async function priceInUse(input: number, output: number) {
-    await db.insert(modelPrices).values({ provider: "ollama", model: "kimi-k3.1-pro", status: "applied", inputPerM: input, outputPerM: output, sourceUrl: "https://ollama.com/pricing", sourceKind: "own page", fetchedAt: new Date(clock - 86_400_000), lastCheckedAt: new Date(clock - 86_400_000) });
+    await db.insert(modelPrices).values({ provider: "ollama", model: "kimi-k3.1-pro", status: "applied", inputPerM: input, outputPerM: output, cacheReadPerM: 0.2, sourceUrl: "https://ollama.com/pricing", sourceKind: "own page", fetchedAt: new Date(clock - 86_400_000), lastCheckedAt: new Date(clock - 86_400_000) });
   }
 
   it("is held for the CEO, not applied; the old price keeps costing runs and the same figure raises nothing the next day", async () => {
@@ -341,7 +347,7 @@ describe("a price that moves by more than 2x", () => {
     await svc.refreshAll();
     let row = (await rowFor("kimi-k3.1-pro"))!;
     expect(row).toMatchObject({ status: "applied", inputPerM: 0.8, heldInputPerM: 2, heldOutputPerM: 10, heldSourceUrl: "https://ollama.com/pricing" });
-    expect(held).toEqual([expect.objectContaining({ provider: "ollama", key: "kimi-k3.1-pro", previous: { input: 0.8, output: 10 }, previousFrom: "last read price", proposed: { input: 2, output: 10 } })]);
+    expect(held).toEqual([expect.objectContaining({ provider: "ollama", key: "kimi-k3.1-pro", previous: { input: 0.8, output: 10, cacheRead: 0.2, cacheWrite: 0 }, previousFrom: "last read price", proposed: { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 0 } })]);
     expect(await fetchedPriceFor(db, "ollama", "kimi-k3.1-pro")).toMatchObject({ input: { lo: 0.8 } });
     // Seven daily reads of the same page: still one held card.
     for (let day = 0; day < 7; day++) {
@@ -359,6 +365,28 @@ describe("a price that moves by more than 2x", () => {
     await service().refreshAll();
     expect(await rowFor("kimi-k3.1-pro")).toMatchObject({ inputPerM: 2, outputPerM: 10, heldInputPerM: null });
     expect(held).toHaveLength(0);
+  });
+
+  it("holds a cache-only rise, remembers Keep, and holds a different cache-only fall", async () => {
+    await priceInUse(2, 10);
+    const svc = service();
+    const originalPage = page;
+    const withCacheRate = (rate: string) => originalPage.replace("kimi-k3.1-pro</a></td><td>$2.00</td><td>$0.20", `kimi-k3.1-pro</a></td><td>$2.00</td><td>${rate}`);
+    page = withCacheRate("$2.00");
+    await svc.refreshAll();
+    const first = (await rowFor("kimi-k3.1-pro"))!;
+    expect(first).toMatchObject({ cacheReadPerM: 0.2, heldCacheReadPerM: 2 });
+    expect((await svc.decideHeld("ollama", first.model, "keep", first.heldProposalId!)).ok).toBe(true);
+    await svc.refreshAll();
+    expect(await rowFor(first.model)).toMatchObject({ cacheReadPerM: 0.2, heldProposalId: null });
+    clock += 86_400_000;
+    page = withCacheRate("$0.02");
+    await svc.refreshAll();
+    const second = (await rowFor(first.model))!;
+    expect(second).toMatchObject({ cacheReadPerM: 0.2, heldCacheReadPerM: 0.02 });
+    expect(second.heldProposalId).not.toBe(first.heldProposalId);
+    expect((await svc.decideHeld("ollama", first.model, "apply", second.heldProposalId!)).ok).toBe(true);
+    expect(await rowFor(first.model)).toMatchObject({ cacheReadPerM: 0.02, heldProposalId: null });
   });
 
   it("applies the held price when the CEO says so, and remembers a refusal so it is not held again", async () => {
@@ -488,11 +516,13 @@ describe("the daily read", () => {
   });
 
   it("says each source's own reason when a price is not found at the daily read", async () => {
+    const fetchedAt = new Date(clock);
     await db.insert(modelPrices).values([
       { provider: "ollama", model: "gone-model", status: "applied", inputPerM: 1, outputPerM: 2, fetchedAt: new Date(clock) },
       { provider: "anthropic", model: "opus-5-5", status: "applied", inputPerM: 1, outputPerM: 2, fetchedAt: new Date(clock) },
     ]);
     const other = JSON.stringify(Object.fromEntries(["a", "b", "c", "d"].map((m) => [`claude-other-${m}`, { litellm_provider: "anthropic", input_cost_per_token: 0.000001, output_cost_per_token: 0.000002 }])));
+    clock += 86_400_000;
     await service({
       fetchPage: async (url) => {
         if (url === "https://ollama.com/pricing") return page;
@@ -501,6 +531,10 @@ describe("the daily read", () => {
       },
     }).refreshAll();
     expect((await rowFor("gone-model"))!.lastError).toBe("ollama.com/pricing does not list gone-model");
+    expect(await rowFor("gone-model")).toMatchObject({ lastCheckedAt: new Date(clock), fetchedAt, inputPerM: 1 });
+    clock += 86_400_000;
+    await service({ fetchPage: async () => { throw new Error("unreachable"); } }).refreshAll(new Set(["ollama"]));
+    expect(await rowFor("gone-model")).toMatchObject({ lastCheckedAt: new Date(clock), fetchedAt, inputPerM: 1, lastError: "unreachable" });
     const [anthropic] = await db.select().from(modelPrices).where(eq(modelPrices.provider, "anthropic"));
     expect(anthropic!.lastError).toBe("platform.claude.com did not answer within 10 seconds; github.com/BerriAI/litellm does not list opus-5-5");
   });
@@ -534,6 +568,38 @@ describe("the daily read", () => {
     await service().refreshAll();
     expect(await rowFor("kimi-k3.1-pro")).toMatchObject({ status: "applied", inputPerM: 2, outputPerM: 10, sourceUrl: "https://ollama.com/pricing" });
   });
+});
+
+it("costs an explicitly regional Bedrock foundation model and leaves an inference profile unpriced", async () => {
+  const region = "us-east-1";
+  const model = `arn:aws:bedrock:${region}::foundation-model/amazon.nova-micro-v1:0`;
+  const profile = `arn:aws:bedrock:${region}:123456789012:inference-profile/us.amazon.nova-micro-v1:0`;
+  const [source] = await db.insert(fundingSources).values({ name: "Bedrock", kind: "api_payg", provider: "bedrock" }).returning();
+  const regionalRun = await unpricedRun(model, source!.id);
+  const contractRun = await unpricedRun(profile, source!.id, new Date(clock - 120 * 86_400_000));
+  const attrs = { regionCode: region, servicecode: "AmazonBedrock", model: "Nova Micro", feature: "On-demand Inference" };
+  const product = (name: string, inferenceType: string) => ({ attributes: { ...attrs, inferenceType, usagetype: `USE1-NovaMicro-${name}` } });
+  const term = (usd: string) => ({ term: { priceDimensions: { rate: { unit: "1K tokens", beginRange: "0", endRange: "Inf", pricePerUnit: { USD: usd } } } } });
+  const url = "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/us-east-1/index.json";
+  expect(sourcesFor("bedrock", model)[0]?.url).toBe(url);
+  const svc = service({ fetchPage: async (requested) => {
+    expect(requested).toBe(url);
+    return JSON.stringify({
+      products: {
+        in: product("input-tokens", "Input tokens"), out: product("output-tokens", "Output tokens"),
+        read: product("cache-read-input-token-count", "Prompt cache read input tokens"),
+        write: product("cache-write-input-token-count", "Prompt cache write input tokens"),
+        cross: product("input-tokens-cross-region", "Input tokens"),
+      },
+      terms: { OnDemand: { in: term("0.000035"), out: term("0.00014"), read: term("0.00000875"), write: term("0"), cross: term("0.001") } },
+    });
+  } });
+  await svc.sweepUnpriced();
+  expect((await costRows(regionalRun)).map((row) => row.costMicros)).toEqual([49_000]);
+  expect(await costRows(contractRun)).toEqual([]);
+  expect(failures).toContainEqual(expect.objectContaining({ provider: "bedrock", key: profile }));
+  expect(await unpricedFindingsFor(db, { provider: "bedrock", key: profile }, "no regional rate")).toHaveLength(1);
+  expect(await svc.view("bedrock")).toMatchObject({ prices: expect.arrayContaining([expect.objectContaining({ model, input: expect.closeTo(0.035, 6), output: expect.closeTo(0.14, 6) })]) });
 });
 
 describe("the cost check uses the fetched price", () => {

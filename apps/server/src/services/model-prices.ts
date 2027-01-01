@@ -11,7 +11,7 @@
 // Everything lives in the database (the retry time, the time of the last daily read), so a restart loses nothing.
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, notExists, sql } from "drizzle-orm";
-import { builtInReadOn, DOLLAR_KINDS, hasListPrice, isInfiniteModel, listPriceFor, ollamaPriceFor, priceKey, priceProviderOf, priceText, providerLabel, type ListPrice } from "@boss-man/shared";
+import { builtInReadOn, DOLLAR_KINDS, fetchedListPrice, hasListPrice, isInfiniteModel, listPriceFor, ollamaPriceFor, priceKey, priceProviderOf, priceText, providerLabel, type FetchedPriceRow, type ListPrice } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { costEvents, fundingSources, modelPrices, runs, settings } from "../db/schema.js";
 import { NO_LIST_PRICE_CHECK, repriceUnpricedRuns } from "./cost-check.js";
@@ -40,13 +40,14 @@ export { PRICE_REFRESH_KEY };
 
 export type LookupState = "applied" | "pending" | "failed" | "held" | "none";
 export type PriceFailure = { provider: string; key: string; reason: string };
+type BillableRates = { input: number; output: number; cacheRead: number; cacheWrite: number };
 export type PriceHeld = {
   provider: string;
   key: string;
   /** The price in use (or the built-in list's, for a model never read before) and where it came from. */
-  previous: { input: number; output: number } | null;
+  previous: BillableRates | null;
   previousFrom: "last read price" | "built-in list";
-  proposed: { input: number; output: number };
+  proposed: BillableRates;
   sourceUrl: string;
 };
 export type PriceUnread = { provider: string; reason: string; since: Date };
@@ -68,18 +69,33 @@ const same = (a: { input: number; output: number }, b: { input: number | null; o
 
 /** What Boss Man's built-in list says for this provider and price key, or null. The baseline for a model's first read. */
 export function builtInPrice(provider: string, key: string): ListPrice | null {
+  if (provider === "bedrock") return null;
   return (provider === "ollama" ? ollamaPriceFor("ollama", key) : null) ?? listPriceFor(key);
 }
 
 const sideMoved = (base: { lo: number; hi: number }, next: number) => next > base.hi * HOLD_FACTOR || next < base.lo / HOLD_FACTOR;
-/** Whether a price is more than 2x above or below the baseline on either side. */
-export const movedBeyondFactor = (base: ListPrice, next: { input: number; output: number }): boolean => sideMoved(base.input, next.input) || sideMoved(base.output, next.output);
+const effectiveRates = (price: ListPrice, side: "lo" | "hi"): BillableRates => ({
+  input: price.input[side],
+  output: price.output[side],
+  cacheRead: price.cacheRead?.[side] ?? price.input[side] * 0.1,
+  cacheWrite: price.cacheWrite?.[side] ?? (price.cacheRead ? 0 : price.input[side] * 1.25),
+});
+
+/** Compare all rates used by standardCostMicros, including its implicit cache rates. */
+export function movedBeyondFactor(base: ListPrice, next: { input: number; output: number; cacheRead?: number | null; cacheWrite?: number | null }): boolean {
+  const low = effectiveRates(base, "lo");
+  const high = effectiveRates(base, "hi");
+  const proposed = effectiveRates(fetchedListPrice({ ...next, cacheRead: next.cacheRead ?? null, cacheWrite: next.cacheWrite ?? null })!, "hi");
+  return (Object.keys(proposed) as Array<keyof BillableRates>).some((rate) => sideMoved({ lo: low[rate], hi: high[rate] }, proposed[rate]));
+}
 
 const notListed = (source: PriceSource, key: string) => `${sourceLabel(source.url)} does not list ${key}`;
 
-const CONTRACT_PRICED: readonly string[] = ["bedrock", "foundry", "gateway"];
+const CONTRACT_PRICED: readonly string[] = ["foundry", "gateway"];
 const noPriceList = (provider: string) =>
-  CONTRACT_PRICED.includes(provider)
+  provider === "bedrock"
+    ? "Boss Man could not match this Bedrock model to a regional on-demand price"
+    : CONTRACT_PRICED.includes(provider)
     ? `${providerLabel(provider)}'s prices depend on your contract, so there is no price list Boss Man can read`
     : `there is no price list Boss Man can read for ${providerLabel(provider)}`;
 
@@ -92,6 +108,8 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
   const pages = new Map<string, { at: number; read: Promise<SourcePrice[]> }>();
   // shortcut: see above.
   const inflight = new Map<string, Promise<{ state: LookupState; reason?: string }>>();
+  // Each pass advances past pending, failed and unpriceable keys. Restarting the scan is safe.
+  let sweepCursor: { provider: string; model: string } | undefined;
 
   const readCatalogue = (source: PriceSource): Promise<SourcePrice[]> => {
     const cacheKey = `${source.provider}|${source.url}`;
@@ -132,12 +150,15 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
   /** Stores a price that was read, or holds it for the CEO when it moved by more than 2x. Returns what happened. */
   async function applyPrice(provider: string, key: string, p: SourcePrice, source: PriceSource, existing: Row | null): Promise<"applied" | "held" | "unchanged"> {
     const t = now();
-    const inUse = existing && existing.inputPerM !== null && existing.outputPerM !== null ? { input: existing.inputPerM, output: existing.outputPerM } : null;
-    const base: ListPrice | null = inUse ? { input: { lo: inUse.input, hi: inUse.input }, output: { lo: inUse.output, hi: inUse.output } } : builtInPrice(provider, key);
-    const proposed = { input: p.input, output: p.output };
+    const inUse: FetchedPriceRow | null = existing && existing.inputPerM !== null && existing.outputPerM !== null ? {
+      input: existing.inputPerM, output: existing.outputPerM, cacheRead: existing.cacheReadPerM, cacheWrite: existing.cacheWritePerM,
+    } : null;
+    const base = fetchedListPrice(inUse) ?? builtInPrice(provider, key);
+    const proposed = p;
     if (base && movedBeyondFactor(base, proposed)) {
       // The CEO already said no to exactly this figure: it is not held again every day.
-      if (existing?.rejectedInputPerM != null && existing.rejectedOutputPerM != null && same(proposed, { input: existing.rejectedInputPerM, output: existing.rejectedOutputPerM })) {
+      if (existing?.rejectedInputPerM === p.input && existing.rejectedOutputPerM === p.output &&
+        existing.rejectedCacheReadPerM === p.cacheRead && existing.rejectedCacheWritePerM === p.cacheWrite) {
         await write(provider, key, { ...clearedHold, lastCheckedAt: t, lastError: null });
         return "unchanged";
       }
@@ -165,8 +186,8 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
       }
       // Once the CEO has been told of this figure the later reads raise nothing, even after the card is closed.
       if (alreadyHeld && existing?.heldToldAt) return "held";
-      const previous = inUse ?? { input: base.input.hi, output: base.output.hi };
-      const told = await tell(`price held card for ${provider}/${key}`, () => deps.onHeld?.({ provider, key, previous, previousFrom: inUse ? "last read price" : "built-in list", proposed, sourceUrl: source.url }));
+      const previous = effectiveRates(base, "hi");
+      const told = await tell(`price held card for ${provider}/${key}`, () => deps.onHeld?.({ provider, key, previous, previousFrom: inUse ? "last read price" : "built-in list", proposed: effectiveRates(fetchedListPrice(p)!, "hi"), sourceUrl: source.url }));
       if (told) await db.update(modelPrices).set({ heldToldAt: now() }).where(eq(modelPrices.heldProposalId, proposalId));
       return "held";
     }
@@ -184,6 +205,8 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
       ...clearedHold,
       rejectedInputPerM: null,
       rejectedOutputPerM: null,
+      rejectedCacheReadPerM: null,
+      rejectedCacheWritePerM: null,
       attempts: 0,
       nextTryAt: null,
       failureToldAt: null,
@@ -251,7 +274,7 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
     if (existing && existing.inputPerM !== null) return { state: "applied" };
     if (existing?.status === "held" && !force) return { state: "held" };
     if (existing && !force && existing.nextTryAt && existing.nextTryAt.getTime() > now().getTime()) return { state: existing.status as LookupState, reason: existing.lastError ?? undefined };
-    const sources = sourcesFor(provider);
+    const sources = sourcesFor(provider, key);
     if (sources.length === 0) {
       return fail(provider, key, existing, noPriceList(provider), true);
     }
@@ -324,18 +347,19 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
       .where(and(
         eq(runs.costCheck, NO_LIST_PRICE_CHECK),
         inArray(fundingSources.kind, [...DOLLAR_KINDS] as Array<(typeof fundingSources.kind.enumValues)[number]>),
-        gte(runs.startedAt, new Date(now().getTime() - 30 * 86_400_000)),
+        isNotNull(runs.model),
+        sweepCursor ? sql`(${fundingSources.provider}, ${runs.model}) > (${sweepCursor.provider}, ${sweepCursor.model})` : undefined,
         // Only runs a re-cost could settle: ones that used tokens and have no cost recorded.
         sql`coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0) + coalesce(${runs.cachedReadTokens}, 0) + coalesce(${runs.cachedWriteTokens}, 0) > 0`,
         notExists(db.select({ one: sql`1` }).from(costEvents).where(eq(costEvents.runId, runs.id))),
       ))
-      .orderBy(fundingSources.provider, runs.model);
+      .orderBy(fundingSources.provider, runs.model)
+      .limit(limit);
+    const last = rows.at(-1);
+    sweepCursor = rows.length === limit && last?.model ? { provider: last.provider, model: last.model } : undefined;
     if (rows.length === 0) return 0;
-    const prices = await db.select({ provider: modelPrices.provider, model: modelPrices.model, input: modelPrices.inputPerM, output: modelPrices.outputPerM }).from(modelPrices);
-    const known = new Map(prices.map((row) => [JSON.stringify([row.provider, row.model]), row]));
     const visited = new Set<string>();
     let started = 0;
-    let recovered = 0;
     for (const r of rows) {
       if (!r.model || isInfiniteModel(r.model)) continue;
       const provider = priceProviderOf(r.provider, r.model);
@@ -344,16 +368,14 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
       const identity = JSON.stringify([provider, key]);
       if (visited.has(identity)) continue;
       visited.add(identity);
-      const row = known.get(identity);
+      const row = await rowOf(provider, key);
       if (row) {
         // A run saved after the price was applied, so the re-cost made then did not see it.
-        if (row.input !== null && row.output !== null && recovered < limit) {
+        if (row.inputPerM !== null && row.outputPerM !== null) {
           await recost(provider, key);
-          recovered++;
         }
         continue;
       }
-      if (started >= limit) continue;
       started++;
       await ensure(r.provider, r.model).catch((err: unknown) => log(`price lookup for ${r.model} failed: ${err instanceof Error ? err.message : String(err)}`));
     }
@@ -368,11 +390,14 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
    */
   async function refreshAll(only?: Set<string>): Promise<{ providers: number; read: number; failed: Map<string, string> }> {
     const t = now();
-    const wanted = new Map<string, Set<string>>();
+    const wanted = new Map<string, { provider: string; sources: PriceSource[]; keys: Set<string> }>();
     const want = (provider: string | null, key: string) => {
-      if (!provider || sourcesFor(provider).length === 0 || (only && !only.has(provider))) return;
-      if (!wanted.has(provider)) wanted.set(provider, new Set());
-      wanted.get(provider)!.add(key);
+      if (!provider || (only && !only.has(provider))) return;
+      const sources = sourcesFor(provider, key);
+      if (!sources.length) return;
+      const group = JSON.stringify([provider, ...sources.map((source) => source.url)]);
+      if (!wanted.has(group)) wanted.set(group, { provider, sources, keys: new Set() });
+      wanted.get(group)!.keys.add(key);
     };
     for (const r of await db.select({ provider: modelPrices.provider, model: modelPrices.model }).from(modelPrices).where(inArray(modelPrices.status, ["applied", "held"]))) want(r.provider, r.model);
     const used = await db
@@ -389,12 +414,12 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
     let read = 0;
     // not state: a local of this one call
     const failed = new Map<string, string>();
-    for (const [provider, keys] of wanted) {
+    for (const { provider, sources, keys } of wanted.values()) {
       let left = new Set(keys);
       // Each source tried, with why it could not be read (none when it was read).
       const tried: Array<{ source: PriceSource; error?: string }> = [];
       let reached = false;
-      for (const source of sourcesFor(provider)) {
+      for (const source of sources) {
         if (left.size === 0) break;
         let catalogue: SourcePrice[];
         try {
@@ -421,7 +446,7 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
         const reason = tried.map((s) => s.error).join("; ").slice(0, 300);
         failed.set(provider, reason);
         log(`model prices (BOS-3485): the daily read of ${providerLabel(provider)} prices failed: ${reason}`);
-        await db.update(modelPrices).set({ lastError: reason }).where(and(eq(modelPrices.provider, provider), inArray(modelPrices.model, [...keys]), inArray(modelPrices.status, ["applied", "held"])));
+        await db.update(modelPrices).set({ lastError: reason, lastCheckedAt: t }).where(and(eq(modelPrices.provider, provider), inArray(modelPrices.model, [...keys]), inArray(modelPrices.status, ["applied", "held"])));
         continue;
       }
       // Models a source no longer lists keep their price; a model with no row and no built-in price is a failed lookup.
@@ -429,13 +454,13 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
         const existing = await rowOf(provider, key);
         const reason = tried.map((s) => s.error ?? notListed(s.source, key)).join("; ");
         if (existing) {
-          await db.update(modelPrices).set({ lastError: reason.slice(0, 300) }).where(eq(modelPrices.id, existing.id));
+          await db.update(modelPrices).set({ lastError: reason.slice(0, 300), lastCheckedAt: t }).where(eq(modelPrices.id, existing.id));
         } else if (!builtInPrice(provider, key)) {
           await fail(provider, key, null, reason);
         }
       }
     }
-    return { providers: wanted.size, read, failed };
+    return { providers: new Set([...wanted.values()].map(({ provider }) => provider)).size, read, failed };
   }
 
   /**
@@ -479,7 +504,11 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
     if (row.heldProposalId !== proposalId) return stale;
     const current = and(eq(modelPrices.provider, provider), eq(modelPrices.model, key), eq(modelPrices.heldProposalId, row.heldProposalId));
     if (decision === "keep") {
-      const [updated] = await db.update(modelPrices).set({ ...clearedHold, rejectedInputPerM: row.heldInputPerM, rejectedOutputPerM: row.heldOutputPerM }).where(current).returning({ model: modelPrices.model });
+      const [updated] = await db.update(modelPrices).set({
+        ...clearedHold,
+        rejectedInputPerM: row.heldInputPerM, rejectedOutputPerM: row.heldOutputPerM,
+        rejectedCacheReadPerM: row.heldCacheReadPerM, rejectedCacheWritePerM: row.heldCacheWritePerM,
+      }).where(current).returning({ model: modelPrices.model });
       if (!updated) return stale;
       return { ok: true, message: `Kept the price in use for ${provider}/${key}; the held figure will not be held again while the provider still lists it.` };
     }
@@ -491,9 +520,12 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
       cacheReadPerM: row.heldCacheReadPerM,
       cacheWritePerM: row.heldCacheWritePerM,
       sourceUrl: row.heldSourceUrl ?? row.sourceUrl,
-      fetchedAt: now(),
+      sourceKind: sourcesFor(provider, key).find((source) => source.url === row.heldSourceUrl)?.kind ?? row.sourceKind,
+      fetchedAt: row.heldAt ?? now(),
       rejectedInputPerM: null,
       rejectedOutputPerM: null,
+      rejectedCacheReadPerM: null,
+      rejectedCacheWritePerM: null,
     }).where(current).returning({ model: modelPrices.model });
     if (!updated) return stale;
     await recost(provider, key);
@@ -534,7 +566,8 @@ export type ModelPriceView = {
   fetchedAt: string | null;
   lastCheckedAt: string | null;
   /** A newer price that moved by more than 2x and was not applied. */
-  held: { input: number; output: number; source: string | null; at: string | null } | null;
+  cacheWrite: number | null;
+  held: (BillableRates & { source: string | null; at: string | null }) | null;
   lastError: string | null;
   nextTryAt: string | null;
 };
@@ -545,6 +578,12 @@ const iso = (d: Date | null) => (d ? d.toISOString() : null);
 export function priceView(r: Row): ModelPriceView {
   // A model never read whose first figure is held is costed from the built-in list meanwhile: that is the price in use.
   const builtIn = r.status === "held" && r.inputPerM === null ? builtInPrice(r.provider, r.model) : null;
+  const active = builtIn ?? (r.inputPerM !== null && r.outputPerM !== null
+    ? fetchedListPrice({ input: r.inputPerM, output: r.outputPerM, cacheRead: r.cacheReadPerM, cacheWrite: r.cacheWritePerM })
+    : null);
+  const held = r.heldInputPerM !== null && r.heldOutputPerM !== null
+    ? fetchedListPrice({ input: r.heldInputPerM, output: r.heldOutputPerM, cacheRead: r.heldCacheReadPerM, cacheWrite: r.heldCacheWritePerM })
+    : null;
   return {
     provider: r.provider,
     providerName: providerLabel(r.provider),
@@ -553,12 +592,13 @@ export function priceView(r: Row): ModelPriceView {
     input: builtIn ? builtIn.input.hi : r.inputPerM,
     output: builtIn ? builtIn.output.hi : r.outputPerM,
     // Without a cache-read price of its own a run is charged a tenth of input (standardCostMicros).
-    cacheRead: builtIn ? (builtIn.cacheRead?.hi ?? builtIn.input.hi * 0.1) : r.cacheReadPerM,
+    cacheRead: active ? effectiveRates(active, "hi").cacheRead : null,
+    cacheWrite: active ? effectiveRates(active, "hi").cacheWrite : null,
     source: builtIn ? `Boss Man's built-in list, prices as of ${builtInReadOn(r.provider)}` : r.sourceUrl ? sourceLabel(r.sourceUrl) : null,
     sourceKind: builtIn ? "built-in list" : r.sourceKind,
     fetchedAt: iso(r.fetchedAt),
     lastCheckedAt: iso(r.lastCheckedAt),
-    held: r.heldInputPerM !== null && r.heldOutputPerM !== null ? { input: r.heldInputPerM, output: r.heldOutputPerM, source: r.heldSourceUrl ? sourceLabel(r.heldSourceUrl) : null, at: iso(r.heldAt) } : null,
+    held: held ? { ...effectiveRates(held, "hi"), source: r.heldSourceUrl ? sourceLabel(r.heldSourceUrl) : null, at: iso(r.heldAt) } : null,
     lastError: r.lastError,
     nextTryAt: iso(r.nextTryAt),
   };
@@ -601,12 +641,13 @@ export function unreadPricesCard(companyId: string, u: PriceUnread): Record<stri
 
 /** The CEO's card for a held price (one per company, provider and model; a repeat folds into it). */
 export function heldPriceCard(companyId: string, h: PriceHeld): Record<string, unknown> {
-  const was = h.previous ? `${priceText(h.previous.input)} in / ${priceText(h.previous.output)} out` : "no earlier figure";
+  const rates = (p: BillableRates) => `${priceText(p.input)} in / ${priceText(p.output)} out / ${priceText(p.cacheRead)} cache read / ${priceText(p.cacheWrite)} cache write`;
+  const was = h.previous ? rates(h.previous) : "no earlier figure";
   const from = h.previousFrom === "built-in list" ? "Boss Man's built-in list" : h.previousFrom;
   return {
     companyId,
     kind: "price_change_held",
-    question: `${providerLabel(h.provider)}'s published price for ${h.key} is more than double, or less than half, the price Boss Man uses. In use (${from}): ${was} per million tokens. Now on ${sourceLabel(h.sourceUrl)}: ${priceText(h.proposed.input)} in / ${priceText(h.proposed.output)} out. Boss Man has not applied the new price, so runs are still costed at the one in use. Check the page, then decide with the model_prices tool: action "apply" uses the new price from now on, action "keep" stays with the current price and does not ask again about this figure. Your choice applies to every company on this server. No action is needed from the owner. This closes by itself once you have decided, or if the published price comes back to between half and double the one in use.`,
+    question: `${providerLabel(h.provider)}'s published price for ${h.key} is more than double, or less than half, the price Boss Man uses. In use (${from}): ${was} per million tokens. Now on ${sourceLabel(h.sourceUrl)}: ${rates(h.proposed)} per million tokens. Boss Man has not applied the new price, so runs are still costed at the one in use. Check the page, then decide with the model_prices tool: action "apply" uses the new price from now on, action "keep" stays with the current price and does not ask again about this figure. Your choice applies to every company on this server. No action is needed from the owner. This closes by itself once you have decided, or if the published price comes back to between half and double the one in use.`,
     from: "ceo",
     why: "a price that jumped by more than 2x is more likely a misreading of the page than a real change, so the CEO checks it before it changes any cost figure",
     dedupeKey: `price-held:${h.provider}:${h.key}`,

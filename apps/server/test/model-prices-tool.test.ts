@@ -43,7 +43,8 @@ afterEach(async () => {
 });
 
 const call = async (agentId: string, args: Record<string, unknown>, companyId = ctx.company.id) => {
-  const token = await issueRunToken(ctx.db, { companyId, agentId, runId: randomUUID() });
+  const [run] = await ctx.db.insert(runs).values({ companyId, agentId, startedAt: new Date() }).returning({ id: runs.id });
+  const token = await issueRunToken(ctx.db, { companyId, agentId, runId: run!.id });
   const c = new Client({ name: "t", version: "0" });
   await c.connect(new StreamableHTTPClientTransport(new URL(`http://${ctx.base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
   try {

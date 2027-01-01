@@ -87,7 +87,11 @@ describe("decision queue", () => {
 
   it("a team plan warns about a model with no price, and not once its price was read (BOS-3485)", async () => {
     const sources = [{ id: "s1", name: "Ollama Cloud", kind: "api_payg", provider: "ollama", pricedModels: ["ollama/ergo"] }];
-    vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(String(url) === "/api/funding-sources" ? sources : {}), { status: 200 })));
+    stubFetchByUrl({
+      "/api/funding-sources": sources,
+      "/api/companies/c1/company-lessons": { lessons: [] },
+      "/api/decisions/tally": { open: 1, waiting: 0 },
+    });
     const hire = (name: string, model: string) => ({ name, model, harness: "opencode", provider: "ollama", fundingSourceName: "Ollama Cloud", fundingSourceKind: "api_payg", reason: "Writes." });
     const plan = decision({ kind: "approval", question: "Hire 2 agents?", options: ["Hire the ticked ones", "Not now"], context: { type: "team_plan", hires: [hire("Rae", "ergo"), hire("Sam", "qwen3:14b")] } });
     render(<Decisions decisions={[plan]} companies={[company]} loaded agentsWorking={0} onAnswered={() => {}} />);

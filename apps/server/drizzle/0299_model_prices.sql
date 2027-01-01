@@ -21,6 +21,8 @@ CREATE TABLE "model_prices" (
 	"held_told_at" timestamp with time zone,
 	"rejected_input_per_m" double precision,
 	"rejected_output_per_m" double precision,
+	"rejected_cache_read_per_m" double precision,
+	"rejected_cache_write_per_m" double precision,
 	"attempts" integer DEFAULT 0 NOT NULL,
 	"next_try_at" timestamp with time zone,
 	"failure_told_at" timestamp with time zone,

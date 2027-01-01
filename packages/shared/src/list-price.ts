@@ -151,11 +151,11 @@ export function ollamaPriceFor(provider: string | null | undefined, model: strin
  * not priced, because a local Ollama model of the same name costs nothing on a bill.
  */
 export const hasListPrice = (model: string | null | undefined, provider?: string | null, fetched?: ListPrice | null): boolean =>
-  fetched != null || listPriceFor(model) !== null || ollamaPriceFor(provider, model) !== null;
+  priceOf(model, provider, fetched) !== null;
 
 /** The price a run's tokens are costed at: the one fetched from the provider (BOS-3485), else the built-in table. */
 const priceOf = (model: string | null | undefined, provider: string | null | undefined, fetched: ListPrice | null | undefined): ListPrice | null =>
-  fetched ?? listPriceFor(model) ?? ollamaPriceFor(provider, model);
+  fetched ?? (priceProviderOf(provider, model) === "bedrock" ? null : listPriceFor(model) ?? ollamaPriceFor(provider, model));
 
 /**
  * Whether the model is priced from Ollama's own table for this provider (BOS-3377 review), regardless of whether it also
@@ -332,7 +332,14 @@ export const priceText = (n: number): string => (n === 0 ? "$0" : `$${n.toLocale
 
 /** Whether a model with no price yet gets one from a published list Boss Man reads. */
 export function priceReadOnFirstRun(model: string | null | undefined, provider: string | null | undefined): boolean {
+  if (provider === "bedrock" && model) return bedrockPriceTarget(priceKey(provider, model)) !== null;
   return !!provider && PRICE_SOURCE_PROVIDERS.includes(priceProviderOf(provider, model) ?? provider);
+}
+
+/** A direct regional Bedrock foundation model with a verified catalogue mapping. */
+export function bedrockPriceTarget(key: string): { region: string; id: string } | null {
+  const match = /^arn:aws:bedrock:([a-z]{2}(?:-[a-z]+){1,3}-[0-9]+)::foundation-model\/(amazon\.nova-(?:micro|lite|pro)-v1:0)$/.exec(key);
+  return match ? { region: match[1]!, id: match[2]! } : null;
 }
 
 /** The funding providers Boss Man reads a published price list for (apps/server price-sources.ts keeps the same list; a test checks they agree). */

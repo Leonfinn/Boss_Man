@@ -394,7 +394,7 @@ export type UnpricedFinding = { companyId: string; fundingSourceId: string; sour
  * its own ending, since no retry can help there.
  */
 export function unpricedQuestion(model: string, sourceName: string, provider: string | null, agent: string | null | undefined, reason: string | null | undefined): string {
-  const listed = provider !== null && sourcesFor(provider).length > 0;
+  const listed = provider !== null && sourcesFor(provider, priceKey(provider, model)).length > 0;
   const head = `Boss Man ${listed ? "could not find a" : "has no"} price for the model ${model} on the funding source "${sourceName}"${agent ? ` (last used by ${agent})` : ""}, so the cost of its runs is not counted: spending figures leave it out and spending limits can't include it. Reason: ${reason ?? "the lookup failed"}.`;
   return listed
     ? `${head} Boss Man tried at least five times over about 7 hours, and now tries once a day. If the reason says a page could not be reached or did not answer, check this server's internet connection and firewall. If it says the list does not show the model, check the model name set on the agent. If spending must stay under a limit meanwhile, move the agent to a model that has a price. No action is needed from the owner. This closes by itself once Boss Man has a price for the model, and the earlier runs are then counted too. It also closes if the funding source is removed or changes kind.`
@@ -442,7 +442,7 @@ export async function checkUnpricedRun(tx: Handle, runId: string): Promise<Unpri
 
 /**
  * BOS-3485: the CEO cards for a model whose price lookup has just failed for good: one per funding source (and its
- * company) that has an unpriced run of that model in the last 90 days, measured in dollars. The card key is the same
+ * company) that has an unpriced run of that model, measured in dollars. The card key is the same
  * per source and model as BOS-3383's, so a repeat folds into the open card.
  */
 export async function unpricedFindingsFor(db: Db, price: { provider: string; key: string }, reason: string | null): Promise<UnpricedFinding[]> {
@@ -451,7 +451,11 @@ export async function unpricedFindingsFor(db: Db, price: { provider: string; key
     .from(runs)
     .innerJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
     .leftJoin(agents, eq(agents.id, runs.agentId))
-    .where(and(eq(runs.costCheck, NO_LIST_PRICE_CHECK), inArray(fundingSources.kind, [...DOLLAR_KINDS] as Array<(typeof fundingSources.kind.enumValues)[number]>), gte(runs.startedAt, new Date(Date.now() - 90 * 86_400_000))))
+    .where(and(
+      eq(runs.costCheck, NO_LIST_PRICE_CHECK),
+      inArray(fundingSources.kind, [...DOLLAR_KINDS] as Array<(typeof fundingSources.kind.enumValues)[number]>),
+      notExists(db.select({ one: sql`1` }).from(costEvents).where(eq(costEvents.runId, runs.id))),
+    ))
     .orderBy(runs.companyId, runs.fundingSourceId, runs.model, desc(runs.startedAt));
   const out: UnpricedFinding[] = [];
   for (const r of rows) {

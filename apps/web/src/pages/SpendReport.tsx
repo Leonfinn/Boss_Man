@@ -317,8 +317,9 @@ export function combineCoverage(list: Array<PricedCoverage | undefined>): Priced
     out.unpricedRuns += c.unpricedRuns;
     out.unpricedTokens += c.unpricedTokens;
     for (const m of c.unpricedModels) if (!out.unpricedModels.includes(m)) out.unpricedModels.push(m);
-    // BOS-3485: a model whose price is being looked up is that in every window (the state belongs to the model).
+    if (c.lookingUpRuns !== undefined) out.lookingUpRuns = (out.lookingUpRuns ?? 0) + c.lookingUpRuns;
     for (const m of c.lookingUp ?? []) if (!(out.lookingUp ?? []).includes(m)) out.lookingUp = [...(out.lookingUp ?? []), m];
+    if (c.unknownModels !== undefined) out.unknownModels = [...new Set([...(out.unknownModels ?? []), ...c.unknownModels])];
   }
   out.unpricedModels.sort();
   return out;

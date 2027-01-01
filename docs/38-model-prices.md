@@ -17,7 +17,8 @@ Checked on 8 Dec 2026 from a runner. Each source is one fixed https address (`ap
 | Anthropic API (`anthropic`) | `https://platform.claude.com/docs/en/about-claude/pricing.md`, the model table; fallback the LiteLLM catalogue's `anthropic` rows. `/v1/models` needs a key and lists no price | the provider's own page, then a community catalogue |
 | OpenAI (`openai`) | the LiteLLM catalogue's `openai` rows (`https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json`). OpenAI's own price page is script-built and was not confirmed readable | a community catalogue; the screens say so |
 | DeepSeek, Gemini | the same catalogue's rows, registered for when a funding provider for them exists (none today) | a community catalogue |
-| Bedrock, Foundry, a gateway | none: the price depends on the owner's contract | goes straight to "no price known" with that reason |
+| Bedrock | AWS Price List API regional offer, checked 1 January 2027. It distinguishes regional on-demand rates from batch and cross-region rates. | Reads regional rates for explicit Nova Micro, Lite and Pro foundation model ARNs. Bare IDs, inference profiles and custom deployments do not identify a comparable regional rate. `AWS_REGION` selects an endpoint and does not identify an inference profile's billing mode. |
+| Foundry, a gateway | no public rate confirmed for the configured account | goes straight to "no price known" with that reason |
 | Synthetic, a Google subscription | not dollar-measured (allowance) | out of scope |
 
 A price for one provider is never used for another: OpenRouter lists `kimi-k3.1-pro` at about $0.25 in per million tokens
@@ -46,23 +47,23 @@ where Ollama's own page says $2.
    dollar-measured source once and updates every stored price and every model used in the last 30 days. A provider
    whose list cannot be read keeps its prices and is tried again every hour; after a day the CEO gets one card
    (`price_source_unread`, key `price-unread:<provider>`), which closes by itself once the list is read.
-6. **The 2x rule.** A new price more than 2x above or below the one in use (or, for a model never read before, the
+6. **The 2x rule.** An input, output, cache read or cache write rate more than 2x above or below the one in use (or, for a model never read before, the
    built-in list's) is **held**: the old price keeps being used, the CEO gets one card (`price_change_held`, key
    `price-held:<provider>:<model>`, so a daily read of the same figure raises nothing new), and the CEO decides with the
    `model_prices` tool (`list`, `apply`, `keep`). `keep` remembers the figure so it is not held again. If nobody could
    be told, the next read tries again. A held price is **server-wide**: there is one price per provider and model, so
-   the first company's CEO to decide decides for every company on the server.
+   the server CEO decides for every company on the server.
 
 ## On the owner's host
 
 - The reads come from the **server**, not a runner, and the network guard only wraps runner containers, so no guard line
-  is needed. All four addresses are HTTPS on port 443: `ollama.com`, `openrouter.ai`, `platform.claude.com`,
-  `raw.githubusercontent.com`. Only if a host filters the server's own outbound traffic do they need allowing.
+  is needed. The addresses use HTTPS on port 443. Allow `ollama.com`, `openrouter.ai`, `platform.claude.com`,
+  `raw.githubusercontent.com` and `pricing.us-east-1.amazonaws.com` if the host filters the server's outbound traffic. This is not yet confirmed on the owner's host.
 - Cost: no money; up to about 8 MB a day (measured 29 Dec 2026: Ollama 65 KB, Anthropic 41 KB, OpenRouter 1 MB, the
-  LiteLLM file 7 MB, read only when OpenAI or Anthropic's fallback is used).
-- A redirect is refused, not followed, so only these four addresses are ever read. A source that moves fails the read
-  until its address is updated in the code. Each read also has a size limit (2 MB for the two pages, 12 MB for the two
-  JSON files).
+  LiteLLM file 7 MB, read only when OpenAI or Anthropic's fallback is used). The Bedrock catalogue adds one read per region used
+  by supported model ARNs. The US East (N. Virginia) response was 1.52 MB on 1 January 2027.
+- The server refuses redirects. A source that moves fails the read until its address is updated in the code.
+  The size limit is 2 MB per price page and 12 MB per JSON catalogue.
 - Roll back: revert the commit. The `model_prices` table can stay unused; costs already written are ordinary
   `list_estimate` rows.
 

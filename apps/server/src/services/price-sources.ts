@@ -9,7 +9,7 @@
 // says $2. Every parser reads its table by header names, never by column position, and throws a PriceSourceError when
 // the page no longer has the shape it expects, so a redesigned page fails loudly (the CEO is told) instead of
 // storing a wrong figure.
-import { priceKey } from "@boss-man/shared";
+import { bedrockPriceTarget, priceKey } from "@boss-man/shared";
 
 export class PriceSourceError extends Error {}
 
@@ -203,6 +203,68 @@ const OPENAI_CATALOGUE = catalogue("openai");
 const DEEPSEEK_CATALOGUE = catalogue("deepseek");
 const GEMINI_CATALOGUE = catalogue("gemini");
 
+// AWS labels these catalogue entries by family rather than the versioned runtime model ID.
+const bedrockNovaModels = [
+  { id: "amazon.nova-micro-v1:0", name: "Nova Micro", usage: "NovaMicro" },
+  { id: "amazon.nova-lite-v1:0", name: "Nova Lite", usage: "NovaLite" },
+  { id: "amazon.nova-pro-v1:0", name: "Nova Pro", usage: "NovaPro" },
+];
+const bedrockDimensions = {
+  "Input tokens": ["input", "input-tokens"],
+  "Output tokens": ["output", "output-tokens"],
+  "Prompt cache read input tokens": ["cacheRead", "cache-read-input-token-count"],
+  "Prompt cache write input tokens": ["cacheWrite", "cache-write-input-token-count"],
+} as const;
+
+export function bedrockRegionalSource(key: string): PriceSource | null {
+  const target = bedrockPriceTarget(key);
+  if (!target) return null;
+  const { region } = target;
+  return {
+    provider: "bedrock",
+    url: `https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/${region}/index.json`,
+    kind: "api",
+    maxBytes: MAX_PAGE_BYTES,
+    parse: (body) => parseBedrockRegion(body, region),
+  };
+}
+
+function parseBedrockRegion(body: string, region: string): SourcePrice[] {
+  type Dimension = { unit: string; beginRange: string; endRange: string; pricePerUnit?: { USD?: string } };
+  const document = JSON.parse(body) as {
+    products?: Record<string, { attributes?: Record<string, string> }>;
+    terms?: { OnDemand?: Record<string, Record<string, { priceDimensions?: Record<string, Dimension> }>> };
+  };
+  if (!document.products || !document.terms?.OnDemand) throw new PriceSourceError("AWS did not return a regional Bedrock price list");
+  const products = Object.entries(document.products);
+  const terms = document.terms.OnDemand;
+  return bedrockNovaModels.flatMap((model) => {
+    const rates = new Map<string, number>();
+    for (const [sku, product] of products) {
+      const a = product.attributes;
+      if (a?.regionCode !== region || a.servicecode !== "AmazonBedrock" || a.model !== model.name || a.feature !== "On-demand Inference" || a.service_tier) continue;
+      const type = a.inferenceType as keyof typeof bedrockDimensions;
+      if (!Object.hasOwn(bedrockDimensions, type)) continue;
+      const [rate, usage] = bedrockDimensions[type];
+      if (!new RegExp(`^[A-Z0-9]+-${model.usage}-${usage}$`).test(a.usagetype ?? "")) continue;
+      const dimensions = Object.values(terms[sku] ?? {}).flatMap((term) => Object.values(term.priceDimensions ?? {}));
+      const [d] = dimensions;
+      const usd = d?.pricePerUnit?.USD;
+      if (rates.has(rate) || dimensions.length !== 1 || d?.unit !== "1K tokens" || d.beginRange !== "0" || d.endRange !== "Inf" || !usd || !/^\d+(?:\.\d+)?$/.test(usd)) return [];
+      rates.set(rate, Number(usd) * 1000);
+    }
+    if (rates.size !== 4) return [];
+    const price = checked({
+      key: `arn:aws:bedrock:${region}::foundation-model/${model.id}`,
+      input: rates.get("input") ?? NaN,
+      output: rates.get("output") ?? NaN,
+      cacheRead: rates.get("cacheRead") ?? null,
+      cacheWrite: rates.get("cacheWrite") ?? null,
+    });
+    return price ? [price] : [];
+  });
+}
+
 const SOURCES: Record<string, PriceSource[]> = {
   ollama: [OLLAMA],
   openrouter: [OPENROUTER],
@@ -213,7 +275,10 @@ const SOURCES: Record<string, PriceSource[]> = {
 };
 
 /** The sources to try, in order, for a provider; empty when Boss Man knows no published source (Bedrock, Foundry, a gateway). */
-export const sourcesFor = (provider: string): PriceSource[] => SOURCES[provider] ?? [];
+export function sourcesFor(provider: string, key?: string): PriceSource[] {
+  const regional = provider === "bedrock" && key ? bedrockRegionalSource(key) : null;
+  return regional ? [regional] : SOURCES[provider] ?? [];
+}
 
 /** A source address as a short plain line for the screens: "ollama.com/pricing". The catalogue's raw file address means nothing to a reader. */
 export const sourceLabel = (url: string): string => (url === LITELLM_URL ? "github.com/BerriAI/litellm" : url.replace(/^https:\/\//, "").replace(/\/$/, ""));
