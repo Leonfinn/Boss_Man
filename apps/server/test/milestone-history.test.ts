@@ -10,6 +10,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { activity, decisions, features, milestoneHistory, milestoneMembers, milestoneScopes, milestones, objectives, projects, settings, tickets, wikiPages } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { milestoneDateService } from "../src/services/milestone-date.js";
+import { record } from "../src/services/activity.js";
 import { backfillMilestoneHistory, parseMilestoneReviewEntries, planMilestoneDateHistory, syncMilestoneMembership, targetDateFromReviewEntry } from "../src/services/milestone-history.js";
 import { makeApp, signIn, type TestApp } from "./helpers.js";
 import { daysFromToday } from "./helpers/today.js";
@@ -789,12 +790,38 @@ describe("existing milestone history backfill (BOS-4925)", () => {
     expect(await c.scopes(id)).toMatchObject([{ ticketCount: 1, estimated: true }, { ticketCount: 2, estimated: false }]);
   });
 
-  it("recovers a confirmed owner-approved move as fact, with its reason and the scope at that time", async () => {
+  it("ignores ambiguous, incomplete, unrelated and conflicting milestone creation activity", async () => {
+    const c = await setup();
+    const targetDate = daysFromToday(15);
+    const rows = await c.db.insert(milestones).values(
+      ["Twice", "Same", "Same", "Incomplete", "Elsewhere", "Conflict", "Undated", "Other company"]
+        .map(title => ({ title, targetDate, objectiveId: c.objective.id })),
+    ).returning();
+    const other = (await c.req("POST", "/api/companies", { name: "Other Co" })).json().company;
+    const log = (summary: string, companyId = c.company.id) => record(c.db, {
+      companyId, kind: "roadmap", at: at(-6), summary: `Chief added the milestone ${summary}`,
+    });
+    await log(`"Twice" (${targetDate}) under "Ship it": first`);
+    await log(`"Twice" (${targetDate}) under "Ship it": again`);
+    await log(`"Same" (${targetDate}) under "Ship it": duplicate title`);
+    await log(`"Incomplete" (${targetDate}) under "Ship it`);
+    await log(`"Elsewhere" (${targetDate}) under "Another objective": unrelated`);
+    await log(`"Conflict" (${daysFromToday(9)}) under "Ship it": different date`);
+    await log('"Undated" under "Ship it": no date');
+    await log(`"Other company" (${targetDate}) under "Ship it": unrelated`, other.id);
+    expect((await backfillMilestoneHistory(c.db)).applied).toBe(true);
+    for (const row of rows) expect(await c.history(row.id)).toEqual([]);
+  });
+
+  it.each([true, false])("recovers a confirmed owner-approved move with its full reason and scope (creation logged: %s)", async (logged) => {
     const c = await setup();
     const oldDate = daysFromToday(30);
     const newDate = daysFromToday(60);
     const answeredAt = at(-3, 12);
+    const reason = "Needs   more time ".padEnd(240, "x");
     const [ms] = await c.db.insert(milestones).values({ objectiveId: c.objective.id, title: "Approved launch", targetDate: newDate }).returning();
+    if (logged) await record(c.db, { companyId: c.company.id, kind: "roadmap", at: at(-5),
+      summary: `Chief added the milestone "Approved launch" (${oldDate}) under "Ship it": Start tracking` });
     await c.db.insert(tickets).values({ companyId: c.company.id, projectId: c.project.id, number: 1, title: "Work", milestoneId: ms!.id, size: 3, systemState: "in_progress", createdAt: at(-4, 9), stateChangedAt: at(-4, 9) } as never);
     await c.db.insert(decisions).values({
       companyId: c.company.id,
@@ -805,15 +832,17 @@ describe("existing milestone history backfill (BOS-4925)", () => {
       status: "answered",
       answer: "Approve",
       answeredAt,
-      context: { type: "milestone_date", milestoneId: ms!.id, targetDate: newDate, oldTargetDate: oldDate, milestoneTitle: "Approved launch", reason: "Needs a real install" },
+      context: { type: "milestone_date", milestoneId: ms!.id, targetDate: newDate, oldTargetDate: oldDate, milestoneTitle: "Approved launch", reason },
     });
-    await c.db.insert(activity).values({ companyId: c.company.id, kind: "roadmap", at: answeredAt,
-      summary: `The owner approved moving the milestone "Approved launch" from ${oldDate} to ${newDate}: Needs a real install` });
+    await record(c.db, { companyId: c.company.id, kind: "roadmap", at: answeredAt,
+      summary: `The owner approved moving the milestone "Approved launch" from ${oldDate} to ${newDate}: ${reason}` });
     await backfillMilestoneHistory(c.db);
     const move = (await c.history(ms!.id)).find((e) => e.kind === "date_change")!;
-    expect(move).toMatchObject({ oldDate, newDate, actorKind: "owner", reason: "Needs a real install", estimated: false });
+    expect(move).toMatchObject({ oldDate, newDate, actorKind: "owner", reason, estimated: false });
     expect(move.at.toISOString()).toBe(answeredAt.toISOString());
-    expect((await c.history(ms!.id)).some((e) => e.kind === "date_set")).toBe(false);
+    const initial = (await c.history(ms!.id)).filter((e) => e.kind === "date_set");
+    expect(initial).toMatchObject(logged ? [{ at: at(-5), newDate: oldDate, estimated: true, reason: null }] : []);
+    if (logged) expect((await c.scopes(ms!.id))[0]).toMatchObject({ at: at(-5), ticketCount: 0, totalPoints: 0, estimated: true });
     expect((await c.scopes(ms!.id)).at(-1)).toMatchObject({ kind: "date_change", at: answeredAt, ticketCount: 1, totalPoints: 3, estimated: true });
   });
 
@@ -897,6 +926,7 @@ describe("existing milestone history backfill (BOS-4925)", () => {
     });
     const ctx = { type: "milestone_date" as const, milestoneId: ms!.id, targetDate: secondTarget, oldTargetDate: firstTarget, milestoneTitle: "Already on date", reason: "Proposed later" };
     if (mode === "renamed") ctx.milestoneTitle = "Original title";
+    if (mode === "shared") ctx.reason = "Proposed   later ".padEnd(240, "x");
     const answer = {
       companyId: c.company.id,
       kind: "approval",
@@ -909,12 +939,12 @@ describe("existing milestone history backfill (BOS-4925)", () => {
       context: ctx,
     } satisfies typeof decisions.$inferInsert;
     await c.db.insert(decisions).values(answer);
-    if (mode === "shared") await c.db.insert(decisions).values(answer);
+    if (mode === "shared") await c.db.insert(decisions).values({ ...answer, context: { ...ctx, reason: ctx.reason.slice(0, -1) + "y" } });
     // milestone-date.ts writes the "already its date" activity line and no history for an approval that moved nothing.
     const svc = milestoneDateService(c.db, { wake: async () => undefined, now: () => approvedAt });
     if (mode !== "missing" && mode !== "shared") expect((await svc.answered(ctx, c.company.id, "Approve", { raisedByAgentId: null, question: "Move it?" })).applied).toBe(true);
-    if (mode === "ambiguous" || mode === "shared") await c.db.insert(activity).values({ companyId: c.company.id, kind: "roadmap", at: approvedAt,
-      summary: `The owner approved moving the milestone "Already on date" from ${firstTarget} to ${secondTarget}: Proposed later` });
+    if (mode === "ambiguous" || mode === "shared") await record(c.db, { companyId: c.company.id, kind: "roadmap", at: approvedAt,
+      summary: `The owner approved moving the milestone "Already on date" from ${firstTarget} to ${secondTarget}: ${ctx.reason}` });
     expect(await c.history(ms!.id)).toHaveLength(0);
 
     await backfillMilestoneHistory(c.db);

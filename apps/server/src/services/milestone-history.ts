@@ -7,6 +7,7 @@ import { and, asc, eq, inArray, isNotNull, isNull, like, or, sql } from "drizzle
 import type { Db } from "../db/client.js";
 import { activity, agents, companies, decisions, features, milestoneHistory, milestoneMembers, milestoneScopes, milestones, objectives, settings, tickets, wikiPages } from "../db/schema.js";
 import { ticketsOfMilestones } from "./milestone-tickets.js";
+import { activitySummary } from "./activity.js";
 
 export type MilestoneActor = { kind: "owner" | "agent" | "system"; agentId?: string | null };
 
@@ -413,7 +414,7 @@ export function targetDateFromReviewEntry(entry: { at: Date; text: string }, tit
   return reviewObservation(entry, title, allowShort)?.targetDate ?? null;
 }
 
-type ReviewObservation = { at: Date; targetDate: string; ceoMovedFrom?: string };
+type ReviewObservation = { at: Date; targetDate: string; ceoMovedFrom?: string; fromCreation?: boolean };
 
 function reviewObservation(entry: { at: Date; text: string }, title: string, allowShort: boolean): ReviewObservation | null {
   const lines = entry.text.split(/\r?\n/);
@@ -517,7 +518,7 @@ export function planMilestoneDateHistory(
         at: item.at, oldDate: last?.newDate ?? null, newDate: item.targetDate,
         // Preserve the historical role without assigning it to today's CEO.
         actorKind: item.ceoMovedFrom && item.ceoMovedFrom === last?.newDate ? "ceo" : "system", agentId: null, estimated: true,
-        reason: last ? null : "Estimated from the first milestone review that names it",
+        reason: last || item.fromCreation ? null : "Estimated from the first milestone review that names it",
       });
     }
   }
@@ -525,10 +526,8 @@ export function planMilestoneDateHistory(
 }
 
 /**
- * BOS-4925: fills the history of milestones that predate it, once. The day the date was set comes from the first
- * dated entry of the company's milestone review log that names the milestone, else from its earliest ticket; its
- * scope is the tickets created by that day; joins and its done day come from ticket times. Every figure is marked
- * estimated. Guarded by a setting so it runs once; a failure leaves the guard unset and it is tried again.
+ * BOS-4925: recover dates from creation activity, reviews and confirmed approvals, falling back to ticket times.
+ * Scope and membership are estimates. A failure leaves the guard unset for the next start.
  */
 export async function backfillMilestoneHistory(db: Db, log: (message: string) => void = () => undefined): Promise<{ applied: boolean; milestones: number }> {
   try {
@@ -546,7 +545,7 @@ export async function backfillMilestoneHistory(db: Db, log: (message: string) =>
 
 async function recoverMilestones(db: Db, live?: { ids: string[]; oldDate?: string | null }) {
   const all = await db
-    .select({ id: milestones.id, title: milestones.title, targetDate: milestones.targetDate, companyId: objectives.companyId })
+    .select({ id: milestones.id, title: milestones.title, targetDate: milestones.targetDate, companyId: objectives.companyId, objective: objectives.title })
     .from(milestones)
     .innerJoin(objectives, eq(objectives.id, milestones.objectiveId));
   const selected = live ? all.filter(m => live.ids.includes(m.id)).sort((a, b) => a.id.localeCompare(b.id)) : all;
@@ -568,17 +567,38 @@ async function recoverMilestones(db: Db, live?: { ids: string[]; oldDate?: strin
         .from(decisions)
         .where(and(inArray(decisions.companyId, companyIds), eq(decisions.status, "answered"), isNotNull(decisions.answeredAt), sql`${decisions.context}->>'type' = 'milestone_date'`))
     : [];
-  const approvalActivity = companyIds.length
+  const roadmapActivity = companyIds.length
     ? await db
         .select({ companyId: activity.companyId, at: activity.at, summary: activity.summary })
         .from(activity)
-        .where(and(inArray(activity.companyId, companyIds), eq(activity.kind, "roadmap"), or(like(activity.summary, 'The owner approved moving the milestone "%'), like(activity.summary, 'The owner approved %which was already its date%'))))
+        .where(and(inArray(activity.companyId, companyIds), eq(activity.kind, "roadmap"), or(
+          like(activity.summary, 'The owner approved moving the milestone "%'),
+          like(activity.summary, 'The owner approved %which was already its date%'),
+          like(activity.summary, '% added the milestone "%'),
+        )))
     : [];
+  // add_milestone logged names, not IDs. Require a complete objective and a
+  // one-to-one match even when recovering just one milestone during a live edit.
+  const creations = new Map<string, ReviewObservation | null>();
+  for (const row of roadmapActivity) {
+    const match = /^[^":]+ added the milestone "(.+?)"(?: \((\d{4}-\d{2}-\d{2})\))? under "(.+?)":/.exec(row.summary);
+    if (!match) continue;
+    const [, title, targetDate, objective] = match;
+    const matches = all.filter(m => m.companyId === row.companyId && activitySummary(m.title) === title && activitySummary(m.objective) === objective);
+    if (matches.length !== 1) continue;
+    const id = matches[0]!.id;
+    const valid = targetDate && datesOnLine(targetDate, row.at)[0]?.date === targetDate;
+    creations.set(id, valid && !creations.has(id) ? { at: row.at, targetDate, fromCreation: true } : null);
+  }
+  const approvalActivity = roadmapActivity.filter(row => row.summary.startsWith("The owner approved "));
   const approvalKind = (summary: string, ctx: { milestoneTitle?: string; oldTargetDate?: string | null; targetDate?: string; reason?: string }): "applied" | "already" | null => {
-    if (!ctx.milestoneTitle || !summary.includes(`milestone "${ctx.milestoneTitle}"`)) return null;
+    if (!ctx.milestoneTitle) return null;
     const oldText = ctx.oldTargetDate ?? "no date";
-    if (summary === `The owner approved moving the milestone "${ctx.milestoneTitle}" from ${oldText} to ${ctx.targetDate}: ${ctx.reason ?? ""}`) return "applied";
-    if (summary.startsWith(`The owner approved ${ctx.targetDate} for the milestone "`) && summary.includes('", which was already its date')) return "already";
+    const move = `The owner approved moving the milestone "${ctx.milestoneTitle}" from ${oldText} to ${ctx.targetDate}:`;
+    // The reason may be cut short, but both dates must be visible.
+    if (activitySummary(move).endsWith(` from ${oldText} to ${ctx.targetDate}:`) &&
+        summary === activitySummary(`${move} ${ctx.reason ?? ""}`)) return "applied";
+    if (summary.startsWith(activitySummary(`The owner approved ${ctx.targetDate} for the milestone "${ctx.milestoneTitle}", which was already its date`))) return "already";
     return null;
   };
   type Move = { at: Date; oldDate: string | null; newDate: string | null; reason: string | null };
@@ -628,6 +648,15 @@ async function recoverMilestones(db: Db, live?: { ids: string[]; oldDate?: strin
         .map((r) => reviewObservation(r, m.title, allowShort))
         .filter((o): o is ReviewObservation => o !== null);
       const confirmed = (decisionsByMilestone.get(m.id) ?? []).slice().sort((a, b) => a.at.getTime() - b.at.getTime());
+      const creation = creations.get(m.id);
+      const firstReview = observations[0];
+      const firstMove = confirmed[0];
+      // A later creation suggests a reused name. Without a review, check
+      // against the first confirmed move's origin or the surviving target.
+      if (creation && (!firstReview || creation.at < firstReview.at) && (!firstMove || creation.at < firstMove.at)) {
+        const reviewedBeforeMove = firstReview && (!firstMove || firstReview.at < firstMove.at);
+        if (reviewedBeforeMove || creation.targetDate === (firstMove ? firstMove.oldDate : m.targetDate)) observations.unshift(creation);
+      }
       let timeline = planMilestoneDateHistory(observations, confirmed);
       if (!timeline.length) {
         const match = reviews.find((r) => titleMatches(r.text, m.title));
