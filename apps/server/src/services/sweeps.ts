@@ -1495,12 +1495,10 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
     const logFailure = (id: string, why: unknown) =>
       opts.log?.(`landed unrecorded: lookup for ticket ${id} failed: ${redact(why instanceof Error ? why.message : String(why)).slice(0, 300)}`);
     const remaining = () => LANDED_STEP_BUDGET_MS - (clockMs() - startedAt);
+    // BOS-5053 review: the cursor sits at the ticket actually attempted (not the last ticket of a failing company or
+    // project), so the next pass starts just after it and reaches healthy tickets interleaved in creation order.
     const noteAttempt = (r: { createdAt: Date; id: string }) => {
       landedAfter = { createdAt: r.createdAt.getTime(), id: r.id };
-    };
-    const rotatePast = (match: (r: (typeof open)[number]) => boolean) => {
-      const last = [...open].reverse().find(match);
-      if (last && (!landedAfter || after(last, landedAfter))) landedAfter = { createdAt: last.createdAt.getTime(), id: last.id };
     };
     for (const row of ordered) {
       const { id, companyId, projectId } = row;
@@ -1523,7 +1521,6 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
           logFailure(id, err);
           // The runner failed for this company; other companies may still answer, so skip only this company this pass.
           failedCompanies.add(companyId);
-          rotatePast((r) => r.companyId === companyId);
           continue;
         }
         if (check) {
@@ -1531,10 +1528,7 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
             logFailure(id, check.staleBase);
             // A stalled or failing fetch/base ref is the project's: skip its remaining tickets this pass.
             // A ticket-local failure (missing branch/copy, merge-base error) skips only this ticket.
-            if (check.staleScope !== "ticket") {
-              staleProjects.add(projectId);
-              rotatePast((r) => r.projectId === projectId);
-            }
+            if (check.staleScope !== "ticket") staleProjects.add(projectId);
             continue;
           }
           if (!check.inDefaultBranch) {
@@ -1564,7 +1558,6 @@ export function sweepService(db: Db, opts: { limits?: Partial<SweepLimits>; now?
         logFailure(id, err);
         // A timed-out or offline runner is retried on a later pass, so the ticket is not cached as looked.
         failedCompanies.add(companyId);
-        rotatePast((r) => r.companyId === companyId);
         continue;
       }
       landedLooked.set(id, t.getTime());

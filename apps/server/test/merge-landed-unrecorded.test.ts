@@ -186,6 +186,70 @@ describe("a landed push that was never recorded (BOS-1647)", () => {
     expect(passes).toBeLessThanOrEqual(2);
   });
 
+  // BOS-5053 review: creation order A1, B1, A2 with silent A must not jump past B1 and wrap back to A1 forever.
+  it("keeps the rotation cursor at the attempted ticket so interleaved healthy work between two silent ones recovers", async () => {
+    let clock = Date.now();
+    const c = await setup(["landed-check"], { clock: () => clock });
+    const slow = await c.makeCompany("Slow Co", ["landed-check"]);
+    const good = await c.makeCompany("Good Co", ["landed-check"]);
+    const a1 = await slow.approved("blocked");
+    const b1 = await good.approved("blocked");
+    const a2 = await slow.approved("blocked");
+    await c.db.update(tickets).set({ createdAt: new Date(Date.now() - 120_000) }).where(eq(tickets.id, a1.id));
+    await c.db.update(tickets).set({ createdAt: new Date(Date.now() - 60_000) }).where(eq(tickets.id, b1.id));
+    await c.db.update(tickets).set({ createdAt: new Date() }).where(eq(tickets.id, a2.id));
+    const original = c.built.review.landedCheck;
+    vi.spyOn(c.built.review, "landedCheck").mockImplementation(async (ticketId, timeoutMs) => {
+      if (ticketId === a1.id || ticketId === a2.id) {
+        clock += timeoutMs ?? 0; // the silent company's ticket uses its whole allowance
+        throw new Error("The runner didn't answer in time.");
+      }
+      return original.call(c.built.review, ticketId, timeoutMs);
+    });
+    let passes = 0;
+    while ((await c.row(b1.id)).mergeCommit !== MERGE && passes < 4) {
+      await c.built.sweeps.run();
+      passes++;
+      clock += 60_000;
+    }
+    expect(passes).toBeLessThanOrEqual(2);
+    expect((await c.row(b1.id)).mergeCommit).toBe(MERGE);
+    expect((await c.row(a1.id)).mergeCommit).toBeNull();
+    expect((await c.row(a2.id)).mergeCommit).toBeNull();
+  });
+
+  // BOS-5053 review: the same interleaved order with a stalled project fetch, which is skipped project-wide only within a pass.
+  it("keeps the rotation cursor at the attempted ticket after a stalled project fetch too", async () => {
+    let clock = Date.now();
+    const c = await setup(["landed-check"], { clock: () => clock });
+    const bad = await c.makeCompany("Stale Co", ["landed-check"]);
+    const good = await c.makeCompany("Good Co", ["landed-check"]);
+    const a1 = await bad.approved("blocked");
+    const b1 = await good.approved("blocked");
+    const a2 = await bad.approved("blocked");
+    await c.db.update(tickets).set({ createdAt: new Date(Date.now() - 120_000) }).where(eq(tickets.id, a1.id));
+    await c.db.update(tickets).set({ createdAt: new Date(Date.now() - 60_000) }).where(eq(tickets.id, b1.id));
+    await c.db.update(tickets).set({ createdAt: new Date() }).where(eq(tickets.id, a2.id));
+    const original = c.built.review.landedCheck;
+    vi.spyOn(c.built.review, "landedCheck").mockImplementation(async (ticketId, timeoutMs) => {
+      if (ticketId === a1.id || ticketId === a2.id) {
+        clock += timeoutMs ?? 0; // the stalled fetch uses its whole allowance
+        return { head: "", inDefaultBranch: false, staleBase: "fetching origin: remote timed out", staleScope: "project" };
+      }
+      return original.call(c.built.review, ticketId, timeoutMs);
+    });
+    let passes = 0;
+    while ((await c.row(b1.id)).mergeCommit !== MERGE && passes < 4) {
+      await c.built.sweeps.run();
+      passes++;
+      clock += 60_000;
+    }
+    expect(passes).toBeLessThanOrEqual(2);
+    expect((await c.row(b1.id)).mergeCommit).toBe(MERGE);
+    expect((await c.row(a1.id)).mergeCommit).toBeNull();
+    expect((await c.row(a2.id)).mergeCommit).toBeNull();
+  });
+
   // BOS-5053 review: an older runner's full-diff fallback is capped to the remaining budget, and a timeout stays eligible.
   it("caps the legacy full-diff fallback to the remaining budget and retries a timed-out lookup", async () => {
     let clock = Date.now();
