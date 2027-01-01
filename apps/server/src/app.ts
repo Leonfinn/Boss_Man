@@ -62,7 +62,7 @@ import { updateStages } from "./services/update-stages.js";
 import { watchEndsFor } from "./services/watch-end.js";
 import { failuresForStatus } from "./services/merge-failures.js";
 import { estimateStatus, mergeEstimateService } from "./services/merge-estimates.js";
-import { raiseCostAlert, raiseUnpricedAlert, unpricedFindingsFor } from "./services/cost-check.js";
+import { raiseCostAlert, raiseUnpricedAlert, unpricedFindingsFor, unpricedModelKey, type UnpricedFinding } from "./services/cost-check.js";
 import { companiesUsingPrice, heldPriceCard, modelPricesService, unreadPricesCard } from "./services/model-prices.js";
 import { pricedModelKeys } from "./services/model-price-read.js";
 import { makeFetchPage } from "./services/price-sources.js";
@@ -1743,7 +1743,15 @@ export async function buildApp(opts: AppOptions) {
   // the ledger's one fault writer (BOS-3249, design 3.2) so it carries a fault key.
   runners.setCostAlertHook((a) => raiseCostAlert((input) => ledger.raiseFault({ kind: "cost_out_of_band", input: input as unknown as Parameters<typeof alerts.raise>[0] }), a));
   // BOS-3383: the first run on a funding source whose model has no list price raises one fault per source and model.
-  runners.setUnpricedAlertHook((a) => raiseUnpricedAlert((input) => ledger.raiseFault({ kind: "unpriced_model", input: input as unknown as Parameters<typeof alerts.raise>[0] }), a));
+  async function raiseUnpricedFault(finding: UnpricedFinding) {
+    const legacyKey = unpricedModelKey(finding.fundingSourceId, finding.model);
+    const [legacy] = await db.select({ id: decisions.id }).from(decisions).where(and(
+      eq(decisions.companyId, finding.companyId), eq(decisions.dedupeKey, legacyKey), eq(decisions.status, "open"),
+    ));
+    if (legacy) return;
+    await raiseUnpricedAlert((input) => ledger.raiseFault({ kind: "unpriced_model", input: input as unknown as Parameters<typeof alerts.raise>[0] }), finding, true);
+  }
+  runners.setUnpricedAlertHook(raiseUnpricedFault);
   // BOS-3485: Boss Man reads a model's price from the provider's own list. A price that keeps failing raises BOS-3383's
   // one fault per source and model (with the reason); a price that moved by more than 2x is held with one CEO card.
   const modelPrices = modelPricesService(db, {
@@ -1751,14 +1759,16 @@ export async function buildApp(opts: AppOptions) {
     now: opts.now,
     log: (m) => app.log.warn(m),
     onFailed: async (f) => {
-      for (const finding of await unpricedFindingsFor(db, f, f.reason)) {
-        await raiseUnpricedAlert((input) => ledger.raiseFault({ kind: "unpriced_model", input: input as unknown as Parameters<typeof alerts.raise>[0] }), finding);
-      }
+      const findings = await unpricedFindingsFor(db, f, f.reason);
+      const deliveries = await Promise.allSettled(findings.map(raiseUnpricedFault));
+      const failed = deliveries.find((delivery) => delivery.status === "rejected");
+      if (failed) throw failed.reason;
     },
     onHeld: async (h) => {
-      const companyIds = await companiesUsingPrice(db, h);
-      for (const companyId of companyIds) await alerts.raise(heldPriceCard(companyId, h) as Parameters<typeof alerts.raise>[0]);
-      return companyIds.length > 0;
+      const companyId = await serverCo();
+      if (!companyId) return false;
+      await alerts.raise(heldPriceCard(companyId, h) as Parameters<typeof alerts.raise>[0]);
+      return true;
     },
     onUnread: async (u) => {
       const companyIds = await companiesUsingPrice(db, { provider: u.provider });

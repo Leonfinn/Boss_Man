@@ -259,10 +259,11 @@ export async function spendReport(db: Db, companyId: string, opts: { days: numbe
   const coverageFrom = new Date(Date.parse(`${first}T00:00:00Z`) - 86_400_000);
   // Grouped by model and check once, so the period total and each model's figure come from the one query and the one rule.
   const coverageRows = await db
-    .select({ model: runs.model, check: runs.costCheck, n: sql<number>`count(*)::int`, tokens: sql<string>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)` })
+    .select({ model: runs.model, provider: fundingSources.provider, check: runs.costCheck, n: sql<number>`count(*)::int`, tokens: sql<string>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)` })
     .from(runs)
+    .leftJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
     .where(and(eq(runs.companyId, companyId), gte(runs.startedAt, coverageFrom), lt(runs.startedAt, now), sql`not ${servedByKind("subscription", coverageFrom)}`))
-    .groupBy(runs.model, runs.costCheck);
+    .groupBy(runs.model, runs.costCheck, fundingSources.provider);
   const pending = await pendingPrices(db); // BOS-3485: a price being looked up reads that way, not "no price known"
   const coverage = coverageFromRows(coverageRows, pending);
   // BOS-3381: the previous period's coverage, the same window of runs the previous total was built from.

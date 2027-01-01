@@ -9,7 +9,8 @@
 //   - Every price in use is read again once a day (refreshIfDue). A new price more than 2x above or below the one in
 //     use (or, for a model never read before, below or above the built-in list's) is held for the CEO, not applied.
 // Everything lives in the database (the retry time, the time of the last daily read), so a restart loses nothing.
-import { and, desc, eq, gte, inArray, isNotNull, lte, notExists, sql } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, notExists, sql } from "drizzle-orm";
 import { builtInReadOn, DOLLAR_KINDS, hasListPrice, isInfiniteModel, listPriceFor, ollamaPriceFor, priceKey, priceProviderOf, priceText, providerLabel, type ListPrice } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
 import { costEvents, fundingSources, modelPrices, runs, settings } from "../db/schema.js";
@@ -53,8 +54,8 @@ export type ModelPricesDeps = {
   fetchPage?: Fetcher;
   now?: () => Date;
   log?: (message: string) => void;
-  /** Called once when a price becomes "failed" (the CEO's cards are raised by the caller). */
-  onFailed?: (failure: PriceFailure) => Promise<unknown>;
+  /** Raises the CEO cards. A failed delivery is retried from the saved price row. */
+  onFailed?: (failure: PriceFailure) => Promise<boolean | void>;
   /** Called when a price is held, and on each later read until it resolves to something other than false (nobody told). */
   onHeld?: (held: PriceHeld) => Promise<boolean | void>;
   /** Called once a provider's list has been unreadable for a day; resolves false when nobody could be told. */
@@ -116,6 +117,8 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
     return row ?? null;
   }
 
+  const clearedHold = { heldInputPerM: null, heldOutputPerM: null, heldCacheReadPerM: null, heldCacheWritePerM: null, heldSourceUrl: null, heldAt: null, heldProposalId: null, heldToldAt: null };
+
   /** Raises a card through the caller. True when someone was told, so it is not raised again. */
   async function tell(what: string, raise: () => Promise<boolean | void> | undefined): Promise<boolean> {
     try {
@@ -135,10 +138,12 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
     if (base && movedBeyondFactor(base, proposed)) {
       // The CEO already said no to exactly this figure: it is not held again every day.
       if (existing?.rejectedInputPerM != null && existing.rejectedOutputPerM != null && same(proposed, { input: existing.rejectedInputPerM, output: existing.rejectedOutputPerM })) {
-        await write(provider, key, { lastCheckedAt: t, lastError: null });
+        await write(provider, key, { ...clearedHold, lastCheckedAt: t, lastError: null });
         return "unchanged";
       }
-      const alreadyHeld = existing?.heldInputPerM != null && existing.heldOutputPerM != null && same(proposed, { input: existing.heldInputPerM, output: existing.heldOutputPerM });
+      const alreadyHeld = !!existing?.heldProposalId && existing.heldInputPerM === p.input && existing.heldOutputPerM === p.output &&
+        existing.heldCacheReadPerM === p.cacheRead && existing.heldCacheWritePerM === p.cacheWrite && existing.heldSourceUrl === source.url;
+      const proposalId = alreadyHeld ? existing!.heldProposalId! : randomUUID();
       if (alreadyHeld) await write(provider, key, { lastCheckedAt: t, lastError: null });
       else {
         await write(provider, key, {
@@ -149,9 +154,11 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
           heldCacheWritePerM: p.cacheWrite,
           heldSourceUrl: source.url,
           heldAt: t,
+          heldProposalId: proposalId,
           heldToldAt: null,
           attempts: 0,
           nextTryAt: null,
+          failureToldAt: null,
           lastError: null,
           lastCheckedAt: t,
         });
@@ -160,7 +167,7 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
       if (alreadyHeld && existing?.heldToldAt) return "held";
       const previous = inUse ?? { input: base.input.hi, output: base.output.hi };
       const told = await tell(`price held card for ${provider}/${key}`, () => deps.onHeld?.({ provider, key, previous, previousFrom: inUse ? "last read price" : "built-in list", proposed, sourceUrl: source.url }));
-      if (told) await write(provider, key, { heldToldAt: now() });
+      if (told) await db.update(modelPrices).set({ heldToldAt: now() }).where(eq(modelPrices.heldProposalId, proposalId));
       return "held";
     }
     const changed = !inUse || !same(proposed, inUse) || existing?.cacheReadPerM !== p.cacheRead || existing?.cacheWritePerM !== p.cacheWrite;
@@ -174,17 +181,12 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
       sourceKind: source.kind,
       fetchedAt: changed || !existing?.fetchedAt ? t : existing.fetchedAt,
       lastCheckedAt: t,
-      heldInputPerM: null,
-      heldOutputPerM: null,
-      heldCacheReadPerM: null,
-      heldCacheWritePerM: null,
-      heldSourceUrl: null,
-      heldAt: null,
-      heldToldAt: null,
+      ...clearedHold,
       rejectedInputPerM: null,
       rejectedOutputPerM: null,
       attempts: 0,
       nextTryAt: null,
+      failureToldAt: null,
       lastError: null,
     });
     return changed ? "applied" : "unchanged";
@@ -202,10 +204,25 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
       lastError: reason,
       lastCheckedAt: t,
     });
-    if (status === "failed" && existing?.status !== "failed") {
-      await deps.onFailed?.({ provider, key, reason })?.catch((err: unknown) => log(`price lookup card failed for ${provider}/${key}: ${err instanceof Error ? err.message : String(err)}`));
-    }
+    if (status === "failed" && !existing?.failureToldAt) await deliverFailure({ provider, key, reason }, t);
     return { state: status, reason };
+  }
+
+  async function deliverFailure(failure: PriceFailure, checkedAt: Date) {
+    const notify = deps.onFailed;
+    if (!notify || !await tell(`price lookup card for ${failure.provider}/${failure.key}`, () => notify(failure))) return;
+    await db.update(modelPrices).set({ failureToldAt: now() }).where(and(
+      eq(modelPrices.provider, failure.provider), eq(modelPrices.model, failure.key),
+      eq(modelPrices.status, "failed"), eq(modelPrices.lastCheckedAt, checkedAt),
+    ));
+  }
+
+  async function retryFailureDelivery() {
+    if (!deps.onFailed) return;
+    const undelivered = await db.select().from(modelPrices).where(and(eq(modelPrices.status, "failed"), isNull(modelPrices.failureToldAt)));
+    for (const row of undelivered) {
+      if (row.lastError && row.lastCheckedAt) await deliverFailure({ provider: row.provider, key: row.model, reason: row.lastError }, row.lastCheckedAt);
+    }
   }
 
   /** Re-costs the earlier runs of a model whose price was just applied (one list_estimate row each, never a second). */
@@ -312,20 +329,31 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
         sql`coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0) + coalesce(${runs.cachedReadTokens}, 0) + coalesce(${runs.cachedWriteTokens}, 0) > 0`,
         notExists(db.select({ one: sql`1` }).from(costEvents).where(eq(costEvents.runId, runs.id))),
       ))
-      .limit(200);
+      .orderBy(fundingSources.provider, runs.model);
+    if (rows.length === 0) return 0;
+    const prices = await db.select({ provider: modelPrices.provider, model: modelPrices.model, input: modelPrices.inputPerM, output: modelPrices.outputPerM }).from(modelPrices);
+    const known = new Map(prices.map((row) => [JSON.stringify([row.provider, row.model]), row]));
+    const visited = new Set<string>();
     let started = 0;
+    let recovered = 0;
     for (const r of rows) {
       if (!r.model || isInfiniteModel(r.model)) continue;
       const provider = priceProviderOf(r.provider, r.model);
       if (!provider) continue;
       const key = priceKey(provider, r.model);
-      const row = await rowOf(provider, key);
+      const identity = JSON.stringify([provider, key]);
+      if (visited.has(identity)) continue;
+      visited.add(identity);
+      const row = known.get(identity);
       if (row) {
         // A run saved after the price was applied, so the re-cost made then did not see it.
-        if (row.inputPerM !== null) await recost(provider, key);
+        if (row.input !== null && row.output !== null && recovered < limit) {
+          await recost(provider, key);
+          recovered++;
+        }
         continue;
       }
-      if (started >= limit) break;
+      if (started >= limit) continue;
       started++;
       await ensure(r.provider, r.model).catch((err: unknown) => log(`price lookup for ${r.model} failed: ${err instanceof Error ? err.message : String(err)}`));
     }
@@ -437,22 +465,26 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
 
   /** One pass of the leader's minute loop: due retries, models seen with no price row, and the daily read when due. */
   async function tick(): Promise<void> {
+    await retryFailureDelivery();
     await retryDue();
     await sweepUnpriced();
     await refreshIfDue();
   }
 
   /** The CEO's answer on a held price: "apply" puts the new price in use, "keep" leaves the old one and remembers the refusal. */
-  async function decideHeld(provider: string, key: string, decision: "apply" | "keep"): Promise<{ ok: boolean; message: string }> {
+  async function decideHeld(provider: string, key: string, decision: "apply" | "keep", proposalId: string): Promise<{ ok: boolean; message: string }> {
     const row = await rowOf(provider, key);
     if (!row || row.heldInputPerM === null || row.heldOutputPerM === null) return { ok: false, message: `${provider}/${key} has no held price` };
-    const cleared = { heldInputPerM: null, heldOutputPerM: null, heldCacheReadPerM: null, heldCacheWritePerM: null, heldSourceUrl: null, heldAt: null, heldToldAt: null };
+    const stale = { ok: false, message: `The held price for ${provider}/${key} changed. List the held prices again before deciding.` };
+    if (row.heldProposalId !== proposalId) return stale;
+    const current = and(eq(modelPrices.provider, provider), eq(modelPrices.model, key), eq(modelPrices.heldProposalId, row.heldProposalId));
     if (decision === "keep") {
-      await write(provider, key, { ...cleared, rejectedInputPerM: row.heldInputPerM, rejectedOutputPerM: row.heldOutputPerM });
+      const [updated] = await db.update(modelPrices).set({ ...clearedHold, rejectedInputPerM: row.heldInputPerM, rejectedOutputPerM: row.heldOutputPerM }).where(current).returning({ model: modelPrices.model });
+      if (!updated) return stale;
       return { ok: true, message: `Kept the price in use for ${provider}/${key}; the held figure will not be held again while the provider still lists it.` };
     }
-    await write(provider, key, {
-      ...cleared,
+    const [updated] = await db.update(modelPrices).set({
+      ...clearedHold,
       status: "applied",
       inputPerM: row.heldInputPerM,
       outputPerM: row.heldOutputPerM,
@@ -462,7 +494,8 @@ export function modelPricesService(db: Db, deps: ModelPricesDeps = {}) {
       fetchedAt: now(),
       rejectedInputPerM: null,
       rejectedOutputPerM: null,
-    });
+    }).where(current).returning({ model: modelPrices.model });
+    if (!updated) return stale;
     await recost(provider, key);
     return { ok: true, message: `Applied the new price for ${provider}/${key}.` };
   }

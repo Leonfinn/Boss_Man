@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it } from "vitest";
+import { builtInReadOn } from "@boss-man/shared";
 import { SourceCard } from "../src/pages/Funding";
 import type { FundingStatus } from "../src/api";
 
@@ -51,7 +52,10 @@ afterAll(async () => {
 const scratch = process.env.BOSSMAN_SCRATCH;
 const shotPath = async (name: string) => (scratch ? (await import("node:path")).join(scratch, `funding-prices-used-${name}.png`) : null);
 
-const day = (n: number) => ({ day: `2026-12-0${n}`, runs: 2, tokens: { total: 1_000_000, input: 900_000, output: 100_000, cacheRead: 0, cacheWrite: 0 }, inputTokens: 900_000, outputTokens: 100_000, costMicros: 1_200_000 });
+const clock = Date.now();
+const checkedAt = new Date(clock).toISOString();
+const builtInSource = `Boss Man's built-in list, prices as of ${builtInReadOn("ollama")}`;
+const day = (n: number) => ({ day: new Date(clock - (8 - n) * 86_400_000).toISOString().slice(0, 10), runs: 2, tokens: { total: 1_000_000, input: 900_000, output: 100_000, cacheRead: 0, cacheWrite: 0 }, inputTokens: 900_000, outputTokens: 100_000, costMicros: 1_200_000 });
 const base = {
   credit: null,
   quota: [],
@@ -71,8 +75,8 @@ const row = (over: Record<string, unknown>) => ({
   cacheRead: null,
   source: "ollama.com/pricing",
   sourceKind: "own page",
-  fetchedAt: "2026-12-08T09:15:00.000Z",
-  lastCheckedAt: "2026-12-08T09:15:00.000Z",
+  fetchedAt: checkedAt,
+  lastCheckedAt: checkedAt,
   held: null,
   lastError: null,
   nextTryAt: null,
@@ -86,8 +90,8 @@ const withPrices: FundingStatus = {
   prices: {
     prices: [
       row({ model: "kimi-k3.1-pro", input: 2, output: 10, cacheRead: 0.2, lastError: "ollama.com could not be reached (timeout)" }),
-      row({ model: "mistral-large-4", status: "held", input: 2, output: 6, cacheRead: 0.2, sourceKind: "built-in list", source: "Boss Man's built-in list, prices as of 7 Dec 2026", held: { input: 9, output: 6, source: "ollama.com/pricing", at: "2026-12-08T09:15:00.000Z" } }),
-      row({ model: "ergo", input: 1.1, output: 3.3, cacheRead: 0.033, held: { input: 5, output: 3.3, source: "ollama.com/pricing", at: "2026-12-08T09:15:00.000Z" } }),
+      row({ model: "mistral-large-4", status: "held", input: 2, output: 6, cacheRead: 0.2, sourceKind: "built-in list", source: builtInSource, held: { input: 9, output: 6, source: "ollama.com/pricing", at: checkedAt } }),
+      row({ model: "ergo", input: 1.1, output: 3.3, cacheRead: 0.033, held: { input: 5, output: 3.3, source: "ollama.com/pricing", at: checkedAt } }),
       row({ model: "glm-5.4-with-a-very-long-model-name-that-keeps-going-to-test-wrapping", input: 1.4, output: 4.4, cacheRead: null, source: "github.com/BerriAI/litellm", sourceKind: "community catalogue" }),
       row({ model: "brand-new-model", status: "pending", lastError: "ollama.com could not be reached (offline)" }),
       row({ model: "gone-model", status: "failed", lastError: "ollama.com/pricing does not list gone-model" }),
@@ -140,7 +144,7 @@ describe.skipIf(!browser)("funding card prices used, in a real browser (BOS-3485
         expect(got.rows).toBe(6);
         expect(got.text).toMatch(/last checked/i);
         expect(got.text).toContain("Not updated at the last check: ollama.com could not be reached (timeout). The price shown stays in use.");
-        expect(got.text).toContain("Boss Man's built-in list, prices as of 7 Dec 2026");
+        expect(got.text).toContain(builtInSource);
         expect(got.foldInside).toBe(true);
         expect(got.wrapInside).toBe(true);
         expect(got.text).toContain("$2.00");

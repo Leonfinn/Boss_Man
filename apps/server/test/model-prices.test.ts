@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { openPglite } from "../src/db/client.js";
 import { companies, costEvents, fundingSources, modelPrices, runs } from "../src/db/schema.js";
-import { checkEndedRun, checkUnpricedRun, NO_LIST_PRICE_CHECK, repriceRunsOnSourceChange, repriceUnpricedRuns, unpricedGoneReason } from "../src/services/cost-check.js";
+import { checkEndedRun, checkUnpricedRun, coverageFromRows, NO_LIST_PRICE_CHECK, repriceRunsOnSourceChange, repriceUnpricedRuns, unpricedGoneReason } from "../src/services/cost-check.js";
 import { fetchedPriceFor } from "../src/services/model-price-read.js";
 import { FAILED_RETRY_MS, MAX_ATTEMPTS, modelPricesService, PRICE_REFRESH_KEY, RETRY_DELAYS_MS, type PriceFailure, type PriceHeld, type PriceUnread } from "../src/services/model-prices.js";
 import { PriceSourceError } from "../src/services/price-sources.js";
@@ -99,11 +99,40 @@ describe("a run still unpriced after its model's price was applied", () => {
     expect(reads).toBe(before);
   });
 
+  it("finds a late run behind 200 unresolved price keys", async () => {
+    const svc = service();
+    const late = await lateRun(svc);
+    const missing = Array.from({ length: 200 }, (_, i) => `a-missing-${i}`);
+    await db.insert(modelPrices).values(missing.map((model) => ({ provider: "ollama", model, status: "pending" })));
+    await db.insert(runs).values(missing.map((model) => ({ companyId, model, fundingSourceId: ollamaSource, startedAt: new Date(clock), endedAt: new Date(clock), inputTokens: 1, costCheck: NO_LIST_PRICE_CHECK })));
+    expect(await svc.sweepUnpriced()).toBe(0);
+    expect(await costRows(late)).toHaveLength(1);
+  });
+
   it("is costed at the fetched price by the moved-run reprice at start-up", async () => {
     const late = await lateRun(service());
     await repriceRunsOnSourceChange(db, { since: new Date(0) });
     expect((await costRows(late)).map((r) => r.costMicros)).toEqual([1_430_000]);
   });
+
+  it.each([true, false])("gates the fetched-price cache by funding kind (subscription first: %s)", async (subscriptionFirst) => {
+    const [other] = await db.insert(companies).values({ name: "Other" }).returning();
+    const [api] = await db.insert(fundingSources).values({ name: "Anthropic API", kind: "api_payg", provider: "anthropic" }).returning();
+    const model = "claude-unlisted-test-model";
+    await db.insert(modelPrices).values({ provider: "anthropic", model: "unlisted-test-model", status: "applied", inputPerM: 4, outputPerM: 20 });
+    const subscription = await unpricedRun(model, subscriptionSource, new Date(clock - (subscriptionFirst ? 3_000 : 1_000)));
+    const dollar = await unpricedRun(model, api!.id, new Date(clock - 2_000));
+    await db.update(runs).set({ companyId: other!.id }).where(eq(runs.id, dollar));
+    await repriceUnpricedRuns(db);
+    expect(await costRows(subscription)).toHaveLength(0);
+    expect((await costRows(dollar)).map((event) => event.costMicros)).toEqual([6_000_000]);
+  });
+});
+
+it("keeps pending and failed runs separate when their displayed models match", () => {
+  const run = { model: "acme/ergo", check: NO_LIST_PRICE_CHECK, n: 1, tokens: 50 };
+  const coverage = coverageFromRows([{ ...run, provider: "ollama" }, { ...run, provider: "openrouter" }], [{ provider: "ollama", model: "ergo" }]);
+  expect(coverage).toMatchObject({ unpricedRuns: 2, lookingUp: ["acme/ergo"], lookingUpRuns: 1, unknownModels: ["acme/ergo"] });
 });
 
 describe("a run on a model with no price", () => {
@@ -210,6 +239,36 @@ describe("when every lookup fails", () => {
     expect(failures).toHaveLength(1);
   });
 
+  it("resumes pending work over the retained database and refreshes costs unattended for a week", async () => {
+    const run = await unpricedRun("ollama-cloud/ergo");
+    reach = false;
+    await service().beforeRunEvent({ type: "run.ended", runId: run });
+    const restarted = service();
+    for (let n = 1; n < MAX_ATTEMPTS; n++) {
+      clock = (await rowFor("ergo"))!.nextTryAt!.getTime();
+      await restarted.tick();
+    }
+    expect(failures).toHaveLength(1);
+    reach = true;
+    clock = (await rowFor("ergo"))!.nextTryAt!.getTime();
+    for (let day = 0; day < 7; day++, clock += FAILED_RETRY_MS) {
+      await restarted.tick();
+      expect((await rowFor("ergo"))!.lastCheckedAt!.getTime()).toBe(clock);
+      expect((await costRows(run)).map((event) => event.costMicros)).toEqual([1_430_000]);
+    }
+    expect(await unpricedGoneReason(db, { fundingSourceId: ollamaSource, model: "ollama-cloud/ergo", sourceKind: "api_payg" })).toContain("has a price");
+    expect(failures).toHaveLength(1);
+  });
+
+  it("delivers a committed failed lookup on the first tick after a restart", async () => {
+    await db.insert(modelPrices).values({ provider: "ollama", model: "ergo", status: "failed", lastCheckedAt: new Date(clock), lastError: "offline", nextTryAt: new Date(clock + FAILED_RETRY_MS) });
+    const restarted = service();
+    await restarted.tick();
+    await restarted.tick();
+    expect(failures).toEqual([{ provider: "ollama", key: "ergo", reason: "offline" }]);
+    expect((await rowFor("ergo"))!.failureToldAt).not.toBeNull();
+  });
+
   it("picks the price up by itself once the provider can be read again, and costs the earlier run", async () => {
     reach = false;
     const run = await unpricedRun("ollama-cloud/ergo");
@@ -280,7 +339,7 @@ describe("a price that moves by more than 2x", () => {
     await priceInUse(0.8, 10);
     const svc = service();
     await svc.refreshAll();
-    expect((await svc.decideHeld("ollama", "kimi-k3.1-pro", "keep")).ok).toBe(true);
+    expect((await svc.decideHeld("ollama", "kimi-k3.1-pro", "keep", (await rowFor("kimi-k3.1-pro"))!.heldProposalId!)).ok).toBe(true);
     await svc.refreshAll();
     expect(await rowFor("kimi-k3.1-pro")).toMatchObject({ inputPerM: 0.8, heldInputPerM: null });
     expect(held).toHaveLength(1);
@@ -290,9 +349,20 @@ describe("a price that moves by more than 2x", () => {
     clock += 120_000; // past the minute a read page is reused for
     await svc.refreshAll();
     expect(held).toHaveLength(2);
-    expect((await svc.decideHeld("ollama", "kimi-k3.1-pro", "apply")).ok).toBe(true);
+    const superseded = (await rowFor("kimi-k3.1-pro"))!.heldProposalId!;
+    page = page.replace("$4.00", "$2.00");
+    clock += 120_000;
+    await svc.refreshAll();
+    expect(await svc.listHeld()).toHaveLength(0);
+    expect((await svc.decideHeld("ollama", "kimi-k3.1-pro", "apply", superseded)).ok).toBe(false);
+    page = page.replace("$2.00", "$4.00");
+    clock += 120_000;
+    await svc.refreshAll();
+    const current = (await rowFor("kimi-k3.1-pro"))!.heldProposalId!;
+    expect((await svc.decideHeld("ollama", "kimi-k3.1-pro", "apply", superseded)).ok).toBe(false);
+    expect((await svc.decideHeld("ollama", "kimi-k3.1-pro", "apply", current)).ok).toBe(true);
     expect(await rowFor("kimi-k3.1-pro")).toMatchObject({ inputPerM: 4, heldInputPerM: null });
-    expect((await svc.decideHeld("ollama", "kimi-k3.1-pro", "apply")).ok).toBe(false);
+    expect((await svc.decideHeld("ollama", "kimi-k3.1-pro", "apply", current)).ok).toBe(false);
   });
 
   it("holds a first read that is more than 2x away from the built-in list, and keeps using the built-in list", async () => {
@@ -310,7 +380,7 @@ describe("a price that moves by more than 2x", () => {
     await svc.ensure("ollama", "ollama-cloud/kimi-k3.1-pro");
     const builtIn = { input: 2, output: 10, sourceKind: "built-in list", source: "Boss Man's built-in list, prices as of 7 Dec 2026" };
     expect((await svc.view("ollama")).prices).toEqual([expect.objectContaining({ ...builtIn, status: "held", held: expect.objectContaining({ input: 9 }) })]);
-    await svc.decideHeld("ollama", "kimi-k3.1-pro", "keep");
+    await svc.decideHeld("ollama", "kimi-k3.1-pro", "keep", (await rowFor("kimi-k3.1-pro"))!.heldProposalId!);
     expect((await svc.view("ollama")).prices).toEqual([expect.objectContaining({ ...builtIn, held: null })]);
   });
 

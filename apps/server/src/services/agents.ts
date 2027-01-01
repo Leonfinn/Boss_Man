@@ -950,10 +950,11 @@ export function agentsService(db: Db, opts: { now?: () => Date; notify?: Notify;
       // Subscription use isn't money (as the `money` total), so it is left out, or a plan run on an unpriced model
       // would raise a false note beside a correct API figure.
       const perAgentCostCheck = await db
-        .select({ agentId: runs.agentId, check: runs.costCheck, model: runs.model, n: sql<number>`count(*)::int`, tokens: sql<string>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)` })
+        .select({ agentId: runs.agentId, check: runs.costCheck, model: runs.model, provider: fundingSources.provider, n: sql<number>`count(*)::int`, tokens: sql<string>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)` })
         .from(runs)
+        .leftJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
         .where(and(eq(runs.companyId, companyId), gte(runs.startedAt, monthStart), sql`not ${servedByKind("subscription", monthStart)}`))
-        .groupBy(runs.agentId, runs.costCheck, runs.model);
+        .groupBy(runs.agentId, runs.costCheck, runs.model, fundingSources.provider);
       const pending = await pendingPrices(db); // BOS-3485: prices being looked up read "price being looked up", not "no price known"
       const coverageOf = (agentId: string | null): PricedCoverage => coverageFromRows(perAgentCostCheck.filter((r) => r.agentId === agentId), pending);
       return rows

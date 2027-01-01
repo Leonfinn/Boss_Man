@@ -1208,6 +1208,7 @@ export const modelPrices = pgTable(
     heldCacheWritePerM: doublePrecision("held_cache_write_per_m"),
     heldSourceUrl: text("held_source_url"),
     heldAt: timestamp("held_at", { withTimezone: true }),
+    heldProposalId: uuid("held_proposal_id"),
     /** When the CEO was told about the held figure; null while nobody has been, so the next daily read tries again. */
     heldToldAt: timestamp("held_told_at", { withTimezone: true }),
     /** A held price the CEO chose not to apply: the same figure is not held again by the next daily read. */
@@ -1215,6 +1216,7 @@ export const modelPrices = pgTable(
     rejectedOutputPerM: doublePrecision("rejected_output_per_m"),
     attempts: integer("attempts").notNull().default(0),
     nextTryAt: timestamp("next_try_at", { withTimezone: true }),
+    failureToldAt: timestamp("failure_told_at", { withTimezone: true }),
     lastError: text("last_error"),
     createdAt: createdAt(),
   },

@@ -111,11 +111,16 @@ export function usage(r: RunRow) {
         }
       : base;
   // BOS-3381: a run on a model with no price is stored at $0; say so for that row instead of a bare $0.00.
-  if (r.fundingKind !== "subscription")
+  if (r.fundingKind !== "subscription") {
+    const model = r.model ?? "this model";
+    const title = r.costCheck !== NO_LIST_PRICE_CHECK ? undefined : r.priceLookingUp
+      ? `Boss Man is looking up the price for ${model}. This run’s cost isn’t counted yet.`
+      : `No price known for ${model}. This run’s cost isn’t counted.`;
     return withMem({
       text: moneyText(r.costMicros ?? 0, runCoverage(r)),
-      title: r.costCheck === NO_LIST_PRICE_CHECK ? `No price known for ${r.model ?? "this model"}: cost not counted` : undefined,
+      title,
     });
+  }
   // Runs from before token counts were recorded (R67) still show what paid for them.
   if (r.inputTokens == null || r.outputTokens == null)
     return withMem({ text: "Subscription", title: "Paid by the subscription. This run's token use wasn't recorded." });

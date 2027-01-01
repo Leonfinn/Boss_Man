@@ -3,6 +3,25 @@ export const MICROS_PER_USD = 1_000_000;
 
 export const usdToMicros = (usd: number): number => Math.round(usd * MICROS_PER_USD);
 
+/** The price coverage note shared by money figures and scheduled summaries. */
+export function unpricedCostNote(coverage: { pricedRuns: number; unpricedRuns: number; unpricedModels: string[]; lookingUp?: string[]; lookingUpRuns?: number; unknownModels?: string[] }): string {
+  const { pricedRuns, unpricedRuns, unpricedModels, lookingUp, unknownModels } = coverage;
+  const count = (n: number) => `${n} run${n === 1 ? "" : "s"}`;
+  if (lookingUp?.length && unknownModels?.length && coverage.lookingUpRuns) {
+    const pending = coverage.lookingUpRuns;
+    const unknown = unpricedRuns - pending;
+    return `${count(pending)} on ${lookingUp.join(", ")}: price being looked up. ${count(unknown)} on ${unknownModels.join(", ")}: no price known. Costs not counted.`;
+  }
+  if (unpricedModels.length && unpricedModels.every((model) => lookingUp?.includes(model))) {
+    return pricedRuns > 0
+      ? `${count(unpricedRuns)} on ${unpricedModels.join(", ")} not counted yet: price being looked up`
+      : "price being looked up: cost not counted yet";
+  }
+  return pricedRuns > 0
+    ? `${count(unpricedRuns)} on ${unpricedModels.join(", ")} ${unpricedRuns === 1 ? "has" : "have"} no price: not counted`
+    : "no price known: cost not counted";
+}
+
 export type Bounds = { start: Date | null; end: Date | null };
 
 function daysInMonthUtc(year: number, month: number): number {

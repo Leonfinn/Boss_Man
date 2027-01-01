@@ -27,8 +27,7 @@ describe("moneyParts / moneyText (BOS-3381)", () => {
     const looking = cov({ runs: 5, pricedRuns: 3, unpricedRuns: 2, unpricedModels: ["kimi-k3.1-pro"], lookingUp: ["kimi-k3.1-pro"] });
     expect(moneyParts(12_340_000, looking).note).toBe("2 runs on kimi-k3.1-pro not counted yet: price being looked up");
     expect(moneyText(0, cov({ runs: 4, unpricedRuns: 4, unpricedModels: ["m"], lookingUp: ["m"] }))).toBe("price being looked up: cost not counted yet");
-    // A model whose lookup failed is the last resort and keeps the old words, even beside one still being looked up.
-    expect(moneyText(0, cov({ runs: 4, unpricedRuns: 4, unpricedModels: ["m", "n"], lookingUp: ["m"] }))).toBe("no price known: cost not counted");
+    expect(moneyText(12_340_000, cov({ runs: 3, pricedRuns: 1, unpricedRuns: 2, unpricedModels: ["ergo", "acme/ergo"], lookingUp: ["ergo"], lookingUpRuns: 1, unknownModels: ["acme/ergo"] }))).toBe("$12.34 counted · 1 run on ergo: price being looked up. 1 run on acme/ergo: no price known. Costs not counted.");
   });
 
   it("with no priced runs at all shows no figure, only 'no price known: cost not counted'", () => {
@@ -58,6 +57,12 @@ describe("MoneyFigure render (BOS-3381)", () => {
 });
 
 describe("runCoverage (BOS-3381)", () => {
+  it("shows the run's cost as pending, unknown and then priced as its state changes", () => {
+    const run = { model: "kimi", costCheck: "skipped:no_list_price" };
+    expect(moneyText(0, runCoverage({ ...run, priceLookingUp: true }))).toBe("price being looked up: cost not counted yet");
+    expect(moneyText(0, runCoverage(run))).toBe("no price known: cost not counted");
+    expect(moneyText(12_340_000, runCoverage({ ...run, costCheck: "ok" }))).toBe("$12.34");
+  });
   it("is unpriced when the run's own check says no list price", () => {
     expect(runCoverage({ model: "kimi", costCheck: "skipped:no_list_price", inputTokens: 5, outputTokens: 6 })).toMatchObject({ unpricedRuns: 1, pricedRuns: 0, unpricedModels: ["kimi"], unpricedTokens: 11 });
   });

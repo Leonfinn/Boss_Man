@@ -30,7 +30,7 @@ async function setup() {
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
   const [worker] = await db.insert(agents).values({ companyId: company.id, name: "Zippy", role: "worker", agentKind: "claude" }).returning();
   const [source] = await db.insert(fundingSources).values({ name: "Ollama", kind: "api_payg", provider: "ollama" }).returning();
-  return { ...built, db, close, base, company, ceo, worker: worker!, source: source! };
+  return { ...built, db, close, base, company, ceo, worker: worker!, source: source!, req };
 }
 beforeEach(async () => {
   page = table([["ergo", "$5.00", "$0.05", "$3.30"], ...filler]);
@@ -42,8 +42,8 @@ afterEach(async () => {
   await ctx.close();
 });
 
-const call = async (agentId: string, args: Record<string, unknown>) => {
-  const token = await issueRunToken(ctx.db, { companyId: ctx.company.id, agentId, runId: randomUUID() });
+const call = async (agentId: string, args: Record<string, unknown>, companyId = ctx.company.id) => {
+  const token = await issueRunToken(ctx.db, { companyId, agentId, runId: randomUUID() });
   const c = new Client({ name: "t", version: "0" });
   await c.connect(new StreamableHTTPClientTransport(new URL(`http://${ctx.base}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
   try {
@@ -89,7 +89,13 @@ describe("a held price", () => {
     const listed = await call(ctx.ceo.id, { action: "list" });
     expect(JSON.parse(listed.content[0]!.text)).toEqual([expect.objectContaining({ provider: "ollama", model: "ergo", input: 1.1, held: expect.objectContaining({ input: 5, output: 3.3 }) })]);
 
-    const applied = await call(ctx.ceo.id, { action: "apply", priceProvider: "ollama", priceModel: "ergo" });
+    const [proposal] = JSON.parse(listed.content[0]!.text);
+    const apply = { action: "apply", priceProvider: "ollama", priceModel: "ergo", proposalId: proposal.proposalId };
+    const other = (await ctx.req("POST", "/api/companies", { name: "Other Co" })).json() as { company: { id: string }; ceo: { id: string } };
+    expect((await call(other.ceo.id, { action: "list" }, other.company.id)).isError).toBe(true);
+    expect((await call(other.ceo.id, apply, other.company.id)).isError).toBe(true);
+    expect((await call(ctx.ceo.id, { ...apply, proposalId: randomUUID() })).isError).toBe(true);
+    const applied = await call(ctx.ceo.id, apply);
     expect(applied.isError).toBeFalsy();
     expect((await ctx.db.select().from(modelPrices))[0]).toMatchObject({ inputPerM: 5, heldInputPerM: null });
 
@@ -104,7 +110,9 @@ describe("a held price", () => {
   it("keep leaves the price in use and the same figure is not held, and so not raised, again", async () => {
     await seedInUse();
     await ctx.modelPrices.refreshAll();
-    expect((await call(ctx.ceo.id, { action: "keep", priceProvider: "ollama", priceModel: "ergo" })).isError).toBeFalsy();
+    const listed = await call(ctx.ceo.id, { action: "list" });
+    const [proposal] = JSON.parse(listed.content[0]!.text);
+    expect((await call(ctx.ceo.id, { action: "keep", priceProvider: "ollama", priceModel: "ergo", proposalId: proposal.proposalId })).isError).toBeFalsy();
     clock.at += 86_400_000;
     await ctx.modelPrices.refreshAll();
     expect((await ctx.db.select().from(modelPrices))[0]).toMatchObject({ inputPerM: 1.1, heldInputPerM: null, rejectedInputPerM: 5 });

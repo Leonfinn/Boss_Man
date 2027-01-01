@@ -3,6 +3,7 @@
 // The weekly switch, address and last-sent time sit in the settings table (one key per company), so a restart
 // neither forgets the switch nor sends the same week twice.
 import { and, eq, gte, isNotNull, lt, sql } from "drizzle-orm";
+import { unpricedCostNote } from "@boss-man/shared";
 import { z } from "zod";
 import type { Db } from "../db/client.js";
 import { companies, costEvents, decisions, features, runs, settings, tickets } from "../db/schema.js";
@@ -36,10 +37,7 @@ const hours = (ms: number) => {
  */
 export function moneyWithCoverage(micros: number, coverage?: PricedCoverage): string {
   if (!coverage || coverage.unpricedRuns <= 0) return usd(micros);
-  const note =
-    coverage.pricedRuns > 0
-      ? `${coverage.unpricedRuns} run${coverage.unpricedRuns === 1 ? "" : "s"} on ${coverage.unpricedModels.join(", ")} ${coverage.unpricedRuns === 1 ? "has" : "have"} no price: not counted`
-      : "no price known: cost not counted";
+  const note = unpricedCostNote(coverage);
   const priced = coverage.pricedRuns > 0 || micros > 0 ? usd(micros) : null;
   return priced ? `${priced} counted · ${note}` : note;
 }

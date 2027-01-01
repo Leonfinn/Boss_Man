@@ -7529,6 +7529,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "failure_told_at": {
+          "name": "failure_told_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "held_proposal_id": {
+          "name": "held_proposal_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "held_told_at": {
           "name": "held_told_at",
           "type": "timestamp with time zone",

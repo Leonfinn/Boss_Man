@@ -184,8 +184,11 @@ export async function repriceUnpricedRuns(
       const tokens = { input: r.input ?? 0, output: r.output ?? 0, cacheRead: r.cacheRead ?? 0, cacheWrite: r.cacheWrite ?? 0 };
       // BOS-3485: a price fetched from the provider (a dollar-measured source only) wins over the built-in list.
       const cacheKey = `${r.provider ?? ""}|${r.model ?? ""}`;
-      if (!fetchedCache.has(cacheKey)) fetchedCache.set(cacheKey, r.kind && DOLLAR_KINDS.includes(r.kind) ? await fetchedPriceFor(db, r.provider, r.model) : null);
-      const fetched = fetchedCache.get(cacheKey);
+      let fetched;
+      if (r.kind && DOLLAR_KINDS.includes(r.kind)) {
+        if (!fetchedCache.has(cacheKey)) fetchedCache.set(cacheKey, await fetchedPriceFor(db, r.provider, r.model));
+        fetched = fetchedCache.get(cacheKey);
+      }
       const costMicros = standardCostMicros(r.model, tokens, r.provider ?? null, fetched);
       // A price read as free (OpenRouter's ":free" models) settles the run with no cost row, or it would be retried for good.
       const free = costMicros === 0 && fetched != null;
@@ -380,7 +383,8 @@ export async function repriceUnpricedRunsOnce(db: Db, log: (message: string) => 
 }
 
 /** The stuck-work fault key for one funding source and model (BOS-3383): the source's id, so a rename keeps the card. */
-export const unpricedModelKey = (fundingSourceId: string, model: string) => `unpriced_model:${fundingSourceId}:${model}`;
+export const unpricedModelKey = (fundingSourceId: string, model: string, companyId?: string) =>
+  companyId ? `unpriced_model:${companyId}:${fundingSourceId}:${model}` : `unpriced_model:${fundingSourceId}:${model}`;
 
 export type UnpricedFinding = { companyId: string; fundingSourceId: string; sourceKind: string; model: string; question: string };
 
@@ -443,30 +447,24 @@ export async function checkUnpricedRun(tx: Handle, runId: string): Promise<Unpri
  */
 export async function unpricedFindingsFor(db: Db, price: { provider: string; key: string }, reason: string | null): Promise<UnpricedFinding[]> {
   const rows = await db
-    .select({ companyId: runs.companyId, model: runs.model, sourceId: runs.fundingSourceId, sourceName: fundingSources.name, sourceKind: fundingSources.kind, sourceProvider: fundingSources.provider, agent: agents.name })
+    .selectDistinctOn([runs.companyId, runs.fundingSourceId, runs.model], { companyId: runs.companyId, model: runs.model, sourceId: runs.fundingSourceId, sourceName: fundingSources.name, sourceKind: fundingSources.kind, sourceProvider: fundingSources.provider, agent: agents.name })
     .from(runs)
     .innerJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
     .leftJoin(agents, eq(agents.id, runs.agentId))
-    .where(and(eq(runs.costCheck, NO_LIST_PRICE_CHECK), gte(runs.startedAt, new Date(Date.now() - 90 * 86_400_000))))
-    .orderBy(desc(runs.startedAt))
-    .limit(2000);
-  // not state: a local of this one call
-  const seen = new Set<string>();
+    .where(and(eq(runs.costCheck, NO_LIST_PRICE_CHECK), inArray(fundingSources.kind, [...DOLLAR_KINDS] as Array<(typeof fundingSources.kind.enumValues)[number]>), gte(runs.startedAt, new Date(Date.now() - 90 * 86_400_000))))
+    .orderBy(runs.companyId, runs.fundingSourceId, runs.model, desc(runs.startedAt));
   const out: UnpricedFinding[] = [];
   for (const r of rows) {
     if (!r.model || !r.sourceId || !DOLLAR_KINDS.includes(r.sourceKind)) continue;
     const provider = priceProviderOf(r.sourceProvider, r.model);
     if (provider !== price.provider || priceKey(provider, r.model) !== price.key) continue;
-    const dedupe = `${r.sourceId}|${r.model}`;
-    if (seen.has(dedupe)) continue;
-    seen.add(dedupe);
     out.push({ companyId: r.companyId, fundingSourceId: r.sourceId, sourceKind: r.sourceKind, model: r.model, question: unpricedQuestion(r.model, r.sourceName, provider, r.agent, reason) });
   }
   return out;
 }
 
 /** Raises the one CEO fault per funding source and model (raises with the same key fold into the open card; it closes itself, DR-016). */
-export async function raiseUnpricedAlert(raise: (input: Record<string, unknown>) => Promise<unknown>, a: UnpricedFinding): Promise<void> {
+export async function raiseUnpricedAlert(raise: (input: Record<string, unknown>) => Promise<unknown>, a: UnpricedFinding, propagateFailure = false): Promise<void> {
   try {
     await raise({
       companyId: a.companyId,
@@ -474,11 +472,12 @@ export async function raiseUnpricedAlert(raise: (input: Record<string, unknown>)
       question: a.question,
       from: "ceo",
       why: "a model with no price is left out of every spending figure and limit, so the CEO checks the reason",
-      dedupeKey: unpricedModelKey(a.fundingSourceId, a.model),
+      dedupeKey: unpricedModelKey(a.fundingSourceId, a.model, a.companyId),
       clearWhen: [{ kind: "unpricedModelGone", fundingSourceId: a.fundingSourceId, model: a.model, sourceKind: a.sourceKind }],
       context: { type: "question" },
     });
   } catch (err) {
+    if (propagateFailure) throw err;
     console.warn(`unpriced model alert failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
@@ -554,6 +553,8 @@ export type PricedCoverage = {
    * retried), so the screens say "price being looked up" and not "no price known". Missing from an older server.
    */
   lookingUp?: string[];
+  lookingUpRuns?: number;
+  unknownModels?: string[];
 };
 
 /** The prices whose lookup is pending (provider and key), read once per request and handed to `coverageFromRows`. */
@@ -564,7 +565,10 @@ export async function pendingPrices(db: Pick<Db, "select">): Promise<PendingPric
 }
 
 /** Whether a run's model (as the run recorded it) is one of the prices being looked up. */
-export const isLookingUp = (model: string, pending: PendingPrices): boolean => pending.some((p) => priceKey(p.provider, model) === p.model);
+export function isLookingUp(model: string, sourceProvider: string | null, pending: PendingPrices): boolean {
+  const provider = priceProviderOf(sourceProvider, model);
+  return provider != null && pending.some((p) => p.provider === provider && p.model === priceKey(provider, model));
+}
 
 /**
  * The coverage of a run-derived money total (BOS-3381): runs, the priced/unpriced split, the unpriced models and their
@@ -575,10 +579,11 @@ export const isLookingUp = (model: string, pending: PendingPrices): boolean => p
  */
 export async function pricedCoverage(db: Db, where: ReturnType<typeof and>): Promise<PricedCoverage> {
   const rows = await db
-    .select({ model: runs.model, check: runs.costCheck, n: sql<number>`count(*)::int`, tokens: sql<string>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)` })
+    .select({ model: runs.model, provider: fundingSources.provider, check: runs.costCheck, n: sql<number>`count(*)::int`, tokens: sql<string>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)` })
     .from(runs)
+    .leftJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
     .where(where)
-    .groupBy(runs.model, runs.costCheck);
+    .groupBy(runs.model, runs.costCheck, fundingSources.provider);
   return coverageFromRows(rows, rows.some((r) => isUnpricedCheck(r.check)) ? await pendingPrices(db) : []);
 }
 
@@ -586,8 +591,10 @@ export async function pricedCoverage(db: Db, where: ReturnType<typeof and>): Pro
  * The same coverage from rows already grouped by `(model, costCheck)` with a count and token sum, so a caller that reads
  * many groups in one query (the Agents page, one row per agent and check) can still use the one rule instead of a copy.
  */
-export function coverageFromRows(rows: ReadonlyArray<{ model: string | null; check: string | null; n: number | string; tokens: number | string }>, pending: PendingPrices = []): PricedCoverage {
+export function coverageFromRows(rows: ReadonlyArray<{ model: string | null; provider?: string | null; check: string | null; n: number | string; tokens: number | string }>, pending: PendingPrices = []): PricedCoverage {
   const out: PricedCoverage = { runs: 0, pricedRuns: 0, unpricedRuns: 0, unpricedModels: [], unpricedTokens: 0 };
+  const lookingUp = new Set<string>();
+  const unknown = new Set<string>();
   for (const r of rows) {
     const n = Number(r.n);
     out.runs += n;
@@ -597,12 +604,18 @@ export function coverageFromRows(rows: ReadonlyArray<{ model: string | null; che
       out.unpricedTokens += Number(r.tokens ?? 0);
       const model = r.model ?? "unknown model";
       if (!out.unpricedModels.includes(model)) out.unpricedModels.push(model);
+      if (r.model && isLookingUp(r.model, r.provider ?? null, pending)) {
+        lookingUp.add(model);
+        out.lookingUpRuns = (out.lookingUpRuns ?? 0) + n;
+      } else {
+        unknown.add(model);
+      }
     }
   }
   out.unpricedModels.sort();
   // BOS-3485: only added when a model's price is being looked up, so every other figure keeps its old shape.
-  const looking = out.unpricedModels.filter((m) => isLookingUp(m, pending));
-  if (looking.length) out.lookingUp = looking;
+  if (lookingUp.size) out.lookingUp = [...lookingUp].sort();
+  if (lookingUp.size && unknown.size) out.unknownModels = [...unknown].sort();
   return out;
 }
 

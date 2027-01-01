@@ -4,10 +4,11 @@
 // card, and a different model or a subscription source behaves as the rules say.
 import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { costEvents, decisions, fundingSources, modelPrices, runners, runs } from "../src/db/schema.js";
+import { MAX_ATTEMPTS } from "../src/services/model-prices.js";
 
 let ctx: Awaited<ReturnType<typeof setup>> | undefined;
 afterEach(async () => {
@@ -27,10 +28,13 @@ async function setup(page?: string) {
     if (site.page !== undefined && String(url) === "https://ollama.com/pricing") return new Response(site.page, { status: 200, headers: { "content-type": "text/html" } });
     throw new Error("getaddrinfo ENOTFOUND");
   }) as unknown as typeof fetch;
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: fetchStub, priceLookups: true, now: () => new Date(clock.at) });
+  const master = { version: 1, key: randomBytes(32) };
+  const start = () => buildApp({ db, master, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", fetch: fetchStub, priceLookups: true, now: () => new Date(clock.at) });
+  const built = await start();
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
   const cookie = `bm_session=${s.cookies.find((c) => c.name === "bm_session")!.value}`;
-  const req = (method: "GET" | "POST", url: string, payload?: unknown) => built.app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
+  let app = built.app;
+  const req = (method: "GET" | "POST", url: string, payload?: unknown) => app.inject({ method, url, headers: { cookie }, ...(payload !== undefined ? { payload: payload as object } : {}) });
   const { company, ceo } = (await req("POST", "/api/companies", { name: "App Co" })).json() as { company: { id: string }; ceo: { id: string } };
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const [runnerRow] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
@@ -52,13 +56,18 @@ async function setup(page?: string) {
     }
   }
   const faults = async () => (await db.select().from(decisions).where(eq(decisions.companyId, company.id))).filter((d) => (d.context as { fault?: { kind?: string } } | null)?.fault?.kind === "unpriced_model");
-  return { ...built, db, close, company, endRun, retryAll, faults, reads, site, clock, req };
+  return { ...built, get app() { return app; }, db, close, company, endRun, retryAll, faults, reads, site, clock, req, async restart() {
+    await app.close();
+    const next = await start();
+    app = next.app;
+    return next.modelPrices;
+  } };
 }
 
 describe("the unpriced-model fault, from a run's end", () => {
   it("raises one CEO card only after every retry of the price lookup failed, folds the second run into it, and raises another for a second model", async () => {
     const c = (ctx = await setup());
-    const [credit] = await c.db.insert(fundingSources).values({ name: "Ollama credit", kind: "api_credit", provider: "ollama", monthlyGrantMicros: 60_000_000, cycleAnchor: new Date("2026-11-01T00:00:00Z") }).returning();
+    const [credit] = await c.db.insert(fundingSources).values({ name: "Ollama credit", kind: "api_credit", provider: "ollama", monthlyGrantMicros: 60_000_000, cycleAnchor: new Date(c.clock.at - 86_400_000) }).returning();
 
     // BOS-3377 prices Ollama Cloud's own models from Ollama's table, so an Ollama run is not the unpriced case.
     await c.endRun(credit!.id, "kimi-k3.1-pro");
@@ -78,7 +87,7 @@ describe("the unpriced-model fault, from a run's end", () => {
     expect(first[0]!.question).toContain('"Ollama credit"');
     expect(first[0]!.question).toContain("Reason: ollama.com could not be reached");
     expect(first[0]!.status).toBe("open");
-    expect((first[0]!.context as { fault: { key: string } }).fault.key).toBe(`unpriced_model:${credit!.id}:unpriced-model-one`);
+    expect((first[0]!.context as { fault: { key: string } }).fault.key).toBe(`unpriced_model:${c.company.id}:${credit!.id}:unpriced-model-one`);
     expect((first[0]!.context as { clearWhen: unknown[] }).clearWhen).toEqual([{ kind: "unpricedModelGone", fundingSourceId: credit!.id, model: "unpriced-model-one", sourceKind: "api_credit" }]);
 
     // The same source and model again: the lookup has already failed, so the run's end raises at once, into the open card.
@@ -113,9 +122,39 @@ describe("a run on a model the built-in list lacks, when the provider's page can
     ["d", "$1", "-", "$2"],
   ].map(([m, i, c2, o]) => `<tr><td>${m}</td><td>${i}</td><td>${c2}</td><td>${o}</td></tr>`).join("")}</table>`;
 
+  it("resumes a pending lookup after an app restart, alerts both companies and closes the faults after recovery", async () => {
+    const c = (ctx = await setup());
+    const [source] = await c.db.insert(fundingSources).values({ name: "Ollama", kind: "api_payg", provider: "ollama" }).returning();
+    const model = "unpriced-model-one";
+    const first = await c.endRun(source!.id, model);
+    const { company: other } = (await c.req("POST", "/api/companies", { name: "Other Co" })).json() as { company: { id: string } };
+    const [second] = await c.db.insert(runs).values({ companyId: other.id, model, fundingSourceId: source!.id, startedAt: new Date(c.clock.at), endedAt: new Date(c.clock.at), inputTokens: 1_000_000, costCheck: "skipped:no_list_price" }).returning();
+    const price = async () => (await c.db.select().from(modelPrices).where(eq(modelPrices.model, model)))[0]!;
+    expect((await price()).status).toBe("pending");
+    const pricing = await c.restart();
+    for (let attempt = 1; attempt < MAX_ATTEMPTS; attempt++) {
+      c.clock.at = (await price()).nextTryAt!.getTime();
+      await pricing.tick();
+    }
+    expect((await price()).status).toBe("failed");
+    const cards = async () => (await c.db.select().from(decisions)).filter((d) => d.dedupeKey?.endsWith(`:${source!.id}:${model}`));
+    expect((await cards()).map((card) => card.companyId).sort()).toEqual([c.company.id, other.id].sort());
+    c.site.page = page;
+    c.clock.at = (await price()).nextTryAt!.getTime();
+    for (let day = 0; day < 7; day++, c.clock.at += 86_400_000) {
+      await pricing.tick();
+      expect((await price()).lastCheckedAt!.getTime()).toBe(c.clock.at);
+      const costs = await c.db.select().from(costEvents).where(inArray(costEvents.runId, [first, second!.id]));
+      expect(costs.map((cost) => cost.costMicros).sort((a, b) => a - b)).toEqual([48_000, 1_000_000]);
+    }
+    await c.req("POST", "/api/sweep");
+    expect(await cards()).toHaveLength(2);
+    expect((await cards()).every((card) => card.status !== "open")).toBe(true);
+  });
+
   it("costs the run with the price read before its cost is saved, stores the source, raises no card, and costs the earlier runs", async () => {
     const c = (ctx = await setup(page));
-    const [credit] = await c.db.insert(fundingSources).values({ name: "Ollama credit", kind: "api_credit", provider: "ollama", monthlyGrantMicros: 60_000_000, cycleAnchor: new Date("2026-11-01T00:00:00Z") }).returning();
+    const [credit] = await c.db.insert(fundingSources).values({ name: "Ollama credit", kind: "api_credit", provider: "ollama", monthlyGrantMicros: 60_000_000, cycleAnchor: new Date(c.clock.at - 86_400_000) }).returning();
     // An earlier run of the model, stored unpriced before Boss Man could read the price.
     const [early] = await c.db.insert(runs).values({ companyId: c.company.id, model: "ollama-cloud/unpriced-model-one", fundingSourceId: credit!.id, startedAt: new Date(Date.now() - 3_600_000), endedAt: new Date(), inputTokens: 1_000_000, outputTokens: 100_000, costCheck: "skipped:no_list_price" }).returning();
 

@@ -125,10 +125,10 @@ describe("the fault raised for it", () => {
       companyId,
       kind: "unpriced_model",
       from: "ceo",
-      dedupeKey: `unpriced_model:${credit.id}:unpriced-model-one`,
+      dedupeKey: `unpriced_model:${companyId}:${credit.id}:unpriced-model-one`,
       clearWhen: [{ kind: "unpricedModelGone", fundingSourceId: credit.id, model: "unpriced-model-one", sourceKind: "api_credit" }],
     });
-    expect(unpricedModelKey(credit.id, "unpriced-model-one")).toBe(raised[0]!.dedupeKey);
+    expect(unpricedModelKey(credit.id, "unpriced-model-one", found.companyId)).toBe(raised[0]!.dedupeKey);
     // The stored condition reads back as itself, so the clearing pass can check it.
     expect(clearWhenOf({ clearWhen: raised[0]!.clearWhen })).toEqual([{ kind: "unpricedModelGone", fundingSourceId: credit.id, model: "unpriced-model-one", sourceKind: "api_credit" }]);
     expect(isAlertKind("unpriced_model")).toBe(true);

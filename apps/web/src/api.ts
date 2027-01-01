@@ -666,6 +666,7 @@ export type RunRow = {
   fundingKind?: string | null;
   /** The cost check's result (BOS-1866/3381): "skipped:no_list_price" means this run's money is not counted. */
   costCheck?: string | null;
+  priceLookingUp?: boolean;
   /** The funding account the run was paid from, by name (BOS-1943). */
   account?: string | null;
 };
@@ -675,7 +676,7 @@ export type RunRow = {
  * never a bare figure when `unpricedRuns > 0`. When it is absent (an endpoint that predates it), the total is treated
  * as fully priced: that keeps every older read working, while every money screen this ticket touches sends it.
  */
-export type PricedCoverage = { runs: number; pricedRuns: number; unpricedRuns: number; unpricedModels: string[]; unpricedTokens: number; /** BOS-3485: those of `unpricedModels` whose published price is being looked up now. */ lookingUp?: string[] };
+export type PricedCoverage = { runs: number; pricedRuns: number; unpricedRuns: number; unpricedModels: string[]; unpricedTokens: number; /** BOS-3485: those of `unpricedModels` whose published price is being looked up now. */ lookingUp?: string[]; lookingUpRuns?: number; unknownModels?: string[] };
 /** The cost check's stored value for a run whose model has no price (BOS-1866/3208). One constant on the web, as
  * `NO_LIST_PRICE_CHECK` is on the server (BOS-3381): a display path compares against this, never a raw string. */
 export const NO_LIST_PRICE_CHECK = "skipped:no_list_price";

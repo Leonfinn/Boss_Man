@@ -75,7 +75,7 @@ export function notRecorded(): SQL {
 }
 
 /** The name and kind of the account that served each run (the Runs pages' "plan use" or money), keyed by run id; a run not in the map is not recorded. */
-export async function servedAccounts(db: Db, rows: readonly { id: string; fundingSourceId: string | null }[]): Promise<Map<string, { id: string; name: string; kind: string }>> {
+export async function servedAccounts(db: Db, rows: readonly { id: string; fundingSourceId: string | null }[]): Promise<Map<string, { id: string; name: string; kind: string; provider: string | null }>> {
   const unrecorded = rows.filter((r) => !r.fundingSourceId).map((r) => r.id);
   const booked = await bookedAccounts(db, unrecorded);
   // not state: locals built and returned within this call
@@ -88,9 +88,9 @@ export async function servedAccounts(db: Db, rows: readonly { id: string; fundin
       ids.add(s.id);
     }
   }
-  const accounts = ids.size ? await db.select({ id: fundingSources.id, name: fundingSources.name, kind: fundingSources.kind }).from(fundingSources).where(inArray(fundingSources.id, [...ids])) : [];
+  const accounts = ids.size ? await db.select({ id: fundingSources.id, name: fundingSources.name, kind: fundingSources.kind, provider: fundingSources.provider }).from(fundingSources).where(inArray(fundingSources.id, [...ids])) : [];
   const byId = new Map(accounts.map((a) => [a.id, a]));
-  const out = new Map<string, { id: string; name: string; kind: string }>(); // not state: a local built and returned within this call
+  const out = new Map<string, (typeof accounts)[number]>();
   for (const [runId, id] of served) {
     const a = byId.get(id);
     if (a) out.set(runId, a);

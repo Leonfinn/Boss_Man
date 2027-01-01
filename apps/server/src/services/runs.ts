@@ -6,7 +6,7 @@ import type { Db } from "../db/client.js";
 import { activity, agents, companies, costEvents, fundingSources, runnerEvents, runners, runs, tickets, wakes } from "../db/schema.js";
 import { record } from "./activity.js";
 import { servedAccounts } from "./served-account.js";
-import { coverageFromRows, pendingPrices, pricedCoverage } from "./cost-check.js";
+import { coverageFromRows, isLookingUp, isUnpricedCheck, pendingPrices, pricedCoverage } from "./cost-check.js";
 import type { runnersService } from "./runners.js";
 
 /** BOS-2780 / BOS-4583: stop reason when ending an idle run on a finished ticket so the agent's Ready ticket can start. */
@@ -182,11 +182,12 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
       const costOf = new Map(costs.map((c) => [c.reason, Number(c.micros)]));
       // BOS-3381: how much of each reason's money has a price, so the cost column never reads as a complete total.
       const checkRows = await db
-        .select({ reason: wakes.reason, check: runs.costCheck, model: runs.model, n: sql<number>`count(*)::int`, tokens: sql<string>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)` })
+        .select({ reason: wakes.reason, check: runs.costCheck, model: runs.model, provider: fundingSources.provider, n: sql<number>`count(*)::int`, tokens: sql<string>`coalesce(sum(coalesce(${runs.inputTokens}, 0) + coalesce(${runs.outputTokens}, 0)), 0)` })
         .from(runs)
         .leftJoin(wakes, eq(wakes.runId, runs.id))
+        .leftJoin(fundingSources, eq(fundingSources.id, runs.fundingSourceId))
         .where(where)
-        .groupBy(wakes.reason, runs.costCheck, runs.model);
+        .groupBy(wakes.reason, runs.costCheck, runs.model, fundingSources.provider);
       const total = counts.reduce((n, r) => n + r.runs, 0);
       const pending = await pendingPrices(db); // BOS-3485
       return counts
@@ -233,7 +234,12 @@ export function runsService(db: Db, deps: { runners: ReturnType<typeof runnersSe
       // How the account that SERVED the run is paid for decides whether the page shows tokens or money (R67), BOS-3390:
       // not the agent's setting, which after a move to another account says nothing about the runs before it.
       const served = await servedAccounts(db, rows);
-      return rows.map(({ fundingSourceId: _own, ...r }) => ({ ...r, costMicros: byRun.get(r.id) ?? 0, fundingKind: served.get(r.id)?.kind ?? null }));
+      const pending = rows.some((r) => isUnpricedCheck(r.costCheck)) ? await pendingPrices(db) : [];
+      return rows.map(({ fundingSourceId: _own, ...r }) => {
+        const account = served.get(r.id);
+        const priceLookingUp = isUnpricedCheck(r.costCheck) && !!r.model && isLookingUp(r.model, account?.provider ?? null, pending);
+        return { ...r, costMicros: byRun.get(r.id) ?? 0, fundingKind: account?.kind ?? null, priceLookingUp };
+      });
     },
 
     /**

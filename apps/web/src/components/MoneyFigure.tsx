@@ -3,11 +3,8 @@
 // money figure over runs is written with `MoneyFigure` (or `moneyText` where a string is needed), given the server's
 // `pricedCoverage` for the same window. When some runs have no price it says so; when none are priced it shows no figure
 // at all. `apps/web/test/money-figure-guard.test.tsx` fails if a page calls `usd()` on a run-derived total alone.
+import { unpricedCostNote } from "@boss-man/shared";
 import { NO_LIST_PRICE_CHECK, usd, type PricedCoverage } from "../api";
-
-const compact = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
-
-const runsLine = (n: number) => `${n} run${n === 1 ? "" : "s"}`;
 
 /**
  * The words for a run-derived total (BOS-3381):
@@ -19,14 +16,7 @@ const runsLine = (n: number) => `${n} run${n === 1 ? "" : "s"}`;
 export function moneyParts(micros: number, coverage?: PricedCoverage): { priced: string | null; note: string | null } {
   if (!coverage || coverage.unpricedRuns <= 0) return { priced: usd(micros), note: null };
   // BOS-3485: Boss Man is reading the price from the provider's own list (a lookup failed and is retried): say so, not "no price known".
-  const lookingUp = coverage.unpricedModels.length > 0 && coverage.unpricedModels.every((m) => coverage.lookingUp?.includes(m));
-  const note = lookingUp
-    ? coverage.pricedRuns > 0
-      ? `${runsLine(coverage.unpricedRuns)} on ${coverage.unpricedModels.join(", ")} not counted yet: price being looked up`
-      : "price being looked up: cost not counted yet"
-    : coverage.pricedRuns > 0
-      ? `${runsLine(coverage.unpricedRuns)} on ${coverage.unpricedModels.join(", ")} ${coverage.unpricedRuns === 1 ? "has" : "have"} no price: not counted`
-      : "no price known: cost not counted";
+  const note = unpricedCostNote(coverage);
   // A total that has some priced runs still shows the counted figure; one with none shows no figure at all.
   const priced = coverage.pricedRuns > 0 || micros > 0 ? usd(micros) : null;
   return { priced, note };
@@ -56,7 +46,8 @@ export function MoneyFigure({ micros, coverage, mono, style }: { micros: number;
 }
 
 /** The coverage of a single run from its stored check (BOS-3381), for a one-run figure (the Run page, a Runs row). */
-export function runCoverage(r: { model?: string | null; costCheck?: string | null; inputTokens?: number | null; outputTokens?: number | null }): PricedCoverage {
+export function runCoverage(r: { model?: string | null; costCheck?: string | null; priceLookingUp?: boolean; inputTokens?: number | null; outputTokens?: number | null }): PricedCoverage {
   const unpriced = r.costCheck === NO_LIST_PRICE_CHECK ? 1 : 0;
-  return { runs: 1, pricedRuns: unpriced ? 0 : 1, unpricedRuns: unpriced, unpricedModels: unpriced ? [r.model ?? "unknown model"] : [], unpricedTokens: unpriced ? (r.inputTokens ?? 0) + (r.outputTokens ?? 0) : 0 };
+  const unpricedModels = unpriced ? [r.model ?? "unknown model"] : [];
+  return { runs: 1, pricedRuns: unpriced ? 0 : 1, unpricedRuns: unpriced, unpricedModels, unpricedTokens: unpriced ? (r.inputTokens ?? 0) + (r.outputTokens ?? 0) : 0, ...(unpriced && r.priceLookingUp ? { lookingUp: unpricedModels } : {}) };
 }
