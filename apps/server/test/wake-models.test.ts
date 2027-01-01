@@ -49,7 +49,7 @@ async function setup() {
   const release = built.runners.connect(reg.runnerId, (c) => {
     if (c.type === "run.start") commands.push(c);
     return true;
-  });
+  }, ["instruction-checkout"]);
   // A worker that runs Claude Code on a Claude model, paid from a Claude account: the common case, and easy to step down
   // within one provider (sonnet to haiku), so the harness always fits and only the model changes.
   const [source] = await db.insert(fundingSources).values({ name: "Claude Max", kind: "subscription", provider: "anthropic" }).returning();

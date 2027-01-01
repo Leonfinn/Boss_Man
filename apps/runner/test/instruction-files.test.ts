@@ -4,14 +4,15 @@
 //  2. a run.start with holdProjectInstructions starts Claude Code with only the user setting source and a strict MCP list, and
 //     OpenCode with its project config and outside skills switched off; Boss Man's own skills still load in both. Without the
 //     flag nothing changes. What the real programs do with these options was seen by hand (hold-instructions.ts says when).
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_MAX_FILES } from "@boss-man/shared";
-import { HELD_PROJECT_INSTRUCTIONS_CLAUDE, heldClaudeOptions, heldOpencodeEnv } from "../src/hold-instructions.js";
+import { instructionBundleText, INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_MAX_FILES } from "@boss-man/shared";
+import { checkoutMatches, HELD_PROJECT_INSTRUCTIONS_CLAUDE, heldClaudeOptions, heldOpencodeEnv } from "../src/hold-instructions.js";
 import { SessionManager, writeSkills } from "../src/session-manager.js";
 import { Workspaces } from "../src/workspace.js";
 
@@ -184,6 +185,53 @@ describe("workspace.instructionFiles on the runner", () => {
 const SKILL = { name: "own", files: [{ path: "SKILL.md", content: Buffer.from("own skill\n").toString("base64") }] };
 
 describe("a held run on the runner", () => {
+  it("checks a fresh fetch, a reused copy after removal, ignored changes, and a server rollback before supplying Codex notes", async () => {
+    const remote = tmp("instructions-main-");
+    git(remote, "init", "-q", "-b", "main");
+    const commit = () => {
+      git(remote, "add", ".");
+      git(remote, "commit", "-qm", "update");
+    };
+    writeFileSync(path.join(remote, ".gitignore"), "nested/\n");
+    commit();
+    const ws = new Workspaces(tmp("instructions-root-"));
+    const spec = { projectId: project, ticketId: randomUUID(), repoUrl: remote, baseRef: "main" };
+    const scan = async () => createHash("sha256").update(instructionBundleText((await ws.instructionFiles(project, "main", 10, false, {}, { repoUrl: remote })).files)).digest("hex");
+    const start = async (instructionBundle?: string) => {
+      const dir = tmp("instructions-turn-");
+      let done!: () => void;
+      const ended = new Promise<void>((resolve) => (done = resolve));
+      const manager = new SessionManager({
+        workspaces: ws, mcpUrl: "http://127.0.0.1:9/mcp", baseEnv: { PATH: process.env.PATH, HOME: dir },
+        adapterBins: { codex: path.join(here, "fake-shell-acp.mjs") },
+        resolveEnv: async () => ({ TURN_DIR: dir }),
+        emit: (event) => { if (event.type === "run.ended") done(); },
+      });
+      manager.handle({ type: "run.start", runId: randomUUID(), agentId: randomUUID(), agentKind: "codex", model: null, cwd: dir, workspace: spec, instructionBundle, prompt: "Work", mcpToken: randomUUID() } as never);
+      await ended;
+      manager.shutdown();
+      return readFileSync(path.join(dir, "prompt.txt"), "utf8");
+    };
+    const empty = await scan();
+    writeFileSync(path.join(remote, "AGENTS.md"), "REPOSITORY_SENTINEL\n");
+    commit();
+    expect(await start(empty)).toContain("versions in this copy");
+    const allowed = await scan();
+    expect(await start(allowed)).toContain("REPOSITORY_SENTINEL");
+    expect(await start()).not.toContain("REPOSITORY_SENTINEL");
+    git(remote, "rm", "-q", "AGENTS.md");
+    commit();
+    expect(await scan()).toBe(empty);
+    const stale = await start(empty);
+    expect(stale).toContain("versions in this copy");
+    expect(stale).not.toContain("REPOSITORY_SENTINEL");
+    const { path: cwd } = await ws.ensure(spec);
+    mkdirSync(path.join(cwd, "nested"));
+    writeFileSync(path.join(cwd, "nested", "CLAUDE.md"), "ignored");
+    expect(await checkoutMatches(cwd, allowed)).toBe(false);
+    symlinkSync("AGENTS.md", path.join(cwd, "CLAUDE.md"));
+    expect(await checkoutMatches(cwd, allowed)).toBe(false);
+  });
   async function claude(over: Record<string, unknown>) {
     const dump = path.join(tmp("bm-hold-"), "dump.json");
     let done!: () => void;

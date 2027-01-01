@@ -37,7 +37,7 @@ async function setup() {
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const [runnerRow] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
   const sent: RunnerCommand[] = [];
-  built.runners.connect(reg.runnerId, (c) => (sent.push(c), true));
+  built.runners.connect(reg.runnerId, (c) => (sent.push(c), true), ["instruction-checkout"]);
   return { ...built, db, close, req, company, ceo, project, sent, runnerRow: runnerRow! };
 }
 
@@ -110,7 +110,7 @@ describe("git workspaces on the server (R38)", () => {
     expect(old.prompt).not.toContain("your own copy");
     await c.runners.ingest(c.runnerRow, { seq: 1, at: new Date().toISOString(), event: { type: "run.ended", runId: old.runId, stopReason: "end_turn", error: null } });
 
-    c.runners.connect(c.runnerRow.id, (cmd) => (c.sent.push(cmd), true), ["review-copy"]);
+    c.runners.connect(c.runnerRow.id, (cmd) => (c.sent.push(cmd), true), ["review-copy", "instruction-checkout"]);
     const start = await review();
     expect(start.workspace).toEqual({ projectId: c.project.id, ticketId: t.id, repoUrl: "https://github.com/Leonfinn/customer-app.git", baseRef: "main", review: true });
     expect(start.prompt).toContain('your own copy of "Checkout error states"');
@@ -125,7 +125,7 @@ describe("git workspaces on the server (R38)", () => {
     const c = (ctx = await setup());
     await c.req("PATCH", `/api/projects/${c.project.id}`, { repoUrl: "https://github.com/Leonfinn/customer-app.git" });
     const t = (await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Checkout error states" })).json();
-    c.runners.connect(c.runnerRow.id, (cmd) => (c.sent.push(cmd), true), ["review-copy"]);
+    c.runners.connect(c.runnerRow.id, (cmd) => (c.sent.push(cmd), true), ["review-copy", "instruction-checkout"]);
     await c.db.insert(wakes).values({ companyId: c.company.id, agentId: c.ceo.id, reason: REVIEW_REASON, note: `- ${t.id} "Checkout error states": ready` });
     await c.scheduler.tick();
     const start = c.sent.filter((x): x is Extract<RunnerCommand, { type: "run.start" }> => x.type === "run.start").at(-1)!;

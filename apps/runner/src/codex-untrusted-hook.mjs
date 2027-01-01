@@ -8,11 +8,23 @@ import { pathToFileURL } from "node:url";
 
 const PATCHES = [
   ['trust_level: "trusted"', 'trust_level: "untrusted"'],
-  ["projects: Object.fromEntries(sessionRoots.map(", "projects: Object.fromEntries(globalThis.__bossmanFolders(sessionRoots).map("],
+  ["projects: Object.fromEntries(sessionRoots.map(", "...await globalThis.__bossmanHeldSkills(this.codexClient, projectPath, this.config), projects: Object.fromEntries(globalThis.__bossmanFolders(sessionRoots).map("],
   ["let serversToConfigure = requestedServers;", "await globalThis.__bossmanOwnServers(this.codexClient, projectPath, requestedServers.map((mcp) => mcp.name));\n    let serversToConfigure = requestedServers;"],
   ["const hookConfig = prepareCodexHookConfig(config2);", "const hookConfig = globalThis.__bossmanStartupConfig(prepareCodexHookConfig(config2), config2, toToml);"],
   ["sessionState.titleGen.onTurnCompleted(promptText);", "/* Boss Man skips the ephemeral title thread so a mid-run config.toml write cannot start a second session (BOS-4886 / BOS-4821). */"],
 ];
+
+// Even an untrusted project contributes .agents/skills descriptions to Codex's first
+// model request. Use Codex's own discovery (including links) and disable each repo
+// skill in thread/start. Never start with a partial or unreadable discovery result.
+globalThis.__bossmanHeldSkills = async (client, cwd, config) => {
+  if (process.env.BOSSMAN_HOLD_CODEX_SKILLS !== "1") return {};
+  const result = await client.listSkills({ cwds: [cwd], forceReload: true });
+  const [entry] = result.data;
+  if (result.data.length !== 1 || entry.errors?.length) throw new Error("Codex couldn't check this project's skills. This run didn't start.");
+  const disabled = entry.skills.filter((s) => s.scope === "repo").map(({ path }) => ({ path, enabled: false }));
+  return { project_doc_max_bytes: 0, skills: { ...config?.skills, config: [...(config?.skills?.config ?? []), ...disabled] } };
+};
 
 function foldersFromRoot(cwd) {
   const folders = [];

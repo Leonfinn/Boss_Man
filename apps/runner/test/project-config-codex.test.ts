@@ -409,10 +409,10 @@ describe("the hook in front of the Codex adapter", () => {
   /** Stands for the adapter: prints the session settings it would send. */
   const adapter = (trust: string, servers = "[]", client = "undefined", config = "{}") =>
     `const projectPath = process.argv[2];\nconst sessionRoots = [projectPath];\nconst toToml = (v) => (v && typeof v === "object" && !Array.isArray(v) ? "{ " + Object.entries(v).map(([k, x]) => JSON.stringify(k) + " = " + toToml(x)).join(", ") + " }" : JSON.stringify(v));\nconst prepareCodexHookConfig = (c) => ({ sessionConfig: c, appServerStartupArgs: ["app-server"] });\nconst config2 = ${config};\nconst hookConfig = prepareCodexHookConfig(config2);\nlet titleRan = false;\nconst sessionState = { titleGen: { onTurnCompleted() { titleRan = true; } } };\nconst promptText = "hi";\nconst session = {\n  config: {},\n  codexClient: ${client},\n  async make() {\n    const requestedServers = ${servers};\n    let serversToConfigure = requestedServers;\n    sessionState.titleGen.onTurnCompleted(promptText);\n    return { titleRan, startupArgs: hookConfig.appServerStartupArgs, projects: Object.fromEntries(sessionRoots.map((root) => [root, { ${trust} }])) };\n  }\n};\nconsole.log(JSON.stringify(await session.make()));\n`;
-  const start = (source: string, cwd: string) => {
+  const start = (source: string, cwd: string, held = false) => {
     const file = path.join(mkdtempSync(path.join(root, "hook-")), "adapter.mjs");
     writeFileSync(file, source);
-    return execFileSync(process.execPath, ["--import", HOOK, file, cwd], { encoding: "utf8", stdio: "pipe", timeout: 30_000 });
+    return execFileSync(process.execPath, ["--import", HOOK, file, cwd], { encoding: "utf8", stdio: "pipe", timeout: 30_000, env: { ...process.env, BOSSMAN_HOLD_CODEX_SKILLS: held ? "1" : "0" } });
   };
 
   it.each([
@@ -420,6 +420,14 @@ describe("the hook in front of the Codex adapter", () => {
     ["is there twice", 'trust_level: "trusted", trust_level: "trusted"'],
   ])("doesn't start an adapter whose trust text %s", (_why, trust) => {
     expect(() => start(adapter(trust), root)).toThrow(/Codex didn't start/);
+  });
+
+  it("disables repo skills discovered even in untrusted folders and fails closed on discovery errors", () => {
+    const client = '{ listSkills: async () => ({data:[{skills:[{scope:"repo",path:"example/SKILL.md"},{scope:"system",path:"own/SKILL.md"}]}]}) }';
+    const source = adapter('trust_level: "trusted"', "[]", client);
+    expect(JSON.parse(start(source, root, true))).toMatchObject({ project_doc_max_bytes: 0, skills: { config: [{ path: "example/SKILL.md", enabled: false }] } });
+    expect(JSON.parse(start(source, root)).skills).toBeUndefined();
+    expect(() => start(source.replace("skills:[", "errors:[{}],skills:["), root, true)).toThrow();
   });
 
   it("says why when an entry under an attached server's name can't be removed", () => {

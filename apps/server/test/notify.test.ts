@@ -37,7 +37,7 @@ async function setup(opts: { limits?: Partial<Limits>; now?: () => Date } = {}) 
   built.runners.connect(reg.runnerId, (c) => {
     sent.push(c);
     return true;
-  });
+  }, ["instruction-checkout"]);
   const ticket = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Rate limiting", assigneeAgentId: bob.id, state: "in_progress" })).json() as { id: string };
   await db.delete(wakes);
   /** A run that is going now, as if the agent were working. */

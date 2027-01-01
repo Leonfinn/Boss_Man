@@ -1,9 +1,51 @@
 // BOS-3670: how a run started with holdProjectInstructions keeps the project's own agent instruction files out, per agent
 // program, while Boss Man's own skills still load. Seen with the real programs (Claude Code 2.1.316 through adapter 0.91.0,
 // OpenCode 1.19.3) against a stand-in model and a repository full of planted files; look again when either is updated.
-import { mkdirSync, writeFileSync } from "node:fs";
+import { constants, mkdirSync, writeFileSync } from "node:fs";
+import { open, readdir } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { instructionBundleText, isInstructionFile, type InstructionFileEntry } from "@boss-man/shared";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+
+/**
+ * Check the bytes on disk after the settings reset. Neither HEAD nor the index sees
+ * ignored files, skip-worktree entries or the old contents of a reused ticket copy.
+ * A link's git blob describes its target name, never the bytes the program reads.
+ */
+export async function checkoutMatches(cwd: string, expected: string | undefined): Promise<boolean> {
+  if (!expected) return false;
+  const files: InstructionFileEntry[] = [];
+  const pending = [""];
+  try {
+    while (pending.length) {
+      const dir = pending.pop()!;
+      for (const entry of await readdir(path.join(cwd, dir), { withFileTypes: true })) {
+        if (!dir && entry.name === ".git") continue;
+        const name = dir ? dir + "/" + entry.name : entry.name;
+        if (entry.isDirectory()) {
+          pending.push(name);
+          continue;
+        }
+        if (!isInstructionFile(name)) continue;
+        if (!entry.isFile() || name.includes("\uFFFD")) return false;
+        const file = await open(path.join(cwd, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        try {
+          const stat = await file.stat();
+          if (!stat.isFile()) return false;
+          const hash = createHash("sha1").update(`blob ${stat.size}\0`);
+          for await (const chunk of file.createReadStream({ autoClose: false })) hash.update(chunk);
+          files.push({ path: name, mode: stat.mode & 0o100 ? "100755" : "100644", size: stat.size, blob: hash.digest("hex") });
+        } finally {
+          await file.close();
+        }
+      }
+    }
+    return createHash("sha256").update(instructionBundleText(files)).digest("hex") === expected;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Claude Code: only the user setting source (not project or local), and a strict MCP list (the checkout's .mcp.json is not

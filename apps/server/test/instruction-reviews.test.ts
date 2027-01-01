@@ -85,7 +85,7 @@ async function setup(opts: { features?: string[]; reviewer?: boolean } = {}) {
       }
       return true;
     },
-    opts.features ?? ["instruction-files", "main-log"],
+    opts.features ?? ["instruction-checkout", "instruction-files", "main-log"],
   );
   /** main moves: a new head, with each file's new text, and whether the commit touched an instruction file. */
   const push = (head: string, files: Record<string, string>, touched = true) => {
@@ -276,7 +276,7 @@ describe("connecting a project", () => {
         if (cmd.type === "run.start") c.starts.push(cmd);
         return true;
       },
-      ["instruction-files"],
+      ["instruction-checkout", "instruction-files"],
     );
     await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Work started while connectPending", assigneeAgentId: c.worker.id });
     await c.scheduler.tick();
@@ -294,7 +294,7 @@ describe("connecting a project", () => {
         queueMicrotask(() => c.runners.resolveReply({ requestId: cmd.requestId, ok: true, data: { head: c.main.head, files, commits: c.main.commits } }));
       }
       return true;
-    }, ["instruction-files"]);
+    }, ["instruction-checkout", "instruction-files"]);
     await c.review.recordMissedMerges();
     expect(sawRepoUrl).toBe("https://github.com/example/customer-app.git");
     expect(await c.reviewTasks()).toHaveLength(1);
@@ -361,7 +361,7 @@ describe("connecting a project", () => {
         }
         return true;
       },
-      ["instruction-files"],
+      ["instruction-checkout", "instruction-files"],
     );
     await c.review.recordMissedMerges();
     expect((await c.view(importedProject!.id)).status).not.toBe("not_asked");
@@ -415,26 +415,28 @@ describe("while the card is open, and after the owner answers", () => {
 
   it("an agent whose program can't leave the files out waits, and is told the way out: the card while it is open, another program after a Block", async () => {
     const { c, card } = await opened();
-    expect(card.question).toContain("Agents on other programs (Codex, Antigravity) can't leave them out, so they wait.");
-    await c.db.update(agents).set({ agentKind: "codex" }).where(eq(agents.id, c.worker.id));
-    await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Codex work", assigneeAgentId: c.worker.id });
-    await c.scheduler.tick();
-    expect(c.starts.filter((s) => s.agentKind === "codex")).toHaveLength(0);
-    expect(JSON.stringify(await c.db.select().from(decisions).where(eq(decisions.companyId, c.company.id)))).toContain("Answer the card about those files, or move the agent to Claude Code or OpenCode");
-    // After a Block there is no card left to answer, so the reason must not send anyone to one.
-    expect(instructionsUnholdable("blocked", "codex", true)).toMatch(/blocked by the owner.*Move the agent to Claude Code or OpenCode$/);
-    expect(instructionsUnholdable("blocked", "codex", true)).not.toContain("card");
+    expect(card.question).toContain("Antigravity runs wait for your decision.");
+    expect(instructionsUnholdable("blocked", "antigravity", true)).toMatch(/are blocked.*Switch the agent to Claude Code, OpenCode or Codex\.$/);
+    expect(instructionsUnholdable("blocked", "antigravity", true)).not.toContain("card");
     expect(instructionsUnholdable("review", "opencode", true)).toBeNull();
+    await c.db.update(agents).set({ agentKind: "codex" }).where(eq(agents.id, c.worker.id));
+    expect((await c.runOnProject("Codex work")).cmd).toMatchObject({ agentKind: "codex", holdProjectInstructions: true });
   });
 
-  it("a Security Reviewer whose program can't leave the files out is passed over, so the owner's card still comes", async () => {
+  it("a Codex reviewer receives the evidence in a fresh folder without a checkout", async () => {
     const c = (ctx = await setup());
     await c.db.update(agents).set({ agentKind: "codex" }).where(eq(agents.id, c.reviewer.id));
     c.push(sha("b"), REPO_FILES);
     await c.connect();
-    await until(async () => (await c.cards()).length === 1, "the card, with no review task to wait for");
-    expect(await c.reviewTasks()).toHaveLength(0);
-    expect((await c.cards())[0]!.question).toContain("NOT REVIEWED");
+    await until(async () => (await c.reviewTasks()).length === 1, "the Codex review");
+    await c.scheduler.tick();
+    const cmd = c.starts.find((r) => r.agentId === c.reviewer.id)!;
+    expect(cmd.workspace).toBeUndefined();
+    expect(cmd.cwd).toContain(cmd.runId);
+    expect(cmd.resumeSessionId).toBeUndefined();
+    expect(cmd.prompt).toContain("Build with pnpm.");
+    await c.give("recommend");
+    expect(await c.cards()).toHaveLength(1);
   });
 
   it("Allow: the next run loads the files, and the page shows the outcome", async () => {
@@ -483,7 +485,7 @@ describe("while the card is open, and after the owner answers", () => {
     expect((await c.db.select().from(decisions).where(eq(decisions.id, card.id)))[0]!.status).toBe("open");
     // An answer given before a restart still stands after it.
     await c.req("POST", `/api/decisions/${card.id}/answer`, { answer: INSTRUCTION_ALLOW });
-    expect(await instructionReviewsService(c.db, { read: async () => null }).holdFor(c.project.id)).toEqual({ held: false });
+    expect(await instructionReviewsService(c.db, { read: async () => null }).holdFor(c.project.id)).toMatchObject({ held: false, bundleHash: expect.any(String) });
   });
 });
 
@@ -499,6 +501,29 @@ describe("changes on main after the project is connected", () => {
     expect((await c.view()).status).toBe("allowed");
     return c;
   }
+
+  it("a checkout mismatch reports the hold and triggers a new scan without waiting for a sweep", async () => {
+    const c = await allowed();
+    const { cmd, ticketId } = await c.runOnProject("Work during an outside push");
+    expect(cmd.instructionBundle).toBe(bundleHashOf(Object.entries(REPO_FILES).filter(([p]) => isInstructionFile(p)).map(([path, text]) => ({ path, mode: "100644", blob: sha1(text) }))));
+    c.push(sha("c"), { ...REPO_FILES, "AGENTS.md": "New directions" });
+    const [runner] = await c.db.select().from(runnersTable);
+    await c.runners.ingest(runner!, { seq: 1, at: new Date().toISOString(), event: { type: "run.update", runId: cmd.runId, update: { kind: "project_settings", instructionMismatch: true } } });
+    await until(async () => (await c.reviewTasks()).length === 2, "the outside push review");
+    const messages = await c.db.select().from(ticketMessages).where(eq(ticketMessages.ticketId, ticketId));
+    expect(messages.filter((m) => m.text.includes("versions in this copy"))).toHaveLength(1);
+  });
+
+  it("a rollback to a listing-only runner prevents a checkout even after Allow", async () => {
+    const c = await allowed();
+    c.runners.connect(c.reg.runnerId, (cmd) => {
+      if (cmd.type === "run.start") c.starts.push(cmd);
+      return true;
+    }, ["instruction-files"]);
+    await c.req("POST", `/api/projects/${c.project.id}/tickets`, { title: "Work after rollback", assigneeAgentId: c.worker.id });
+    await c.scheduler.tick();
+    expect(c.starts).toHaveLength(0);
+  });
 
   it("a commit Boss Man did not merge that changes AGENTS.md raises a new review and card", async () => {
     const c = await allowed();

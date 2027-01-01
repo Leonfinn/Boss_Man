@@ -36,7 +36,7 @@ async function setup(dbWrap?: (db: Db) => Db) {
   const reg = (await req("POST", `/api/companies/${companyId}/runner`)).json() as { runnerId: string };
   const [runner] = await rawDb.select().from(runners).where(eq(runners.id, reg.runnerId));
   const sent: RunnerCommand[] = [];
-  built.runners.connect(runner!.id, (cmd) => (sent.push(cmd), true));
+  built.runners.connect(runner!.id, (cmd) => (sent.push(cmd), true), ["instruction-checkout"]);
   let seq = 0;
   const ask = async (command: string, opts: { ticketId?: string } = {}) => {
     const runId = randomUUID();

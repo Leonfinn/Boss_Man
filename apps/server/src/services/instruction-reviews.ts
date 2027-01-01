@@ -11,9 +11,9 @@
 // Nothing times out and nothing becomes Allow by itself: the project stays held until the owner answers.
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { INSTRUCTION_ALLOW, INSTRUCTION_BLOCK, INSTRUCTION_BLOCKED_WORDS, INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_HELD_WORDS, INSTRUCTION_HOLD_KINDS, INSTRUCTION_MAX_FILES, INSTRUCTION_REVIEW_CHECKLIST, INSTRUCTION_REVIEW_STANDARD, INSTRUCTION_TOTAL_MAX_BYTES, sortInstructionFiles, type InstructionFilesResult } from "@boss-man/shared";
+import { INSTRUCTION_ALLOW, INSTRUCTION_BLOCK, INSTRUCTION_BLOCKED_WORDS, INSTRUCTION_FILE_MAX_BYTES, INSTRUCTION_HELD_WORDS, instructionBundleText, INSTRUCTION_MISMATCH, INSTRUCTION_MAX_FILES, INSTRUCTION_REVIEW_CHECKLIST, INSTRUCTION_REVIEW_STANDARD, INSTRUCTION_TOTAL_MAX_BYTES, sortInstructionFiles, type InstructionFilesResult } from "@boss-man/shared";
 import type { Db } from "../db/client.js";
-import { agents, decisions, projects, runners as runnersTable, settings, ticketMerges, ticketMessages, tickets, type SkillFinding } from "../db/schema.js";
+import { decisions, projects, runners as runnersTable, settings, ticketMerges, ticketMessages, tickets, type SkillFinding } from "../db/schema.js";
 import { record } from "./activity.js";
 import { byLoad, securityReviewers } from "./review-policy.js";
 import { SkillError } from "./skills.js";
@@ -109,11 +109,11 @@ const tooLargeFilesOf = (files: StoredFile[]): FileSummary[] => files.filter((f)
 
 /** Fingerprint of a set of files: path, mode and git's own blob id of each, sorted. A changed byte, a new mode or a new file changes it. */
 export function bundleHashOf(files: Array<Pick<StoredFile, "path" | "mode" | "blob">>): string {
-  return sha256(files.map((f) => `${f.path}\0${f.mode}\0${f.blob}\n`).sort().join(""));
+  return sha256(instructionBundleText(files));
 }
 
 /** What a run on the project does about the files. */
-export type Hold = { held: false } | { held: true; why: "review" | "blocked" | "pending"; reviewId: string };
+export type Hold = { held: false; bundleHash: string } | { held: true; why: "review" | "blocked" | "pending"; reviewId: string };
 
 export type ScanResult = { kind: "skipped"; why: string } | { kind: "unchanged" } | { kind: "baseline"; files: number } | { kind: "opened"; reviewId: string } | { kind: "boss-merge" } | { kind: "cleared" };
 export type ScanOpts = { /** True when the caller just fetched this project's repo in the same pass, so a second upstream fetch can be skipped. */ alreadyFetched?: boolean; /** Main's head sha just read by mainLog in the same pass, to short-circuit unchanged idle projects without another RPC. */ mainHead?: string };
@@ -308,11 +308,9 @@ export function instructionReviewsService(db: Db, deps: Deps) {
     if (!s || !open || !p || open.status !== "in_review") return;
     if (!open.reviewBy) {
       const named = (await securityReviewers(db, p.companyId)).filter((a) => !a.paused);
-      // The review itself is a run on the held project, so a reviewer whose program can't leave the files out would wait for
-      // the very answer its verdict leads to. Such a reviewer is passed over; with no other, the owner gets the checklist.
-      const able = named.length ? await db.select({ id: agents.id }).from(agents).where(and(inArray(agents.id, named.map((a) => a.id)), inArray(agents.agentKind, [...INSTRUCTION_HOLD_KINDS]))) : [];
-      const pool = named.filter((a) => able.some((x) => x.id === a.id));
-      const reviewer = deps.createTicket ? ((await byLoad(db, pool))[0] ?? null) : null;
+      // Reviewers receive the saved evidence in a fresh folder, so even a harness that cannot
+      // suppress repository instructions can review them without opening the repository.
+      const reviewer = deps.createTicket ? ((await byLoad(db, named))[0] ?? null) : null;
       // Claimed first, so two passes never pick two reviewers; the task is made next and written back.
       const claimed = await patch(projectId, (cur) => (cur?.open?.id === open.id && !cur.open.reviewBy ? { ...cur, open: { ...cur.open, reviewBy: reviewer ? "reviewer" : "owner", reviewerId: reviewer?.id ?? null, reviewerName: reviewer?.name ?? null } } : null));
       if (claimed?.open?.id !== open.id) return;
@@ -492,7 +490,7 @@ export function instructionReviewsService(db: Db, deps: Deps) {
      */
     async holdFor(projectId: string): Promise<Hold> {
       let s = await load(projectId);
-      if (!s) return { held: false };
+      if (!s) return { held: false, bundleHash: EMPTY_BUNDLE };
       const open = s.open;
       if (open?.decisionId) {
         const [d] = await db.select({ status: decisions.status, answer: decisions.answer, answeredAt: decisions.answeredAt }).from(decisions).where(eq(decisions.id, open.decisionId));
@@ -530,14 +528,14 @@ export function instructionReviewsService(db: Db, deps: Deps) {
       if (s.open) return { held: true, why: "review", reviewId: s.open.id };
       if (s.connectPending) return { held: true, why: "pending", reviewId: "connect-pending" };
       if (s.covered?.answer === "block") return { held: true, why: "blocked", reviewId: s.covered.reviewId ?? "blocked" };
-      return { held: false };
+      return { held: false, bundleHash: s.covered?.bundleHash ?? EMPTY_BUNDLE };
     },
 
     /**
      * The one line a ticket gets when a run on it starts without the project's own instructions: once per ticket and review,
      * never again for the same hold. Returns whether it was written.
      */
-    async noteHeld(ticketId: string, projectId: string, hold: Extract<Hold, { held: true }>): Promise<boolean> {
+    async noteHeld(ticketId: string, projectId: string, hold: Extract<Hold, { held: true }> | { why: "mismatch"; reviewId: string }): Promise<boolean> {
       const [t] = await db.select({ companyId: tickets.companyId }).from(tickets).where(eq(tickets.id, ticketId));
       if (!t) return false;
       const key = `instruction-held:${ticketId}:${hold.reviewId}`;
@@ -548,7 +546,9 @@ export function instructionReviewsService(db: Db, deps: Deps) {
         ticketId,
         author: "system",
         text:
-          hold.why === "review"
+          hold.why === "mismatch"
+            ? INSTRUCTION_MISMATCH
+            : hold.why === "review"
             ? "This project's own instruction files (CLAUDE.md, AGENTS.md, agent settings and skills) are held for the owner's review, so this run started without them."
             : hold.why === "pending"
               ? "This project's own instruction files (CLAUDE.md, AGENTS.md, agent settings and skills) have not been read yet, so this run started without them."

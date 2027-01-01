@@ -812,6 +812,8 @@ export function runnersService(db: Db, funding: ReturnType<typeof fundingService
     can: (runnerId: string, feature: (typeof RUNNER_FEATURES)[number]) => !!features.get(runnerId)?.includes(feature),
 
     send(runnerId: string, command: RunnerCommand): boolean {
+      // A replacement runner can reconnect between the scheduler's check and this send.
+      if (command.type === "run.start" && command.workspace && !features.get(runnerId)?.includes("instruction-checkout")) return false;
       return connected.get(runnerId)?.(command) ?? false;
     },
 

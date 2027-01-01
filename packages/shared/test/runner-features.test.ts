@@ -38,6 +38,7 @@ const KNOWN_FEATURES = [
   "branch-state",
   "migration-adopt",
   "instruction-files",
+  "instruction-checkout",
   "diff-path",
   "antigravity",
   "trial-merge",
@@ -50,7 +51,7 @@ const KNOWN_FEATURES = [
 ] as const;
 
 describe("RUNNER_FEATURES", () => {
-  it("lists exactly the 31 capability names the server and runner agree on", () => {
+  it("lists exactly the capability names the server and runner agree on", () => {
     expect(RUNNER_FEATURES).toEqual([...KNOWN_FEATURES]);
   });
 

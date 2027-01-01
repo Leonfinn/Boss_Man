@@ -98,10 +98,10 @@ describe("the words for each state", () => {
   it("says the one fact each state is about, with no jargon about hashes or bundles", () => {
     expect(instructionReviewWords({ status: "waiting_for_owner", held: true, files: [] })).toContain("Held for you");
     expect(instructionReviewWords({ status: "allowed", held: false, files: [], decidedAt: "2026-12-05T12:00:00Z" })).toMatch(/^Allowed by you on /);
-    expect(instructionReviewWords({ status: "blocked", held: true, files: [] })).toContain("never load them");
+    expect(instructionReviewWords({ status: "blocked", held: true, files: [] })).toContain("start without the blocked files");
     // The programs that can't leave the files out don't run "without them": they wait, and after a Block they don't start.
-    for (const s of ["waiting_for_review", "waiting_for_owner"] as const) expect(instructionReviewWords({ status: s, held: true, files: [] })).toMatch(/other programs \(Codex, Antigravity\).*they wait/);
-    expect(instructionReviewWords({ status: "blocked", held: true, files: [] })).toMatch(/other programs \(Codex, Antigravity\).*don't start here/);
+    for (const s of ["waiting_for_review", "waiting_for_owner"] as const) expect(instructionReviewWords({ status: s, held: true, files: [] })).toMatch(/Antigravity runs wait/);
+    expect(instructionReviewWords({ status: "blocked", held: true, files: [] })).toMatch(/Antigravity runs can't start/);
     for (const s of ["not_checked", "no_files", "not_asked", "waiting_for_review", "waiting_for_owner", "allowed", "blocked"] as const) expect(instructionReviewWords({ status: s, held: false, files: [] })).not.toMatch(/hash|bundle|sha/i);
     expect(instructionReviewWords({ status: "not_checked", held: true, files: [] })).toContain("Held until read.");
   });

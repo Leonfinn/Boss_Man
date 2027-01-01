@@ -45,7 +45,7 @@ async function setup(limits: Partial<Limits> = {}) {
     sent.push(c);
     if (c.type === "run.start") commands.push(c);
     return true;
-  });
+  }, ["instruction-checkout"]);
   let seq = 0;
   const endRun = (runId: string) => built.runners.ingest(runnerRow!, { seq: ++seq, at: new Date().toISOString(), event: { type: "run.ended", runId, stopReason: "end_turn", error: null } });
   const setOnline = (v: boolean) => (online = v);

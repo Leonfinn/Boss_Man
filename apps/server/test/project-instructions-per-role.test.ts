@@ -96,7 +96,7 @@ async function setup() {
   await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/example/app.git" });
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const sent: RunnerCommand[] = [];
-  built.runners.connect(reg.runnerId, (c) => (sent.push(c), true));
+  built.runners.connect(reg.runnerId, (c) => (sent.push(c), true), ["instruction-checkout"]);
   const hire = async (name: string, template?: string) =>
     (await req("POST", `/api/companies/${company.id}/agents`, template ? { name, template } : { name })).json() as { id: string };
   const starts = () => sent.filter((c): c is Extract<RunnerCommand, { type: "run.start" }> => c.type === "run.start");

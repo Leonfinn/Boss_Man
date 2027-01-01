@@ -67,6 +67,11 @@ export function sortInstructionFiles<T extends { path: string }>(files: readonly
   });
 }
 
+/** Canonical input for the SHA-256 approval fingerprint on the server and runner. */
+export function instructionBundleText(files: Array<Pick<InstructionFileEntry, "path" | "mode" | "blob">>): string {
+  return files.map((f) => `${f.path}\0${f.mode}\0${f.blob}\n`).sort().join("");
+}
+
 /** One instruction file as the runner reads it from main. `blob` is git's own fingerprint of the content. */
 export type InstructionFileEntry = {
   path: string;
@@ -82,11 +87,13 @@ export type InstructionFileEntry = {
 export type InstructionFilesResult = { head: string | null; files: InstructionFileEntry[]; commits: Array<{ sha: string; touched: boolean }> };
 
 /** The agent programs that can start a run without the project's own instruction files (Claude Code's setting sources, OpenCode's switches). A run in any other program waits while the files are held, and does not start after a Block. */
-export const INSTRUCTION_HOLD_KINDS: readonly string[] = ["claude", "opencode"];
+export const INSTRUCTION_HOLD_KINDS: readonly string[] = ["claude", "opencode", "codex"];
 /** What the hold means for each program while the owner has not answered: on the card and on the project's settings page, word for word. */
-export const INSTRUCTION_HELD_WORDS = "Until you answer, agents on Claude Code and OpenCode work here without them, and each ticket says so. Agents on other programs (Codex, Antigravity) can't leave them out, so they wait.";
+export const INSTRUCTION_HELD_WORDS = "Until you decide, Claude Code, OpenCode and Codex runs start without these files. Antigravity runs wait for your decision.";
 /** The same after a Block. */
-export const INSTRUCTION_BLOCKED_WORDS = "Agents on Claude Code and OpenCode never load them. Agents on other programs (Codex, Antigravity) can't leave them out, so they don't start here.";
+export const INSTRUCTION_BLOCKED_WORDS = "Claude Code, OpenCode and Codex runs start without the blocked files. Antigravity runs can't start.";
+export const INSTRUCTION_MISMATCH = "This run started without the project's instruction files because the versions in this copy aren't approved.";
+export const INSTRUCTION_SCAN_PENDING = "This run couldn't start because Antigravity requires the project's instruction files. Wait for Boss Man to check them, or switch the agent to Claude Code, OpenCode or Codex.";
 
 /** The review's short names for what the owner may answer. The card's two options. */
 export const INSTRUCTION_ALLOW = "Allow these files";

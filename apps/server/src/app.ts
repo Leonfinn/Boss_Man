@@ -215,7 +215,7 @@ import { wikiRoutes } from "./routes/wiki.js";
 import { skillRoutes } from "./routes/skills.js";
 import { policyRoutes } from "./routes/policy.js";
 import { projectRoutes } from "./routes/projects.js";
-import { ensureInstructionReviewCutoff } from "./services/instruction-reviews.js";
+import { ensureInstructionReviewCutoff, instructionReviewsService } from "./services/instruction-reviews.js";
 import { chatgptSigninRoutes } from "./routes/chatgpt-signin.js";
 import { spendReportRoutes } from "./routes/spend-report.js";
 import { judgeReportRoutes } from "./routes/judge-report.js";
@@ -1263,7 +1263,21 @@ export async function buildApp(opts: AppOptions) {
       .then(() => scheduler.tick())
       .catch((err) => app.log.error({ err, runId }, "resuming a lost run failed")),
   );
+  // Resolve the ticket from the run, never from a harness-supplied update. Reuse the
+  // landing check so a gate push in progress isn't mistaken for an outside change.
+  async function checkoutMismatch(companyId: string, runId: string) {
+    const [t] = await db.select({ id: tickets.id, projectId: tickets.projectId }).from(runsTable)
+      .innerJoin(tickets, eq(tickets.id, runsTable.ticketId))
+      .where(and(eq(runsTable.id, runId), eq(runsTable.companyId, companyId), eq(tickets.companyId, companyId)));
+    if (!t) return;
+    const instructions = instructionReviewsService(db, { read: async () => null });
+    await instructions.noteHeld(t.id, t.projectId, { why: "mismatch", reviewId: "checkout-mismatch" });
+    await review.recordMissedMerges(t.projectId);
+  }
   runners.onEvent((runner, event) => {
+    if (event.type === "run.update" && (event.update as { instructionMismatch?: unknown } | null)?.instructionMismatch === true) {
+      void checkoutMismatch(runner.companyId, event.runId).catch((err) => app.log.error({ err, runId: event.runId }, "instruction check failed"));
+    }
     // CEO continuity: a chapter follows its runs' sessions and context use.
     if (event.type === "run.started") void chapters.onRunStarted(event.runId, event.acpSessionId).catch((err) => app.log.error({ err, companyId: runner.companyId }, "chapter update failed"));
     if (event.type === "run.context") void chapters.onContext(event.runId, event.used, event.size).catch((err) => app.log.error({ err, companyId: runner.companyId }, "chapter update failed"));
