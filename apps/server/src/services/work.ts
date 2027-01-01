@@ -715,6 +715,8 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
       const keptColumns = featureP1 && ownerUrgent ? await keptMarkColumns(db, { owner: true }, now()) : ownerUrgent || input.urgent || input.fixesLive?.trim() ? await keptMarkColumns(db, { owner: ownerUrgent || !!input.markedByOwner, system: !!input.keptBySystem, agentId: input.createdByAgentId }, now()) : {};
       const [t] = await db.transaction(async (tx) => {
         const ids = await prepareTicketMilestones(tx, { milestoneId: input.milestoneId ?? null, featureId });
+        // Both createdAt and lastActivityAt default to the transaction time. A later
+        // activity timestamp would tell startRefusal this ticket was handed over.
         const rows = await tx
           .insert(tickets)
           .values({
@@ -740,7 +742,6 @@ export function workService(db: Db, hooks: WorkHooks = {}) {
             urgentByOwner: (input.urgent ?? featureP1) && (input.urgentByOwner ?? featureP1),
             // BOS-4466: the owner's Priority 1 mark (a feature's, or the owner's own) and the CEO's urgent or live-fix mark take a kept place; an agent's does not.
             ...keptColumns,
-            lastActivityAt: now(),
             risk: input.risk ?? null,
             size: input.size ?? null,
             // Graded planning: high and critical work is planned first unless the creator says otherwise.

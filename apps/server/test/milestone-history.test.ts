@@ -43,6 +43,15 @@ async function setup() {
 }
 
 describe("milestone history and scope (BOS-4925)", () => {
+  it("recording initial membership does not count as a handover from Backlog", async () => {
+    const c = await setup();
+    const m = await c.milestone("Launch", daysFromToday(20));
+    const ticket = await c.ticket("Await handover", { state: "backlog", milestoneId: m.id });
+    const [row] = await c.db.select().from(tickets).where(eq(tickets.id, ticket.id));
+    expect(row!.systemState).toBe("backlog");
+    expect(row!.lastActivityAt).toEqual(row!.createdAt);
+  });
+
   it("records the day its date was set, its first target date and scope, then every date change with old/new date, who, when and reason", async () => {
     const c = await setup();
     const firstDate = daysFromToday(20);
