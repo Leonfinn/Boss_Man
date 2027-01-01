@@ -32,7 +32,7 @@ export function registerModelPrices(server: Pick<McpServer, "registerTool">, db:
       if (!ceo || ceo.id !== scope.agentId || ceo.companyId !== scope.companyId) return fail(TOOL_AUDIENCE.model_prices!.refusal);
       if (action === "list") {
         const held = (await prices.listHeld()).map((row) => ({ ...priceView(row), proposalId: row.heldProposalId }));
-        return text(held.length ? JSON.stringify(held, null, 2) : "No price is held: every price Boss Man read is in use.");
+        return text(held.length ? JSON.stringify(held, null, 2) : "No price proposals are waiting for a decision.");
       }
       if (!provider || !model || !proposalId) return fail('List the held prices first. Copy provider into priceProvider, model into priceModel, and proposalId from the list.');
       const out = await prices.decideHeld(provider, model, action, proposalId);
