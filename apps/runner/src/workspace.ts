@@ -1326,7 +1326,9 @@ export class Workspaces {
    * comparison failures, so one old ticket with no branch on this runner cannot skip the rest of the project.
    * On a positive ancestry answer only, it also requires the branch to have moved past its recorded start and the
    * ticket's work to be clean (no uncommitted edits in a live copy, no saved patch from a released copy): `clean: true`
-   * is affirmative evidence that recording the merge cannot close a ticket with work outstanding.
+   * is affirmative evidence that recording the merge cannot close a ticket with work outstanding. The head is read after
+   * the fetch and re-read after the clean checks, so a commit or release during the check defers instead of closing at a
+   * stale head.
    */
   async landed(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, baseRef: string, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceLanded> {
     const repo = this.repoDir(spec.projectId);
@@ -1336,14 +1338,14 @@ export class Workspaces {
       staleBase: `${step}: ${firstLine(err)}`.slice(0, 300),
       staleScope: scope,
     });
-    let head = "";
+    const dir = this.ticketDir(spec.ticketId);
+    // A missing branch or workspace is ticket-local; fail before fetching so it is never reported as the project's fetch fault.
     const stepHead = "reading the branch head";
     try {
-      head = await this.head(spec);
+      await this.head(spec);
     } catch (err) {
       return stale("ticket", stepHead, err);
     }
-    const dir = this.ticketDir(spec.ticketId);
     const opts = existsSync(path.join(dir, ".git")) ? { cwd: dir, repo } : { cwd: repo };
     const stepFetch = "fetching origin";
     const stepSync = "taking up the repo address";
@@ -1399,6 +1401,13 @@ export class Workspaces {
         return stale("project", stepFetch, err);
       }
     }
+    // BOS-5053 review: read the branch head after the fetch, so a commit made while the fetch ran is not missed.
+    let head: string;
+    try {
+      head = await this.head(spec);
+    } catch (err) {
+      return stale("ticket", stepHead, err);
+    }
     const stepCompare = `comparing head with origin/${baseRef}`;
     try {
       const ancestor = await this.gitCode(["merge-base", "--is-ancestor", head, tip], opts);
@@ -1448,6 +1457,26 @@ export class Workspaces {
             outstanding: `the copy has work not on its branch: ${shown || "unlisted files"}${all.length > 5 ? ` and ${all.length - 5} more` : ""}`,
           };
         }
+      }
+      // BOS-5053 review: the clean checks ran against `head`; if a commit or release landed during them, defer so the
+      // ticket is never closed at a head that moved (or with a patch just saved) while it was being checked.
+      const stepAfter = "rechecking the branch head";
+      let after: string;
+      try {
+        after = await this.head(spec);
+      } catch (err) {
+        return { head, inDefaultBranch: false, staleBase: `${stepAfter}: ${firstLine(err)}`.slice(0, 300), staleScope: "ticket" };
+      }
+      if (after !== head) {
+        return {
+          head: after,
+          inDefaultBranch: false,
+          staleBase: `${stepAfter}: the branch moved from ${head.slice(0, 12)} to ${after.slice(0, 12)} while its landed check ran`,
+          staleScope: "ticket",
+        };
+      }
+      if (existsSync(this.patchFile(spec.ticketId))) {
+        return { head, inDefaultBranch: true, mergedInto, clean: false, outstanding: "the released copy has a saved patch of uncommitted work" };
       }
       return { head, inDefaultBranch: true, mergedInto, clean: true };
     } catch (err) {

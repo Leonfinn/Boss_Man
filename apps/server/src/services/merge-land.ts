@@ -550,9 +550,10 @@ export async function recordLanded(this: ReviewSelf, ctx: ReviewCtx, ticketId: s
   const into = changed?.mergedInto;
   if (!changed || !into) return null;
   // A landed lookup can't produce a branch diff cheaply, so it must carry affirmative evidence that the copy is clean
-  // (no uncommitted work, no saved patch, branch moved past its recorded start). A full diff proves it with no changes.
+  // (no uncommitted work, no saved patch, branch moved past its recorded start). A full diff proves it with no changes,
+  // and a missing file list is not evidence of a clean diff.
   const lookup = known != null && "landedLookup" in known && known.landedLookup === true;
-  if (lookup ? (known as LandedLookup).clean !== true : (changed.files ?? []).length > 0) return null;
+  if (lookup ? (known as LandedLookup).clean !== true : !Array.isArray(changed.files) || changed.files.length > 0) return null;
   // Only the head the reviews passed: a head that merely sits on main (a branch never worked on) is not this ticket's merge.
   const passed = await this.passedHead(t, rows);
   if (passed && passed !== changed.head) return null;

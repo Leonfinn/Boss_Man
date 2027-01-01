@@ -134,6 +134,58 @@ describe("workspace.landed (BOS-5053)", () => {
     expect(git(info.path, "status", "--porcelain")).toContain("b.txt");
   });
 
+  // BOS-5053 review: a commit made while the fetch ran must not let the lookup close the ticket at the older head.
+  it("does not report clean when a commit lands during the fetch", async () => {
+    const bare = origin();
+    const ws = new Workspaces(tmp("bm-ws-root-"));
+    const spec = { projectId: project, ticketId: A, repoUrl: bare, baseRef: "main" };
+    const info = await ws.ensure(spec);
+    writeFileSync(path.join(info.path, "b.txt"), "2\n");
+    git(info.path, "add", ".");
+    git(info.path, "commit", "-qm", "work");
+    mergeIntoMain(bare, info.path);
+    clearFetchCache(ws);
+    const internals = ws as unknown as { fetchOrigin: (...args: unknown[]) => Promise<unknown> };
+    const original = internals.fetchOrigin.bind(ws);
+    vi.spyOn(internals, "fetchOrigin").mockImplementation(async (...args: unknown[]) => {
+      writeFileSync(path.join(info.path, "c.txt"), "newer\n");
+      git(info.path, "add", ".");
+      git(info.path, "commit", "-qm", "newer unmerged work");
+      return original(...args);
+    });
+
+    const out = await ws.landed({ projectId: project, ticketId: A }, "main");
+    expect(out.inDefaultBranch).toBe(false);
+    expect(out.clean).toBeUndefined();
+  });
+
+  // BOS-5053 review: a commit made during the clean check must defer rather than close at the stale head.
+  it("defers when a commit lands while the clean check runs", async () => {
+    const bare = origin();
+    const ws = new Workspaces(tmp("bm-ws-root-"));
+    const spec = { projectId: project, ticketId: A, repoUrl: bare, baseRef: "main" };
+    const info = await ws.ensure(spec);
+    writeFileSync(path.join(info.path, "b.txt"), "2\n");
+    git(info.path, "add", ".");
+    git(info.path, "commit", "-qm", "work");
+    mergeIntoMain(bare, info.path);
+    clearFetchCache(ws);
+    const internals = ws as unknown as { uncommittedReadOnly: (repo: string, dir: string) => Promise<unknown> };
+    const original = internals.uncommittedReadOnly.bind(ws);
+    vi.spyOn(internals, "uncommittedReadOnly").mockImplementation(async (repo: string, dir: string) => {
+      writeFileSync(path.join(info.path, "c.txt"), "newer\n");
+      git(info.path, "add", ".");
+      git(info.path, "commit", "-qm", "newer unmerged work");
+      return original(repo, dir);
+    });
+
+    const out = await ws.landed({ projectId: project, ticketId: A }, "main");
+    expect(out.inDefaultBranch).toBe(false);
+    expect(out.clean).toBeUndefined();
+    expect(out.staleBase).toMatch(/branch moved/);
+    expect(out.staleScope).toBe("ticket");
+  });
+
   // BOS-5053 review: a branch still at its recorded start is not this ticket's merge, even after main advances.
   it("does not report clean for an untouched branch at the tip and after main advances", async () => {
     const bare = origin();

@@ -120,6 +120,18 @@ describe("a landed push that was never recorded (BOS-1647)", () => {
     expect((await c.row(t.id)).mergeCommit).toBeNull();
   });
 
+  // BOS-5053 review: a full diff carrying no file list is not evidence of a clean diff, so the ticket stays open.
+  it("leaves a ticket alone when the full diff has no file list", async () => {
+    const c = await setup();
+    const { files: _files, ...noFiles } = LANDED;
+    c.state.diff = noFiles;
+    const t = await c.approved("blocked");
+    await c.built.sweeps.run();
+    expect((await c.row(t.id)).mergeCommit).toBeNull();
+    expect((await c.row(t.id)).systemState).toBe("blocked");
+    expect(c.asked("workspace.diff")).toBeGreaterThan(0);
+  });
+
   // BOS-5053: a runner with the read-only landed lookup answers the sweep without a full workspace.diff.
   it("records a landed ticket from the read-only lookup, without asking for a full diff", async () => {
     const c = await setup(["landed-check"]);
