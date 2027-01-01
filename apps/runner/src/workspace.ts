@@ -1325,7 +1325,7 @@ export class Workspaces {
    * staleBase, never as "not landed". `staleScope` separates project-wide fetch/base failures from ticket-local head or
    * comparison failures, so one old ticket with no branch on this runner cannot skip the rest of the project.
    */
-  async landed(spec: Pick<WorkspaceSpec, "projectId" | "ticketId">, baseRef: string, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceLanded> {
+  async landed(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, baseRef: string, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceLanded> {
     const repo = this.repoDir(spec.projectId);
     const stale = (scope: "project" | "ticket", step: string, err: unknown): WorkspaceLanded => ({
       head: "",
@@ -1343,6 +1343,25 @@ export class Workspaces {
     const dir = this.ticketDir(spec.ticketId);
     const opts = existsSync(path.join(dir, ".git")) ? { cwd: dir, repo } : { cwd: repo };
     const stepFetch = "fetching origin";
+    const stepSync = "taking up the repo address";
+    const url = spec.repoUrl?.trim();
+    // BOS-4840: take up a changed project repo address before using cached fetch times or fetching. Only take
+    // the repo lock when the address or the shared repo's config actually needs syncing, so a fresh cached
+    // fetch still avoids waiting behind a merge that holds the lock.
+    if (url && !url.startsWith("-") && existsSync(path.join(repo, "HEAD"))) {
+      const file = this.urlFile(repo);
+      const recorded = existsSync(file) ? readFileSync(file, "utf8") : null;
+      const cached = this.syncedOriginUrl.get(repo);
+      const hash = this.configFingerprint(path.join(repo, "config"));
+      const inStep = recorded === url && cached !== undefined && cached.url === url && cached.hash !== null && cached.hash === hash;
+      if (!inStep) {
+        try {
+          await this.withRepoLock(spec.projectId, () => this.syncRepoUrl(repo, url));
+        } catch (err) {
+          return stale("project", stepSync, err);
+        }
+      }
+    }
     const now = Date.now();
     const failed = this.landedFetchFailed.get(repo);
     if (failed && now - failed.at <= LANDED_FETCH_FRESH_MS) return stale("project", stepFetch, failed.reason);
@@ -1356,6 +1375,7 @@ export class Workspaces {
     } else {
       try {
         tip = await this.withRepoLock(spec.projectId, async () => {
+          await this.syncRepoUrl(repo, spec.repoUrl);
           // Re-check under the lock: a merge or run start may have just fetched this repo while we waited.
           const at = Date.now();
           const cachedFail = this.landedFetchFailed.get(repo);

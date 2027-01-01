@@ -41,12 +41,14 @@ async function setup() {
   return { built, cookie, companyId, runnerId: reg.runnerId, projectId: project.id };
 }
 
-/** Builds a minimal valid RunnerCommand for each of the 13 optional-repoUrl command types. */
+/** Builds a minimal valid RunnerCommand for each of the 14 optional-repoUrl command types. */
 function sampleCommand(type: (typeof REPO_URL_COMMAND_TYPES)[number], requestId: string, projectId: string, ticketId: string): RunnerCommand {
   switch (type) {
     case "workspace.diff":
       return { type, requestId, projectId, ticketId, baseRef: "main" };
     case "workspace.branchState":
+      return { type, requestId, projectId, ticketId, baseRef: "main" };
+    case "workspace.landed":
       return { type, requestId, projectId, ticketId, baseRef: "main" };
     case "workspace.migrations":
       return { type, requestId, projectId, ticketId, target: "main", others: [] };

@@ -1641,7 +1641,7 @@ export class SessionManager {
           return;
         }
         (this.opts.resolveCompanyEnv?.("merge") ?? Promise.resolve({}))
-          .then((secrets) => ws.landed({ projectId: command.projectId, ticketId: command.ticketId }, command.baseRef, secrets))
+          .then((secrets) => ws.landed({ projectId: command.projectId, ticketId: command.ticketId, repoUrl: command.repoUrl }, command.baseRef, secrets))
           .then(
             (data) => reply(command.requestId, { ok: true, data }),
             (err) => reply(command.requestId, { ok: false, error: String((err as Error)?.message ?? err).slice(0, 1000) }),

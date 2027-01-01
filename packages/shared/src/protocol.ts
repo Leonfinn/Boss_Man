@@ -495,7 +495,7 @@ export const RunnerCommand = z.discriminatedUnion("type", [
    * the landed-unrecorded sweep never waits on a ticket copy rebuild or diff. Sent only to runners with the "landed-check"
    * feature; answered with WorkspaceLanded.
    */
-  z.object({ type: z.literal("workspace.landed"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, baseRef: z.string().min(1).max(200) }),
+  z.object({ type: z.literal("workspace.landed"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, repoUrl: z.string().min(1).optional(), baseRef: z.string().min(1).max(200) }),
   /** Reads one file of a ticket's work: its worktree if it has one here, else its branch (R77). */
   z.object({ type: z.literal("workspace.file"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, path: z.string().min(1).max(500) }),
   /** An image (a screenshot) from the ticket's working folder, to attach to the ticket; the reply carries it as base64. */
@@ -667,6 +667,7 @@ export type RunnerCommand = z.infer<typeof RunnerCommand>;
 export const REPO_URL_COMMAND_TYPES = [
   "workspace.diff",
   "workspace.branchState",
+  "workspace.landed",
   "workspace.migrations",
   "workspace.clash",
   "workspace.mergeLine",
