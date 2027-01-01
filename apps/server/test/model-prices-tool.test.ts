@@ -10,6 +10,7 @@ import { openPglite } from "../src/db/client.js";
 import { agents, decisions, fundingSources, modelPrices, runs } from "../src/db/schema.js";
 import { issueRunToken } from "../src/mcp.js";
 import { alertClearing } from "../src/services/alert-clearing.js";
+import { heldPriceCard } from "../src/services/model-prices.js";
 
 const table = (rows: string[][]) => `<table><tr><th>Model</th><th>Input</th><th>Cached input</th><th>Output</th></tr>${rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</table>`;
 const filler = ["a", "b", "c", "d"].map((m) => [m, "$1", "-", "$2"]);
@@ -62,6 +63,20 @@ async function seedInUse() {
 }
 
 describe("a held price", () => {
+  it("describes missing current rates without claiming that they are in use", () => {
+    const card = heldPriceCard(ctx.company.id, {
+      provider: "ollama",
+      key: "ergo",
+      previous: null,
+      previousFrom: "last read price",
+      proposed: { input: 0.0000001, output: 3.3, cacheRead: 0.05, cacheWrite: 0 },
+      sourceUrl: "https://ollama.com/pricing",
+    });
+    expect(card.question).toContain("A new rate for ergo needs your approval. Current rates unavailable.");
+    expect(card.question).not.toContain("Boss Man still uses the current rates");
+    expect(card.question).toContain("$0.0000001 in / $3.30 out / $0.05 cache read / $0 cache write");
+  });
+
   it("raises one CEO card however many days the page says the same, and the CEO's apply puts it in use and closes the card", async () => {
     await seedInUse();
     await ctx.modelPrices.refreshAll();

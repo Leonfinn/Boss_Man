@@ -656,11 +656,13 @@ export function heldPriceCard(companyId: string, h: PriceHeld): import("./alert-
     : priceText(rate);
   const rates = (p: BillableRates) => `${rateText(p.input)} in / ${rateText(p.output)} out / ${rateText(p.cacheRead)} cache read / ${rateText(p.cacheWrite)} cache write`;
   const from = h.previousFrom === "built-in list" ? "Boss Man's built-in list" : h.previousFrom;
-  const current = h.previous ? `Current rates (${from}): ${rates(h.previous)} per million tokens.` : "Current rates unavailable.";
+  const current = h.previous
+    ? `Boss Man still uses the current rates to estimate costs. Current rates (${from}): ${rates(h.previous)} per million tokens.`
+    : "Current rates unavailable.";
   return {
     companyId,
     kind: "price_change_held",
-    question: `A new rate for ${h.key} needs your approval. Boss Man still uses the current rates to estimate costs. ${current} Rates if approved (source: ${sourceLabel(h.sourceUrl)}): ${rates(h.proposed)} per million tokens. Check the source for the proposed rates. Then decide with the model_prices tool: action "apply" uses the new price from now on, action "keep" stays with the current price and does not ask again about this figure. Your choice applies to every company on this server. No action is needed from the owner. This closes by itself once you have decided, or if the published rate returns to the range Boss Man can apply automatically.`,
+    question: `A new rate for ${h.key} needs your approval. ${current} Rates if approved (source: ${sourceLabel(h.sourceUrl)}): ${rates(h.proposed)} per million tokens. Check the source for the proposed rates. Then decide with the model_prices tool: action "apply" uses the new price from now on, action "keep" stays with the current price and does not ask again about this figure. Your choice applies to every company on this server. No action is needed from the owner. This closes by itself once you have decided, or if the published rate returns to the range Boss Man can apply automatically.`,
     from: "ceo",
     why: "Large changes need a check before they affect cost estimates.",
     dedupeKey: `price-held:${h.provider}:${h.key}`,
