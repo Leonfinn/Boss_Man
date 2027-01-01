@@ -66,6 +66,8 @@ const states: Record<string, [WaitLineTicket, WaitLineBlocker[], typeof card | n
   "watching-card": [merged, [], card],
   "blocked-until": [blockedUntil, [], null],
   checking: [checking, [], null],
+  // BOS-4423: the longest Being checked text, with the GitHub budget wait.
+  "checking-budget": [{ ...checking, githubBudgetWait: "waiting for GitHub budget, next slot at 14:05 UTC" }, [], null],
   "checking-deferred-push": [checkingDeferredPush, [], null],
   "checking-deferred-unreachable": [checkingDeferredUnreachable, [], null],
   "checking-deferred-fix": [checkingDeferredFix, [], null],
@@ -136,6 +138,7 @@ describe.skipIf(!browser)("the ticket page's wait line in a real browser (BOS-30
         const deferredFix = got.find((g) => g.state === "checking-deferred-fix")!;
         expect(deferredFix.text).toMatch(/^Quick check passed, held for GitHub CI: it waits on BOS-4230 \(which fixes the merge check\) to be merged and live\. It starts by itself once that is done\./);
         expect(deferredFix.text).not.toContain("queued or running");
+        expect(got.find((g) => g.state === "checking-budget")?.text).toContain("next slot at 14:05 UTC");
         // BOS-3157: with a card open on the ticket, the line names the question and links to it, and never says nothing is needed.
         const withCard = got.find((g) => g.state === "watching-card")!;
         expect(withCard.text).toContain("One question needs your answer: Shall I keep watching another week?.");

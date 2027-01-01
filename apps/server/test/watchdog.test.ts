@@ -463,7 +463,7 @@ describe("the Scrum Master's actions (BOS-58)", () => {
   it("has only reads, ticket_reply and the watchdog tool: it can't move, re-rate, reassign or close tickets", async () => {
     await ctx.switchOn();
     const tools = (await (await client(ctx.sm.id)).listTools()).tools.map((t) => t.name).sort();
-    expect(tools).toEqual(["board", "list_my_work", "open_attachment", "ticket_reply", "tickets", "watchdog", "whats_new", "wiki"]);
+    expect(tools).toEqual(["board", "list_my_work", "network_guard_addresses", "open_attachment", "ticket_reply", "tickets", "watchdog", "whats_new", "wiki"]);
     for (const name of ["set_ticket_state", "update_ticket", "set_ticket_risk", "assign_ticket", "create_ticket", "nudge", "raise_decision", "schedule_check", "deploy", "review"]) expect(tools).not.toContain(name);
     const t = await ctx.ticket();
     const r = await (await client(ctx.sm.id)).callTool({ name: "set_ticket_state", arguments: { ticketId: t.id, state: "done", summary: "x" } });

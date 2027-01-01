@@ -132,4 +132,32 @@ describe("watchdog snapshot: waits in the check queue (BOS-1760)", () => {
     const snap = await ctx.watchdog.snapshot(ctx.companyId);
     expect(new Map(snap.tickets.map((t) => [t.id, t.checks])).get(deferred.id)).toEqual([{ from: ctx.ago(100), to: ctx.ago(60) }]);
   });
+
+  it("BOS-4423: a newer commit's not-applicable mark or deferral ends an older commit's cancelled wait; a stale result does not", async () => {
+    const row = (ticketId: string, kind: string, at: Date, sha: string) => ctx.db.insert(checkResults).values({ companyId: ctx.companyId, ticketId, sha, kind, passed: kind === "ci_preflight" || kind === "ci_preflight_na", at });
+    const markedNa = await ctx.ticket("Cancelled by newer NA");
+    await ctx.asked(markedNa.id);
+    await row(markedNa.id, "ci_preflight_started", ctx.ago(30), "head1");
+    await row(markedNa.id, "ci_preflight_na", ctx.ago(20), "head2");
+
+    const deferred = await ctx.ticket("Cancelled by newer deferral");
+    await ctx.asked(deferred.id);
+    await row(deferred.id, "ci_preflight_started", ctx.ago(30), "head1");
+    await row(deferred.id, "ci_preflight_deferred", ctx.ago(20), "head2");
+
+    const staleResult = await ctx.ticket("Late result from older commit");
+    await ctx.asked(staleResult.id);
+    await row(staleResult.id, "ci_preflight_started", ctx.ago(30), "head2");
+    await row(staleResult.id, "ci_preflight", ctx.ago(20), "head1");
+
+    const snap = await ctx.watchdog.snapshot(ctx.companyId);
+    const by = new Map(snap.tickets.map((t) => [t.id, t.checks]));
+    expect(by.get(markedNa.id)).toEqual([{ from: ctx.ago(30), to: ctx.ago(20) }]);
+    expect(by.get(deferred.id)).toEqual([{ from: ctx.ago(30), to: ctx.ago(20) }]);
+    expect(by.get(staleResult.id)).toEqual([{ from: ctx.ago(30), to: null }]);
+    const flagged = evaluate(snap, { ...DEFAULT_WATCHDOG, enabled: true }, ctx.ago(0)).map((x) => x.ticketId);
+    expect(flagged).toContain(markedNa.id);
+    expect(flagged).toContain(deferred.id);
+    expect(flagged).not.toContain(staleResult.id);
+  });
 });

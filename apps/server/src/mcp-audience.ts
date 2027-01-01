@@ -101,11 +101,11 @@ export const offeredTools = (names: readonly string[], who: ToolCaller): string[
 /** The fixed tool lists of the servers that are not offered by who is calling. */
 export const PROFILE_TOOLS = {
   /** The Scrum Master's tools (BOS-58): reads, ticket_reply, and the watchdog tool with its few actions. Nothing that changes a ticket's state, risk, priority or work. */
-  scrumMaster: new Set(["tickets", "wiki", "whats_new", "list_my_work", "board", "ticket_reply", "open_attachment", "watchdog"]) as ReadonlySet<string>,
+  scrumMaster: new Set(["tickets", "wiki", "whats_new", "list_my_work", "board", "ticket_reply", "open_attachment", "watchdog", "network_guard_addresses"]) as ReadonlySet<string>,
   /** The personal assistant's tools (R87): all reads. Anything else is never registered for it. */
-  assistant: new Set(["tickets", "decisions", "list_my_work", "wiki", "whats_new", "board"]) as ReadonlySet<string>,
+  assistant: new Set(["tickets", "decisions", "list_my_work", "wiki", "whats_new", "board", "network_guard_addresses"]) as ReadonlySet<string>,
   /** An ordinary agent's owner chat: the ticket tools its runs have for its own tickets (BOS-1300). */
-  chatWorker: new Set(["ticket_reply", "schedule_check", "clear_check", "attach_image"]) as ReadonlySet<string>,
+  chatWorker: new Set(["ticket_reply", "schedule_check", "clear_check", "attach_image", "network_guard_addresses"]) as ReadonlySet<string>,
 };
 
 /**

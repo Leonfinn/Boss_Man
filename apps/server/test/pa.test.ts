@@ -90,7 +90,7 @@ describe("the CEO's PA (R87)", () => {
     const c = await setup();
     const { client } = await c.ask("What's open?");
     const paTools = (await client.listTools()).tools.map((t) => t.name).sort();
-    expect(paTools).toEqual(["board", "decisions", "list_my_work", "open_attachment", "pa_escalate", "pa_reply", "tickets", "whats_new", "wiki"]);
+    expect(paTools).toEqual(["board", "decisions", "list_my_work", "network_guard_addresses", "open_attachment", "pa_escalate", "pa_reply", "tickets", "whats_new", "wiki"]);
     expectEveryWriterGuarded(paTools);
     for (const name of ["create_ticket", "set_ticket_state", "raise_decision", "notify_owner", "deploy", "nudge", "propose_hire", "update_instructions", "link_tickets", "pa_verdict"]) {
       expect(await refused(client.callTool({ name, arguments: {} })), name).toBe(true);
