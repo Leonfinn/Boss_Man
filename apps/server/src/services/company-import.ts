@@ -14,6 +14,7 @@ import { EXPORT_FORMAT } from "./company-export.js";
 import { initialiseImportedMilestones } from "./milestone-history.js";
 import { unchosenGithubCi } from "./github-ci-setting.js";
 import { fromAgentCompanies, isAgentCompanies } from "./import-agent-companies.js";
+import { connectPendingState, stateKey as instructionStateKey } from "./instruction-reviews.js";
 import { COMPANY_LESSONS_SLUG, MAX_BODY, LESSON_MAX, LESSONS_CAP, companyLessonsWriteProblem, normalizeLesson, slugify } from "./wiki.js";
 import { cleanPath, LIMITS, needsLine, noInstructionsReason, normalise, parseSkillMd, pointerUrl, skillName, SkillError, skillPointer, type SkillFile, type SkillPointer, type skillsService } from "./skills.js";
 import { sha256 } from "./skill-files.js";
@@ -789,6 +790,9 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
         .values({ companyId, githubCi, ...fields,allowPrivate: gitTrust[pi] === true, reviewPolicy: reviewPolicy === undefined || reviewPolicy === null ? null : floored(remapPolicy(reviewPolicy, agentRef, marks), { name: fields.name, floor: companyPolicy }) })
         .returning();
       projectId.set(slug, row!.id);
+      // BOS-3670: imported projects with a repository are marked connecting inside the import transaction so runs fail
+      // closed until the repository's instruction files are scanned, reviewed and answered (never baselined as existing).
+      if (row!.repoUrl) await tx.insert(settings).values({ key: instructionStateKey(row!.id), value: connectPendingState() }).onConflictDoNothing();
       columnsOf.set(row!.id, await tx.insert(workflowColumns).values(columns.map((col, i) => ({ projectId: row!.id, name: col.name, systemState: col.systemState, wipLimit: col.wipLimit ?? null, position: i }))).returning({ id: workflowColumns.id, systemState: workflowColumns.systemState }));
     }
 
@@ -999,4 +1003,3 @@ export async function applyPackage(db: Db, pkg: Package, opts: { name?: string; 
     return { companyId, name, agentIds: [...agentId.values()], wikiPageIds: pages.map((p) => p.id), checklist, notesCame: pkg.agentNotes.keep.length, notesSkipped: pkg.agentNotes.skipped, fetchedSkills };
   });
 }
-

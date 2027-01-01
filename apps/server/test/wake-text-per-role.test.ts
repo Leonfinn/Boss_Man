@@ -38,7 +38,7 @@ async function setup() {
   await req("PATCH", `/api/projects/${project.id}`, { repoUrl: "https://github.com/example/app.git" });
   const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json() as { runnerId: string };
   const sent: RunnerCommand[] = [];
-  built.runners.connect(reg.runnerId, (c) => (sent.push(c), true));
+  built.runners.connect(reg.runnerId, (c) => (sent.push(c), true), ["instruction-checkout"]);
   const ticket = (await req("POST", `/api/projects/${project.id}/tickets`, { title: "Write the March issue", assigneeAgentId: writer.id, state: "in_progress" })).json() as { id: string };
   await db.delete(wakes);
   const mcp = async (agentId: string) => {

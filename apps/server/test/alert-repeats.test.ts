@@ -113,6 +113,7 @@ describe("cards raised without the ladder (BOS-4788)", () => {
     "services/feature-portal.ts": "on purpose: asked once per feature",
     "services/fence-default.ts": "freed when the episode ends; the old-default question is asked once on purpose",
     "services/goal-check.ts": "on purpose: asked once per feature",
+    "services/instruction-reviews.ts": "one key per review; a later change to the files opens a new review",
     "services/loop-guards.ts": "direct inserts run only with no alert hook; the app always sets one",
     "services/maintenance.ts": "one key per hold and deadline",
     "services/retro.ts": "on purpose: asked once per lesson or change",

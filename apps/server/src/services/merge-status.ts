@@ -8,6 +8,7 @@ import { branchCommitFor, imagesJobLines as imagesJobLines_ } from "./images-job
 import { PREFLIGHT_KIND, PREFLIGHT_STARTED_KIND } from "./ci-preflight.js";
 import { isGateMergeOf, MAIN_LOG_MAX, mergeMessageTicket, wakeCeoIfLiveUnplaced } from "./missed-merges.js";
 import { mergeFacts, recordedMergeKeys, recordTicketMerge } from "./ticket-merges.js";
+import { instructionReviewsService, runnerReader } from "./instruction-reviews.js";
 import { ciBranchFor, gatesMerges, GITHUB_CI_LABELS, githubCiMode, MERGE_MISSED_AFTER_MS, parseRepoUrl, renderTemplate, runsBeforeReview, ticketRef, type GitHostKind, type LaterCommits, type MainLogResult, type MergeLineConflictsResult, type WorkspaceBranchState } from "@boss-man/shared";
 import { agents, checkJobs, checkResults, companies, decisions, projects, runners, settings, ticketDependencies, ticketMerges, tickets } from "../db/schema.js";
 import { actionsRefusalKind, CI_BRANCH_PREFIX, GitHostError, type CommitChecks, type WorkflowRun } from "./git-hosts.js";
@@ -493,6 +494,9 @@ export async function recordMissedMerges(this: ReviewSelf, ctx: ReviewCtx, proje
       .from(projects)
       .where(projectId ? eq(projects.id, projectId) : isNotNull(projects.repoUrl));
     const read = new Map<string, Array<{ sha: string; subject: string; message: string }>>();
+    // Track projects that workspace.mainLog just fetched (and their newest commit), so the instruction-file scan below
+    // avoids a second upstream fetch and short-circuits idle projects whose main has not moved.
+    const fetchedHead = new Map<string, string>();
     for (const p of rows) {
       if (!p.repoUrl) continue;
       try {
@@ -501,6 +505,7 @@ export async function recordMissedMerges(this: ReviewSelf, ctx: ReviewCtx, proje
         const ask = (filesFor?: string[]) =>
           deps.runners.request<MainLogResult>(runner.id, (requestId) => ({ type: "workspace.mainLog", requestId, projectId: p.id, target: p.target, max: MAIN_LOG_MAX, ...(filesFor?.length ? { filesFor } : {}) }), RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS);
         const log = (await ask())?.commits ?? [];
+        if (log[0]?.sha) fetchedHead.set(p.id, log[0].sha);
         read.set(p.companyId, [...(read.get(p.companyId) ?? []), ...log]);
         // Every gate merge of each ticket, newest first (BOS-2653: a ticket merged twice keeps both, not just its newest).
         const named = new Map<string, Array<(typeof log)[number]>>();
@@ -540,6 +545,25 @@ export async function recordMissedMerges(this: ReviewSelf, ctx: ReviewCtx, proje
         }
       } catch {
         // A runner away or too slow: the next pass tries again.
+      }
+    }
+    // BOS-3670: after the merges above are recorded, so a commit Boss Man merged is known as its own, read main's agent
+    // instruction files. A change in a commit Boss Man did not merge opens a review; there is no timer of its own, this rides
+    // the look at main that already happens (every 3 minutes, and after every landing).
+    const instructions = instructionReviewsService(db, {
+      read: runnerReader(db, deps.runners),
+      createTicket: (projectId, input) => deps.work.createTicket(projectId, input),
+      closeReview: (ticketId, note, outcome) => deps.work.updateTicket(ticketId, { state: "done", outcome, stateNote: note }),
+    });
+    // Only the gate's own record excuses a change (instruction-reviews.ts bossMerged), so a project whose gate push is going
+    // now (pushed, not yet recorded: markPushing keeps it until land() ends) waits for the next pass, which runs right after
+    // that landing (afterLandingSweep); otherwise the gate's own merge would be read as an outside change.
+    const pushingIds = [...ctx.pushing.keys()].filter((id) => ctx.landings.get(id)?.state === "running");
+    const pushingProjects = new Set(pushingIds.length ? (await db.select({ projectId: tickets.projectId }).from(tickets).where(inArray(tickets.id, pushingIds)).catch(() => [])).map((r) => r.projectId) : []);
+    for (const p of rows) {
+      if (p.repoUrl && !pushingProjects.has(p.id)) {
+        const mainHead = fetchedHead.get(p.id);
+        await instructions.scan(p.id, "main", mainHead ? { alreadyFetched: true, mainHead } : {}).catch(() => undefined);
       }
     }
     for (const [companyId, onMain] of read) await wakeCeoIfLiveUnplaced(db, companyId, onMain, reviewState.wake).catch(() => false);

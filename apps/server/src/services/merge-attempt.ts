@@ -616,6 +616,8 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     for (const command of checks) await db.insert(checkResults).values({ companyId: t.companyId, ticketId, sha: checkedSha, kind: kindOf(command), passed: true, detail: null });
   }
   await db.update(tickets).set({ mergeCommit: m.commit, ...(checkedSha ? { checkedCommit: checkedSha } : {}) }).where(eq(tickets.id, ticketId));
+  // BOS-3670: the commit the gate itself just pushed to main, kept as such. The instruction-file review excuses only these.
+  if (m.status === "merged" && m.commit) await recordTicketMerge(db, { companyId: t.companyId, ticketId, commit: m.commit, at: new Date(), files: changed?.files.map((f) => f.path), gate: true });
   // BOS-1821: main moved; merges waiting for another ticket's landing turn ask again whether they can still be carried.
   if (m.status === "merged") landingTurns.landed(t.projectId);
   // BOS-4242: the CI branch stays after the merge and only the throttled delete pass (the merge gate asks, the minute sweep
@@ -652,7 +654,7 @@ export async function landOnce(this: ReviewSelf, ctx: ReviewCtx, ticketId: strin
     await deps.releaseWindow?.(c.ticketId).catch(() => undefined);
     await db.update(tickets).set({ mergeCommit: m.commit, lastActivityAt: new Date() }).where(eq(tickets.id, c.ticketId));
     // BOS-2653: each of a rider's merges is kept too, with the files this merge changed.
-    if (m.commit) await recordTicketMerge(db, { companyId: t.companyId, ticketId: c.ticketId, commit: m.commit, at: new Date(), files: changed?.files.map((f) => f.path) });
+    if (m.commit) await recordTicketMerge(db, { companyId: t.companyId, ticketId: c.ticketId, commit: m.commit, at: new Date(), files: changed?.files.map((f) => f.path), gate: m.status === "merged" });
     // A fix riding along on this merge is just as live (BOS-639).
     const [rider] = await db.select().from(tickets).where(eq(tickets.id, c.ticketId));
     if (rider) await tellCeoLiveFix(rider, m.commit).catch(() => undefined);
@@ -698,6 +700,8 @@ export async function mergePullRequest(this: ReviewSelf, ctx: ReviewCtx, ticketI
     if (now.closed) return wait(t, "The pull request was closed on the host without merging. Reopen it there, or approve the ticket again to open a new one.");
     // Only the reviewed commit is merged: anything pushed to the branch since needs a new review.
     const tried = await deps.gitHosts!.merge(cfg, token, t.pullRequestNumber, { headSha: t.pullRequestHead, title: `Merge "${t.title}" into ${defaultBranch}`, message: `Boss Man ticket ${t.id}.` });
+    // BOS-3670: this merge is Boss Man's own call to the host, which handed back the commit (a hand-merge above is not).
+    if (tried.merged && tried.commit) await recordTicketMerge(ctx.db, { companyId: t.companyId, ticketId, commit: tried.commit, at: new Date(), gate: true });
     return tried.merged ? closeAfterMerge(t, tried.commit) : wait(t, tried.note);
   } catch (err) {
     if (err instanceof GitHostError) return wait(t, err.message);

@@ -26,6 +26,7 @@ import { RunnerGone, RunnerTimeout, type runnersService } from "../services/runn
 import type { secretsService } from "../services/secrets.js";
 import type { setupService } from "../services/setup.js";
 import { importChecklist } from "../services/import-checklist.js";
+import { instructionReviewsService, runnerReader } from "../services/instruction-reviews.js";
 import { RecommendedError, type recommendedSetupService } from "../services/recommended-setup.js";
 import { WorkError, type workService } from "../services/work.js";
 
@@ -59,6 +60,21 @@ export function projectRoutes(
   },
 ) {
   const { work, launch, gitHosts, setup, runners, secretsSvc, checkPolicy, teamCheck, githubWatch } = deps;
+  // BOS-3670: a connected project's own agent instruction files are read when it is connected, and reviewed before agents load them.
+  const instructions = instructionReviewsService(db, {
+    read: runnerReader(db, runners),
+    createTicket: (projectId, input) => work.createTicket(projectId, input),
+    closeReview: (ticketId, note, outcome) => work.updateTicket(ticketId, { state: "done", outcome, stateNote: note }),
+    now: deps.now,
+  });
+
+  /** Where the project's own agent instruction files stand: not read yet, none, waiting for the review or the owner, allowed or blocked. */
+  owner.get("/api/projects/:id/instruction-review", async (req, reply) => {
+    const { id } = IdParam.parse(req.params);
+    const [p] = await db.select({ id: projects.id }).from(projects).where(eq(projects.id, id));
+    if (!p) return reply.code(404).send({ error: "not_found" });
+    return instructions.view(id);
+  });
 
   /** The project's own policy, or null when it uses the company's. */
   owner.get("/api/projects/:id/review-policy", async (req, reply) => {
@@ -244,7 +260,10 @@ export function projectRoutes(
     }
     // The owner set this git address themselves, so its private address is meant (a LAN git server); the guard keeps it (BOS-708).
     if (fields.repoUrl !== undefined) Object.assign(fields, { allowPrivate: !!fields.repoUrl });
-    const [before] = fields.githubCi !== undefined || fields.deepVerifyCommand !== undefined || fields.gitHost !== undefined ? await db.select({ companyId: projects.companyId, githubCi: projects.githubCi, deepVerifyCommand: projects.deepVerifyCommand, gitHost: projects.gitHost }).from(projects).where(eq(projects.id, id)) : [];
+    const [before] =
+      fields.githubCi !== undefined || fields.deepVerifyCommand !== undefined || fields.gitHost !== undefined || fields.repoUrl !== undefined || fields.defaultBranch !== undefined
+        ? await db.select({ companyId: projects.companyId, githubCi: projects.githubCi, deepVerifyCommand: projects.deepVerifyCommand, gitHost: projects.gitHost, repoUrl: projects.repoUrl, defaultBranch: projects.defaultBranch }).from(projects).where(eq(projects.id, id))
+        : [];
     // BOS-4243: "before a release only" is "the full check runs at the merge gate instead of GitHub". With no full check command
     // there is nothing to run, so the project would merge on its quick check alone with GitHub gone: refused, in plain words, in
     // both directions (choosing it with no command, and clearing the command while it is chosen).
@@ -265,7 +284,15 @@ export function projectRoutes(
       .where(eq(projects.id, id))
       .returning();
     // A new repo address (or archiving) changes which git host the company's runner may reach.
-    if (p && (fields.repoUrl !== undefined || archived !== undefined)) void launch.syncAllow(p.companyId);
+    const repoChanged = fields.repoUrl !== undefined && fields.repoUrl !== (before?.repoUrl ?? null);
+    const branchChanged = fields.defaultBranch !== undefined && fields.defaultBranch !== before?.defaultBranch;
+    const syncedAllow = p && (fields.repoUrl !== undefined || archived !== undefined) ? launch.syncAllow(p.companyId).catch(() => undefined) : Promise.resolve();
+    // BOS-3670: a repository was newly connected or changed (or its default branch changed): mark it pending synchronously
+    // before returning so any run starting right away fails closed, then scan once the runner's egress allowlist is synced.
+    if (p?.repoUrl && (repoChanged || branchChanged)) {
+      await instructions.markConnecting(id);
+      void syncedAllow.then(() => instructions.scan(id, "connect")).catch(() => undefined);
+    }
     if (!p) return reply.code(404).send({ error: "not_found" });
     // Names the fields only, never their values: a repo address or command could carry something private (BOS-1987).
     const changed = Object.keys(b);

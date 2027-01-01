@@ -9,11 +9,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
-import { workspaceGoneError, type RunnerEvent } from "@boss-man/shared";
+import { INSTRUCTION_MISMATCH, workspaceGoneError, type RunnerEvent } from "@boss-man/shared";
 import { SessionManager } from "../src/session-manager.js";
 import { Workspaces } from "../src/workspace.js";
 
 const fake = path.join(path.dirname(fileURLToPath(import.meta.url)), "fake-turn-acp.mjs");
+// This fixture sends no instructionBundle, like an older server. Even a README-only checkout starts held.
+const firstPrompt = `Work.\n\n${INSTRUCTION_MISMATCH} Do not read or follow them in this run.`;
 
 function gitRepo() {
   const repo = mkdtempSync(path.join(tmpdir(), "bm-remote-"));
@@ -122,7 +124,7 @@ describe("a release waits for the runs that use the ticket's copy (BOS-4305)", (
     run.endTurn();
     await run.ended();
     expect(run.end()!.error).toBeNull();
-    expect(run.prompts()).toEqual(["Work.", "Carry on."]);
+    expect(run.prompts()).toEqual([firstPrompt, "Carry on."]);
     await waitFor(() => !existsSync(r.workspaces.ticketDir(ticket)));
     expect(r.manager.releasesHeldBack()).toEqual([]);
     const ref = execFileSync("git", ["rev-parse", "--verify", `refs/heads/bossman/${ticket}`], { cwd: r.workspaces.repoDir(r.projectId) }).toString().trim();
@@ -229,7 +231,7 @@ describe("a working copy that disappears mid-run (BOS-4305)", () => {
     c.run.say("Carry on.");
     expect(c.run.end()!.error).toBe(workspaceGoneError(c.ticket));
     expect(c.run.end()!.error).toMatch(/working copy disappeared while it was running .* a fresh run can rebuild the copy/);
-    expect(c.run.prompts()).toEqual(["Work."]);
+    expect(c.run.prompts()).toEqual([firstPrompt]);
   }, 90_000);
 
   it("ends the run the same way when its turn ends", async () => {

@@ -43,7 +43,7 @@ async function setup() {
         built.runners.resolveReply(c.path === "docs/04-research.md" ? { requestId: c.requestId, ok: true, data: { text: "# Findings\n25 products.", truncated: false, from: "branch" } } : { requestId: c.requestId, ok: false, error: `There's no ${c.path} on that ticket's branch.` }),
       );
     return true;
-  });
+  }, ["instruction-checkout"]);
   let seq = 0;
   const emit = (event: RunnerEvent) => built.runners.ingest(runnerRow!, { seq: ++seq, at: new Date().toISOString(), event });
   const starts = () => sent.filter((c): c is Extract<RunnerCommand, { type: "run.start" }> => c.type === "run.start");

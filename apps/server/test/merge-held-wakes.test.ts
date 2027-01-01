@@ -55,7 +55,7 @@ async function setup() {
     if (c.type === "workspace.merge") reply(state.merge);
     if (c.type === "workspace.migrations") reply({ needed: false, reason: "Nothing taken." });
     return true;
-  }, ["carried-check"]);
+  }, ["carried-check", "instruction-checkout"]);
   let seq = 0;
   const emit = (event: RunnerEvent) => built.runners.ingest(runner!, { seq: ++seq, at: new Date().toISOString(), event });
   const mcp = async (agentId: string) => {

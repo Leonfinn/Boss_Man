@@ -293,7 +293,7 @@ function buildServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, 
   registerRunTools(server, db, services, scope, hooks, undefined, withServerStatus);
   registerRoadmap(server, db, services.work, services.planning, services.decisions, scope);
   registerTicketMoves(server, db, { review: services.review, work: services.work, feedback: services.feedback, skillProposals: services.skillProposals, hostFacts: services.hostFacts, checkRequests: services.checkRequests }, scope, hooks, false);
-  registerSharedTools(server, db, { notes: services.notes, wiki: services.wiki, skills: services.skills, skillProposals: services.skillProposals, review: services.review, agents: services.agents, launcher: services.launcher }, scope, hooks.wake);
+  registerSharedTools(server, db, { notes: services.notes, wiki: services.wiki, skills: services.skills, skillProposals: services.skillProposals, review: services.review, agents: services.agents, work: services.work, launcher: services.launcher }, scope, hooks.wake);
   registerViewImage(server, services.images, scope);
   registerNotes(server, db, scope, false, { ticketChat: services.ticketChat });
   registerRequestNote(server, db, scope, hooks);
@@ -1527,7 +1527,7 @@ function registerViewImage(server: McpServer, images: Services["images"], scope:
   );
 }
 
-function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, skillProposals, review, agents: team, launcher }: Pick<Services, "notes" | "wiki" | "skills" | "skillProposals" | "review" | "agents" | "launcher">, scope: Scope, wake?: McpHooks["wake"]) {
+function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, skillProposals, review, agents: team, work, launcher }: Pick<Services, "notes" | "wiki" | "skills" | "skillProposals" | "review" | "agents" | "work" | "launcher">, scope: Scope, wake?: McpHooks["wake"]) {
   server.registerTool(
     "network_guard_addresses",
     { description: "See the hosts and ports listed in the network guard settings for your company, including server-wide entries, company extras and automatic entries such as tool servers and Git hosts.", inputSchema: {} },
@@ -1788,7 +1788,7 @@ function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, s
   );
 
   // The agent admin tools (skills through set_agent_picture) live in mcp-agent-admin.ts (BOS-298 step 15).
-  registerAgentAdminTools(server, db, { notes, skills, skillProposals, agents: team }, scope);
+  registerAgentAdminTools(server, db, { notes, skills, skillProposals, agents: team, work }, scope);
 
   server.registerTool(
     "wiki",
@@ -1978,7 +1978,7 @@ function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHoo
   if (withRunTools) registerRunTools(server, db, services, scope, hooks, CHAT_SKIP);
   registerListMyWork(server, db, scope);
   registerRequestNote(server, db, scope, hooks);
-  registerSharedTools(server, db, { notes, wiki, skills, skillProposals, review, agents: team, launcher: services.launcher }, scope, hooks.wake);
+  registerSharedTools(server, db, { notes, wiki, skills, skillProposals, review, agents: team, work, launcher: services.launcher }, scope, hooks.wake);
   registerViewImage(server, images, scope);
   registerOwnerAnswers(server, db, scope, services.ownerAnswerEmbedder);
   registerAgentSetup(server, db, scope);

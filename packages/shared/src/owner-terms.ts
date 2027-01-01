@@ -327,7 +327,17 @@ export const OWNER_TERMS: readonly OwnerTerm[] = [
     meaning: "A run Boss Man starts by itself, such as a scheduled re-check or a nudge, that only reads what is going on and posts a reply or chat answer. A run that nudges, moves a ticket, raises a card, requests a check, writes the wiki or commits counts as real work, not look-only.",
     pattern: /\blook-only wake/i,
   },
+  {
+    // BOS-3670: a connected project's own files, shown to the owner on the Projects page.
+    id: "agent-instruction-files",
+    term: "Agent instruction files",
+    meaning: "Files in a project's own repository that tell every agent working there what to do: CLAUDE.md, AGENTS.md, agent settings and skills folders.",
+    pattern: /\bagent instruction files\b/i,
+  },
 ];
+
+/** BOS-3670: the meaning of "agent instruction files", for the screens that show the words. */
+export const INSTRUCTION_FILES_EXPLAINED = OWNER_TERMS.find((t) => t.id === "agent-instruction-files")!.meaning;
 
 /**
  * BOS-3742: the meaning of each Review lane's heading (and a ticket's stage tag), for the screens that show the words.

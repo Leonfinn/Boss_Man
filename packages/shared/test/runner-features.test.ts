@@ -13,6 +13,7 @@ import { RUNNER_FEATURES } from "../src/protocol.js";
 // BOS-4700 adds "verify-commit" (29): the runner runs workspace.verify in a fresh clone of its commit.
 // BOS-5077 adds "claude-pack-watch" (30): the runner notices Claude Code becoming ready and clears the hold.
 // BOS-4661 adds "diff-path" (31): workspace.diff can return one file's diff.
+// BOS-3670 adds "instruction-files" (32): the runner lists and holds a project's own agent instruction files.
 const KNOWN_FEATURES = [
   "review-copy",
   "addons",
@@ -36,6 +37,8 @@ const KNOWN_FEATURES = [
   "branch-head",
   "branch-state",
   "migration-adopt",
+  "instruction-files",
+  "instruction-checkout",
   "diff-path",
   "antigravity",
   "trial-merge",
@@ -48,7 +51,7 @@ const KNOWN_FEATURES = [
 ] as const;
 
 describe("RUNNER_FEATURES", () => {
-  it("lists exactly the 31 capability names the server and runner agree on", () => {
+  it("lists exactly the capability names the server and runner agree on", () => {
     expect(RUNNER_FEATURES).toEqual([...KNOWN_FEATURES]);
   });
 
