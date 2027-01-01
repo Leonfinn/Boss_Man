@@ -15,12 +15,12 @@ describe("built-in rules", () => {
 
   it("tells agents what No route to host means on a guarded runner and how to ask for an address (BOS-4438)", () => {
     expect(text).toContain(NO_ROUTE_TO_HOST);
-    // An address that is open can answer the same way when the machine is off or gone, so the rule must not blame the guard alone.
-    expect(text).toMatch(/the guard refused it or, if it is open, the machine is down/);
+    // A listed address can still be unreachable, so the rule must not blame the guard alone.
+    expect(text).toMatch(/An allowed host can also be unreachable/);
     expect(text).toContain(ASK_FOR_ADDRESS);
     expect(text).toMatch(/decision card/);
-    expect(text).toMatch(/ssh opens what it reaches/);
-    expect(text).toMatch(/port and what a connection to it allows/);
+    expect(text).toMatch(/If it’s SSH, include what you could reach through that machine/);
+    expect(text).toMatch(/the host, the port and what the connection would let you reach/);
   });
 
   it("forbids writing a token, key or password anywhere", () => {
@@ -56,8 +56,8 @@ describe("built-in rules", () => {
   });
 
   it("stays short and generic: no company, host or path names", () => {
-    // 1800 covers the 6 rules after BOS-5036's scratch clarification and BOS-4438's guard-refusal line.
-    expect(text.length).toBeLessThan(1800);
+    // 1900 covers the six rules and the fuller network-guard guidance without letting the prompt grow freely.
+    expect(text.length).toBeLessThan(1900);
     expect(text).not.toMatch(/\/home\/|\/tmp\/|github\.com|192\.168/);
   });
 });

@@ -518,6 +518,16 @@ export function launcherService(
   return {
     enabled: !!opts,
 
+    /** Agent-readable addresses, built from the same body sent to the launcher for this company. */
+    async guardAddresses(companyId: string): Promise<{ allow: string[]; private: string[]; automatic: string[]; extras: string[] }> {
+      const body = await allowBody(companyId);
+      const sent = new Set(body.allow);
+      const base = await baseEntries(companyId);
+      const automatic = [...new Set([...base.tools, ...base.rest].flatMap((e) => e.addr && sent.has(e.addr) ? [e.addr] : []))];
+      const rows = await db.select({ address: companyNetworkExtras.address }).from(companyNetworkExtras).where(eq(companyNetworkExtras.companyId, companyId));
+      return { ...body, automatic, extras: [...new Set(rows.map((r) => r.address).filter((a) => sent.has(a)))] };
+    },
+
     /** Whether runners keep a core back for the server, database and proxy, and which threads. Null when the launcher is off or can't be reached. */
     async cpuReserve(): Promise<unknown> {
       if (!opts) return null;

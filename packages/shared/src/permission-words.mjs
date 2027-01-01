@@ -64,11 +64,11 @@ export const FENCE_OFF_ISOLATION = "Agent runs are not isolated from each other:
  * or no guard), a machine that is off or gone. Short, because every run reads it (built-in-rules.test.ts limits the length).
  */
 export const NO_ROUTE_TO_HOST =
-  "No route to host on a private address means the guard refused it or, if it is open, the machine is down.";
+  "When the network guard is on, it immediately refuses private connections outside its allowed addresses. A refusal can appear as ‘No route to host’. An allowed host can also be unreachable.";
 
 /** How an agent asks for an address: name the port and what a connection to it allows. */
 export const ASK_FOR_ADDRESS =
-  "Ask on a decision card, naming the port and what a connection to it allows (ssh opens what it reaches).";
+  "To request access, raise a decision card with the host, the port and what the connection would let you reach. If it’s SSH, include what you could reach through that machine.";
 
 /** The one line added to the built-in rules every agent reads. */
 export const GUARD_REFUSAL_RULE = `- ${NO_ROUTE_TO_HOST} ${ASK_FOR_ADDRESS}`;
