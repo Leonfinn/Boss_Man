@@ -1530,7 +1530,16 @@ export async function buildApp(opts: AppOptions) {
     cancelRun: (runId, reason) => runsSvc.cancel(runId, undefined, reason),
     // BOS-1647: a push that landed but was never recorded is recorded, wherever the ticket sits now.
     // BOS-5053: the sweep first asks the read-only landed lookup; a runner that can't answer falls back to the full diff.
-    recordLanded: (ticketId, landed) => review.recordLanded(ticketId, null, landed ? { head: landed.head, files: [], mergedInto: landed.mergedInto } : undefined).then((r) => !!r),
+    // The lookup answer counts only with its affirmative clean evidence (`clean: true`), never as an invented empty diff.
+    recordLanded: (ticketId, landed, timeoutMs) =>
+      review
+        .recordLanded(
+          ticketId,
+          null,
+          landed ? { head: landed.head, files: [], mergedInto: landed.mergedInto, landedLookup: true, clean: landed.clean === true } : undefined,
+          timeoutMs,
+        )
+        .then((r) => !!r),
     landedCheck: (ticketId, timeoutMs) => review.landedCheck(ticketId, timeoutMs),
     // An approved merge cut off (e.g. by a deploy's hand-over) is tried once more, in the background.
     retryLand: (ticketId) => review.startLanding(ticketId, "Boss Man (trying an interrupted merge again)"),

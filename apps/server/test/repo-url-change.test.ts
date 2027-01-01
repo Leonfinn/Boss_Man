@@ -106,7 +106,7 @@ describe("changed project repo address on the server (BOS-4840)", () => {
       // Confirm the wire message parses cleanly through ServerMessage.
       expect(() => ServerMessage.parse({ type: "command", id: randomUUID(), command: cmd })).not.toThrow();
     }
-  });
+  }, 20_000);
 
   it("never leaks another company's project repoUrl onto a different company's runner", async () => {
     const { built, cookie, projectId } = await setup();

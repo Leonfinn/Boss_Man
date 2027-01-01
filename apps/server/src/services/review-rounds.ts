@@ -10,7 +10,7 @@ import { formatReviewComments, outsideDiffNote, outsideDiffRefusal, REVIEW_KINDS
 import { activity, agents, companies, decisions, reviewDiffPins, reviewRequests, runners, ticketDependencies, ticketMessages, tickets } from "../db/schema.js";
 import { openHoldingCard } from "./ticket-links.js";
 import { serverIsGoLive } from "./go-live-wait.js";
-import { RUNNER_LANDED_REQUEST_TIMEOUT_MS, RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS, RunnerGone } from "./runners.js";
+import { RUNNER_LANDED_REQUEST_TIMEOUT_MS, RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS, RunnerGone, RunnerTimeout } from "./runners.js";
 import { effectivePolicy, otherReviewers } from "./review-policy.js";
 import { activeRows, decide, dropAnsweredReviewWakes, evaluate, hasInconsistentApprovedHeads, latestRows, recordReviewWait, reviveSkipped, setReviewOrder, skipPending, wakeReviewers, type ReviewRow } from "./review-kinds.js";
 import { dropQueuedUnblockedWakes } from "./review-change-requests.js";
@@ -63,13 +63,14 @@ export async function saveDiffPin(this: ReviewSelf, ctx: ReviewCtx, ticketId: st
     .onConflictDoUpdate({ target: [reviewDiffPins.ticketId, reviewDiffPins.reviewerAgentId], set: values });
 }
 
-/** The ticket's changes against its base, from the runner that holds its worktree. A review diff is measured from the merge-base with the project's current default branch (BOS-694); a last-turn diff is that turn only. BOS-4656: a later page passes the base and head page 1 used so it cannot come from another diff. */
-export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string, range: "base" | "last_turn" = "base", pin?: Pick<DiffPin, "baseCommit" | "head">): Promise<WorkspaceDiff> {
+/** The ticket's changes against its base, from the runner that holds its worktree. A review diff is measured from the merge-base with the project's current default branch (BOS-694); a last-turn diff is that turn only. BOS-4656: a later page passes the base and head page 1 used so it cannot come from another diff. BOS-5053: `timeoutMs` caps the request to the sweep's remaining budget. */
+export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, companyId?: string, range: "base" | "last_turn" = "base", pin?: Pick<DiffPin, "baseCommit" | "head">, timeoutMs?: number): Promise<WorkspaceDiff> {
   const { db, deps, ticketWithRepo } = ctx;
   const { t, repoUrl, defaultBranch } = await ticketWithRepo(ticketId, companyId);
   if (!repoUrl) throw new ReviewError(422, "That ticket's project has no git repo, so there's no diff to review.");
   const [runner] = await db.select({ id: runners.id }).from(runners).where(eq(runners.companyId, t.companyId));
   if (!runner) throw new ReviewError(409, "The company has no runner.");
+  const cap = Math.max(1, Math.min(timeoutMs ?? RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS, RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS));
   try {
     return await deps.runners.request<WorkspaceDiff>(
       runner.id,
@@ -80,10 +81,11 @@ export async function diff(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, c
         ticketId,
         ...(range === "last_turn" ? { range } : { baseRef: defaultBranch, ...(pin ? { pinnedBase: pin.baseCommit, pinnedHead: pin.head } : {}) }),
       }),
-      RUNNER_WORKSPACE_REQUEST_TIMEOUT_MS,
+      cap,
     );
   } catch (err) {
-    throw new ReviewError(409, (err as Error).message);
+    // BOS-5053: a silent or offline runner is retryable, so a sweep fallback leaves the ticket eligible rather than caching it.
+    throw new ReviewError(409, (err as Error).message, err instanceof RunnerTimeout || err instanceof RunnerGone);
   }
 }
 

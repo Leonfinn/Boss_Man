@@ -890,15 +890,20 @@ export type WorkspaceBranchState = {
 /**
  * BOS-5053: a ticket's branch head checked against the fetched default branch without reopening, syncing or diffing its
  * copy (workspace.landed). `inDefaultBranch` is true only when the head is an ancestor of the fetched tip; `mergedInto`
- * then names the commit that brought it in, with the files for a merge commit (as WorkspaceDiff.mergedInto). `staleBase`
- * is set when the fetch or comparison couldn't be done, so a failure is never read as "not landed". `staleScope` says
- * whether the failure is project-wide (fetch or base ref: skip the project's remaining tickets this pass) or local to this
- * ticket (missing branch/copy or comparison failure: skip only this ticket).
+ * then names the commit that brought it in, with the files for a merge commit (as WorkspaceDiff.mergedInto). On a
+ * positive ancestry answer, `clean` is true only with affirmative evidence that the branch has moved past its recorded
+ * start, its live copy has no uncommitted work (read-only) and a released copy has no saved patch; otherwise `clean` is
+ * false with `outstanding` saying why. `staleBase` is set when the fetch, comparison or recorded start couldn't be read,
+ * so a failure is never read as "not landed". `staleScope` says whether the failure is project-wide (fetch or base ref:
+ * skip the project's remaining tickets this pass) or local to this ticket (missing branch/copy, comparison or recorded
+ * start failure: skip only this ticket).
  */
 export type WorkspaceLanded = {
   head: string;
   inDefaultBranch: boolean;
   mergedInto?: { commit: string; files?: string[] };
+  clean?: boolean;
+  outstanding?: string;
   staleBase?: string;
   staleScope?: "project" | "ticket";
 };

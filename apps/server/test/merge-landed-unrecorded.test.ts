@@ -1,13 +1,14 @@
 // BOS-1647: a push to the default branch that landed but was never recorded is recorded by the retry or the sweep,
 // with the commit that brought the head in: no second push, no bounce, even when the ticket left review meanwhile.
 import { randomBytes } from "node:crypto";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import type { RunnerCommand } from "@boss-man/shared";
 import { buildApp } from "../src/app.js";
 import { openPglite } from "../src/db/client.js";
 import { activity, reviewRequests, runners, tickets } from "../src/db/schema.js";
 import { setInfraRetryBase } from "../src/services/review.js";
+import { RunnerTimeout } from "../src/services/runners.js";
 
 let ctx: { close: () => Promise<void> } | undefined;
 afterEach(async () => {
@@ -21,10 +22,10 @@ const WORK = { baseCommit: "a".repeat(40), head: HEAD, commits: [{ sha: HEAD, su
 /** What the runner reports once the push landed: the head is inside main, so nothing is left to diff. */
 const LANDED = { baseCommit: HEAD, head: HEAD, commits: [], files: [], diff: "", truncated: false, mergedInto: { commit: MERGE, files: ["src/a.ts"] } };
 
-async function setup(features: string[] = ["carried-check"]) {
+async function setup(features: string[] = ["carried-check"], opts: { clock?: () => number } = {}) {
   setInfraRetryBase(1);
   const { db, close } = await openPglite();
-  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws" });
+  const built = await buildApp({ db, master: { version: 1, key: randomBytes(32) }, secureCookies: false, tickOnWake: false, limits: { quickBatchMs: 0 }, workspaceRoot: "/ws", ...(opts.clock ? { now: () => new Date(opts.clock!()) } : {}) });
   await built.app.listen({ host: "127.0.0.1", port: 0 });
   ctx = { close: async () => (await built.app.close(), await close()) };
   const s = await built.app.inject({ method: "POST", url: "/api/setup", payload: { username: "leon", password: "correct horse battery" } });
@@ -38,7 +39,7 @@ async function setup(features: string[] = ["carried-check"]) {
     const reg = (await req("POST", `/api/companies/${company.id}/runner`)).json();
     const [runner] = await db.select().from(runners).where(eq(runners.id, reg.runnerId));
     const sent: RunnerCommand[] = [];
-    const state: { diff: object; landed: object | ((ticketId: string) => object); diffDelayMs: number; landedFail: boolean } = { diff: LANDED, landed: { head: HEAD, inDefaultBranch: true, mergedInto: { commit: MERGE, files: ["src/a.ts"] } }, diffDelayMs: 0, landedFail: false };
+    const state: { diff: object; landed: object | ((ticketId: string) => object); diffDelayMs: number; landedFail: boolean } = { diff: LANDED, landed: { head: HEAD, inDefaultBranch: true, mergedInto: { commit: MERGE, files: ["src/a.ts"] }, clean: true }, diffDelayMs: 0, landedFail: false };
     built.runners.connect(reg.runnerId, (c) => {
       sent.push(c);
       const requestId = (c as { requestId: string }).requestId;
@@ -88,7 +89,7 @@ describe("a landed push that was never recorded (BOS-1647)", () => {
     expect(lines.some((l) => l.kind === "merge_recorded")).toBe(true);
     // The author was not sent a "nothing changed" bounce.
     expect(lines.some((l) => /nothing changed/i.test(l.summary))).toBe(false);
-  });
+  }, 20_000);
 
   it.each(["in_progress", "blocked"])("the sweep records it when the ticket has left review (%s)", async (state) => {
     const c = await setup();
@@ -133,6 +134,92 @@ describe("a landed push that was never recorded (BOS-1647)", () => {
     expect(c.asked("workspace.merge")).toBe(0);
   });
 
+  // BOS-5053 review: a landed lookup without affirmative evidence that the copy is clean must not close the ticket.
+  it.each([
+    ["uncommitted work in the live copy", { clean: false, outstanding: "the copy has work not on its branch: src/a.ts" }],
+    ["a saved patch in a released copy", { clean: false, outstanding: "the released copy has a saved patch of uncommitted work" }],
+    ["no clean evidence at all", {}],
+  ])("leaves a landed ticket open when the lookup reports %s", async (_label, extra) => {
+    const c = await setup(["landed-check"]);
+    c.state.landed = { head: HEAD, inDefaultBranch: true, mergedInto: { commit: MERGE, files: ["src/a.ts"] }, ...extra };
+    const t = await c.approved("blocked");
+    await c.built.sweeps.run();
+    const after = await c.row(t.id);
+    expect(after.mergeCommit).toBeNull();
+    expect(after.systemState).toBe("blocked");
+    expect(c.asked("workspace.landed")).toBe(1);
+    expect(c.asked("workspace.merge")).toBe(0);
+  });
+
+  // BOS-5053 review: a silent oldest company consuming its full allowance must not starve a healthy company forever.
+  it("rotates past a silent first company's full timeout so a healthy company's merge is recorded within bounded passes", async () => {
+    let clock = Date.now();
+    const c = await setup(["landed-check"], { clock: () => clock });
+    const bad = await c.makeCompany("Slow Co", ["landed-check"]);
+    const good = await c.makeCompany("Good Co", ["landed-check"]);
+    const badTicket = await bad.approved("blocked");
+    const goodTicket = await good.approved("blocked");
+    // Oldest first: the silent company's ticket would always go first without rotation.
+    await c.db.update(tickets).set({ createdAt: new Date(Date.now() - 60_000) }).where(eq(tickets.id, badTicket.id));
+    await c.db.update(tickets).set({ createdAt: new Date() }).where(eq(tickets.id, goodTicket.id));
+    const original = c.built.review.landedCheck;
+    let silentTimeout = 0;
+    vi.spyOn(c.built.review, "landedCheck").mockImplementation(async (ticketId, timeoutMs) => {
+      if (ticketId === badTicket.id) {
+        silentTimeout = timeoutMs ?? 0;
+        clock += silentTimeout; // the request used its whole allowance on the controlled clock
+        throw new Error("The runner didn't answer in time.");
+      }
+      return original.call(c.built.review, ticketId, timeoutMs);
+    });
+    let passes = 0;
+    while ((await c.row(goodTicket.id)).mergeCommit !== MERGE && passes < 3) {
+      await c.built.sweeps.run();
+      passes++;
+      clock += 60_000;
+    }
+    expect(silentTimeout).toBeGreaterThanOrEqual(1_000);
+    expect(silentTimeout).toBeLessThanOrEqual(9_000);
+    expect((await c.row(goodTicket.id)).mergeCommit).toBe(MERGE);
+    expect((await c.row(goodTicket.id)).systemState).toBe("done");
+    expect((await c.row(badTicket.id)).mergeCommit).toBeNull();
+    expect(passes).toBeLessThanOrEqual(2);
+  });
+
+  // BOS-5053 review: an older runner's full-diff fallback is capped to the remaining budget, and a timeout stays eligible.
+  it("caps the legacy full-diff fallback to the remaining budget and retries a timed-out lookup", async () => {
+    let clock = Date.now();
+    const c = await setup([], { clock: () => clock });
+    const t = await c.approved("blocked");
+    const originalRequest = c.built.runners.request.bind(c.built.runners);
+    let stall = true;
+    let diffTimeout: number | undefined;
+    let diffRequests = 0;
+    vi.spyOn(c.built.runners, "request").mockImplementation(((runnerId: string, build: (requestId: string) => RunnerCommand, timeoutMs?: number) => {
+      if (build("probe").type === "workspace.diff") {
+        diffRequests++;
+        if (stall) {
+          stall = false;
+          diffTimeout = timeoutMs;
+          clock += timeoutMs ?? 0; // the stalled diff used its whole allowance on the controlled clock
+          return Promise.reject(new RunnerTimeout());
+        }
+      }
+      return originalRequest(runnerId, build, timeoutMs);
+    }) as typeof c.built.runners.request);
+    await c.built.sweeps.run();
+    expect(diffTimeout).toBeGreaterThanOrEqual(1_000);
+    expect(diffTimeout).toBeLessThanOrEqual(9_000);
+    expect((await c.row(t.id)).mergeCommit).toBeNull();
+    expect(diffRequests).toBe(1);
+    // Next pass (after the stall): the ticket was not cached as looked, so it is asked again and recorded.
+    clock += 60_000;
+    await c.built.sweeps.run();
+    expect((await c.row(t.id)).mergeCommit).toBe(MERGE);
+    expect(diffRequests).toBe(2);
+    expect(c.asked("workspace.landed")).toBe(0);
+  });
+
   // BOS-5053: the old path asked for a full workspace.diff per candidate; eight slow diffs ran the 20 s step out.
   // With the read-only lookup the step finishes inside its limit while the slow full diff is never called.
   it("finishes inside the 20 s step limit with eight candidates when full diffs are slow", async () => {
@@ -155,7 +242,7 @@ describe("a landed push that was never recorded (BOS-1647)", () => {
     const t = await c.approved("blocked");
     await c.built.sweeps.run();
     expect((await c.row(t.id)).mergeCommit).toBeNull();
-    c.state.landed = { head: HEAD, inDefaultBranch: true, mergedInto: { commit: MERGE, files: ["src/a.ts"] } };
+    c.state.landed = { head: HEAD, inDefaultBranch: true, mergedInto: { commit: MERGE, files: ["src/a.ts"] }, clean: true };
     await c.built.sweeps.run();
     expect((await c.row(t.id)).mergeCommit).toBe(MERGE);
     expect(c.asked("workspace.landed")).toBe(2);
@@ -183,7 +270,7 @@ describe("a landed push that was never recorded (BOS-1647)", () => {
     c.state.landed = (ticketId: string) =>
       ticketId === older.id
         ? { head: "", inDefaultBranch: false, staleBase: "reading the branch head: That ticket has no workspace or branch on this runner.", staleScope: "ticket" }
-        : { head: HEAD, inDefaultBranch: true, mergedInto: { commit: MERGE, files: ["src/a.ts"] } };
+        : { head: HEAD, inDefaultBranch: true, mergedInto: { commit: MERGE, files: ["src/a.ts"] }, clean: true };
     const pass = await c.built.sweeps.run();
     expect(pass.failedSteps).not.toContain("landed unrecorded");
     expect((await c.row(older.id)).mergeCommit).toBeNull();

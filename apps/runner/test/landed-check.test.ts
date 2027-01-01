@@ -43,8 +43,20 @@ function origin() {
   return bare;
 }
 
+/** Merges the ticket copy's branch into origin/main with a merge commit and returns that commit. */
+function mergeIntoMain(bare: string, copy: string): string {
+  const seed = tmp("bm-merge-");
+  git(seed, "clone", "-q", bare, ".");
+  const head = git(copy, "rev-parse", "HEAD");
+  git(seed, "fetch", "-q", copy, "HEAD");
+  git(seed, "merge", "--no-ff", "--no-edit", "-m", "Merge ticket", head);
+  const mergeCommit = git(seed, "rev-parse", "HEAD");
+  git(seed, "push", "-q", "origin", "HEAD:main");
+  return mergeCommit;
+}
+
 describe("workspace.landed (BOS-5053)", () => {
-  it("reports the merge commit and its files for a released copy without rebuilding it or touching its patch", async () => {
+  it("reports the merge commit and its files for a clean released copy without rebuilding it", async () => {
     const bare = origin();
     const ws = new Workspaces(tmp("bm-ws-root-"));
     const spec = { projectId: project, ticketId: A, repoUrl: bare, baseRef: "main" };
@@ -53,17 +65,10 @@ describe("workspace.landed (BOS-5053)", () => {
     git(info.path, "add", ".");
     git(info.path, "commit", "-qm", "work");
     const committed = git(info.path, "rev-parse", "HEAD");
-    const seed = tmp("bm-merge-");
-    git(seed, "clone", "-q", bare, ".");
-    git(seed, "fetch", "-q", info.path, "HEAD");
-    git(seed, "merge", "--no-ff", "--no-edit", "-m", "Merge ticket", committed);
-    const mergeCommit = git(seed, "rev-parse", "HEAD");
-    // Uncommitted work so release saves a patch beside the released copy.
-    writeFileSync(path.join(info.path, "b.txt"), "2\nmore\n");
-    expect(await ws.release({ projectId: project, ticketId: A })).toEqual({ savedPatch: true });
+    const mergeCommit = mergeIntoMain(bare, info.path);
+    expect(await ws.release({ projectId: project, ticketId: A })).toEqual({ savedPatch: false });
     expect(existsSync(info.path)).toBe(false);
-    const patch = ws.savedPatch(A);
-    git(seed, "push", "-q", "origin", "HEAD:main");
+    expect(ws.savedPatch(A)).toBeNull();
     // The push happened after the set-up fetch, so the next lookup must fetch main again.
     clearFetchCache(ws);
 
@@ -71,10 +76,111 @@ describe("workspace.landed (BOS-5053)", () => {
       head: committed,
       inDefaultBranch: true,
       mergedInto: { commit: mergeCommit, files: ["b.txt"] },
+      clean: true,
     });
-    // Read-only: the released copy stays released and its patch file stays where it was.
+    // Read-only: the released copy stays released.
+    expect(existsSync(info.path)).toBe(false);
+  });
+
+  // BOS-5053 review: a released copy with a saved patch still holds unfinished work, so recording is deferred.
+  it("does not report clean when a released copy has a saved patch, and leaves the patch alone", async () => {
+    const bare = origin();
+    const ws = new Workspaces(tmp("bm-ws-root-"));
+    const spec = { projectId: project, ticketId: A, repoUrl: bare, baseRef: "main" };
+    const info = await ws.ensure(spec);
+    writeFileSync(path.join(info.path, "b.txt"), "2\n");
+    git(info.path, "add", ".");
+    git(info.path, "commit", "-qm", "work");
+    const committed = git(info.path, "rev-parse", "HEAD");
+    const mergeCommit = mergeIntoMain(bare, info.path);
+    // Uncommitted work so release saves a patch beside the released copy.
+    writeFileSync(path.join(info.path, "b.txt"), "2\nmore\n");
+    expect(await ws.release({ projectId: project, ticketId: A })).toEqual({ savedPatch: true });
+    const patch = ws.savedPatch(A);
+    expect(patch).not.toBeNull();
+    clearFetchCache(ws);
+
+    const out = await ws.landed({ projectId: project, ticketId: A }, "main");
+    expect(out.head).toBe(committed);
+    expect(out.inDefaultBranch).toBe(true);
+    expect(out.mergedInto).toEqual({ commit: mergeCommit, files: ["b.txt"] });
+    expect(out.clean).toBe(false);
+    expect(out.outstanding).toMatch(/saved patch/);
     expect(existsSync(info.path)).toBe(false);
     expect(ws.savedPatch(A)).toBe(patch);
+  });
+
+  // BOS-5053 review: uncommitted edits in a live copy are unfinished work, so recording is deferred.
+  it("does not report clean when the live copy has uncommitted work", async () => {
+    const bare = origin();
+    const ws = new Workspaces(tmp("bm-ws-root-"));
+    const spec = { projectId: project, ticketId: A, repoUrl: bare, baseRef: "main" };
+    const info = await ws.ensure(spec);
+    writeFileSync(path.join(info.path, "b.txt"), "2\n");
+    git(info.path, "add", ".");
+    git(info.path, "commit", "-qm", "work");
+    const committed = git(info.path, "rev-parse", "HEAD");
+    const mergeCommit = mergeIntoMain(bare, info.path);
+    writeFileSync(path.join(info.path, "b.txt"), "2\nmore\n");
+    clearFetchCache(ws);
+
+    const out = await ws.landed({ projectId: project, ticketId: A }, "main");
+    expect(out.head).toBe(committed);
+    expect(out.inDefaultBranch).toBe(true);
+    expect(out.mergedInto).toEqual({ commit: mergeCommit, files: ["b.txt"] });
+    expect(out.clean).toBe(false);
+    expect(out.outstanding).toMatch(/uncommitted|work not on its branch/);
+    // Read-only: the edit is still there.
+    expect(git(info.path, "status", "--porcelain")).toContain("b.txt");
+  });
+
+  // BOS-5053 review: a branch still at its recorded start is not this ticket's merge, even after main advances.
+  it("does not report clean for an untouched branch at the tip and after main advances", async () => {
+    const bare = origin();
+    const root = tmp("bm-ws-root-");
+    const ws = new Workspaces(root);
+    const spec = { projectId: project, ticketId: A, repoUrl: bare, baseRef: "main" };
+    const info = await ws.ensure(spec);
+    const head = git(info.path, "rev-parse", "HEAD");
+
+    const atTip = await ws.landed({ projectId: project, ticketId: A }, "main");
+    expect(atTip.head).toBe(head);
+    expect(atTip.inDefaultBranch).toBe(true);
+    expect(atTip.clean).toBe(false);
+    expect(atTip.outstanding).toMatch(/starting commit/);
+
+    // Advance main with unrelated work, then look again with a fresh runner instance (no cached fetch).
+    const advance = tmp("bm-advance-");
+    git(advance, "clone", "-q", bare, ".");
+    writeFileSync(path.join(advance, "other.txt"), "other\n");
+    git(advance, "add", ".");
+    git(advance, "commit", "-qm", "unrelated main work");
+    git(advance, "push", "-q", "origin", "HEAD:main");
+    const ws2 = new Workspaces(root);
+    const after = await ws2.landed({ projectId: project, ticketId: A }, "main");
+    expect(after.head).toBe(head);
+    expect(after.inDefaultBranch).toBe(true);
+    expect(after.clean).toBe(false);
+    expect(after.outstanding).toMatch(/starting commit/);
+  });
+
+  // BOS-5053 review: an unreadable recorded start defers rather than recording unrelated main history.
+  it("defers with a ticket-local stale base when the recorded start cannot be read", async () => {
+    const bare = origin();
+    const ws = new Workspaces(tmp("bm-ws-root-"));
+    const spec = { projectId: project, ticketId: A, repoUrl: bare, baseRef: "main" };
+    const info = await ws.ensure(spec);
+    writeFileSync(path.join(info.path, "b.txt"), "2\n");
+    git(info.path, "add", ".");
+    git(info.path, "commit", "-qm", "work");
+    mergeIntoMain(bare, info.path);
+    git(ws.repoDir(project), "config", "--unset", `bossman.ticket-${A}.base`);
+    clearFetchCache(ws);
+
+    const out = await ws.landed({ projectId: project, ticketId: A }, "main");
+    expect(out.inDefaultBranch).toBe(false);
+    expect(out.staleBase).toMatch(/recorded start/);
+    expect(out.staleScope).toBe("ticket");
   });
 
   it("reports a fast-forward as the head itself, and an unlanded branch as not in the default branch", async () => {
@@ -97,6 +203,7 @@ describe("workspace.landed (BOS-5053)", () => {
       head: committed,
       inDefaultBranch: true,
       mergedInto: { commit: committed },
+      clean: true,
     });
   });
 

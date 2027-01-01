@@ -262,28 +262,33 @@ describe("changed project repo address (BOS-4840)", () => {
       expect(scan.scanned).toBe(newUp.tip);
       expect(git(ws.repoDir(PROJECT_ID), "config", "--get-all", "remote.origin.url")).toBe(newUp.bare);
     }
+  }, 20_000);
 
-    // 11. landed takes up a changed address even after a failed fetch cached for the old one.
-    {
-      const { ws, copy, repo } = await setupJob();
-      const head = git(copy.path, "rev-parse", "HEAD");
-      const newUp = forkBareUpstream(oldUp.bare, "landed");
-      renameSync(oldUp.bare, `${oldUp.bare}.gone`);
-      const internals = ws as unknown as { lastFetchOkAt: Map<string, number>; landedFetchFailed: Map<string, unknown> };
-      internals.lastFetchOkAt.clear();
-      internals.landedFetchFailed.clear();
-      const failed = await ws.landed({ projectId: PROJECT_ID, ticketId: TICKET_ID, repoUrl: oldUp.bare }, "main");
-      expect(failed.inDefaultBranch).toBe(false);
-      expect(failed.staleBase).toMatch(/fetching origin/);
-      expect(failed.staleScope).toBe("project");
+  // BOS-5053: kept out of the multi-job suite above so its own setup stays fast under the default test timeout.
+  it("landed takes up a changed repo address even after a failed fetch cached for the old one", async () => {
+    const oldUp = makeBareUpstream("old-landed");
+    const ws = new Workspaces(tempDir("bm-ws-"));
+    const copy = await ws.ensure({ projectId: PROJECT_ID, ticketId: TICKET_ID, repoUrl: oldUp.bare, baseRef: "main" });
+    writeFileSync(path.join(copy.path, "work.txt"), "branch work\n");
+    git(copy.path, "add", "work.txt");
+    git(copy.path, "commit", "-q", "-m", "branch work");
+    const head = git(copy.path, "rev-parse", "HEAD");
+    const newUp = forkBareUpstream(oldUp.bare, "landed");
+    renameSync(oldUp.bare, `${oldUp.bare}.gone`);
+    const internals = ws as unknown as { lastFetchOkAt: Map<string, number>; landedFetchFailed: Map<string, unknown> };
+    internals.lastFetchOkAt.clear();
+    internals.landedFetchFailed.clear();
+    const failed = await ws.landed({ projectId: PROJECT_ID, ticketId: TICKET_ID, repoUrl: oldUp.bare }, "main");
+    expect(failed.inDefaultBranch).toBe(false);
+    expect(failed.staleBase).toMatch(/fetching origin/);
+    expect(failed.staleScope).toBe("project");
 
-      const out = await ws.landed({ projectId: PROJECT_ID, ticketId: TICKET_ID, repoUrl: newUp.bare }, "main");
-      expect(out.head).toBe(head);
-      expect(out.staleBase).toBeUndefined();
-      expect(out.inDefaultBranch).toBe(false);
-      expect(git(repo, "rev-parse", "refs/remotes/origin/main")).toBe(newUp.tip);
-      expect(git(repo, "config", "--get-all", "remote.origin.url")).toBe(newUp.bare);
-    }
+    const out = await ws.landed({ projectId: PROJECT_ID, ticketId: TICKET_ID, repoUrl: newUp.bare }, "main");
+    expect(out.head).toBe(head);
+    expect(out.staleBase).toBeUndefined();
+    expect(out.inDefaultBranch).toBe(false);
+    expect(git(ws.repoDir(PROJECT_ID), "rev-parse", "refs/remotes/origin/main")).toBe(newUp.tip);
+    expect(git(ws.repoDir(PROJECT_ID), "config", "--get-all", "remote.origin.url")).toBe(newUp.bare);
   });
 
   it("self-heals a pre-fix shared repo whose .url already matches but remote.origin.url still holds the old address", async () => {

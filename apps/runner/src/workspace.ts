@@ -1324,6 +1324,9 @@ export class Workspaces {
    * under the repo lock with a short timeout; the comparison and landedOn run outside it. A failure comes back as
    * staleBase, never as "not landed". `staleScope` separates project-wide fetch/base failures from ticket-local head or
    * comparison failures, so one old ticket with no branch on this runner cannot skip the rest of the project.
+   * On a positive ancestry answer only, it also requires the branch to have moved past its recorded start and the
+   * ticket's work to be clean (no uncommitted edits in a live copy, no saved patch from a released copy): `clean: true`
+   * is affirmative evidence that recording the merge cannot close a ticket with work outstanding.
    */
   async landed(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, baseRef: string, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceLanded> {
     const repo = this.repoDir(spec.projectId);
@@ -1409,7 +1412,44 @@ export class Workspaces {
         };
       }
       const mergedInto = await this.landedOn(repo, dir, head, tip);
-      return { head, inDefaultBranch: true, ...(mergedInto ? { mergedInto } : {}) };
+      if (!mergedInto) return { head, inDefaultBranch: true };
+      // BOS-5053 review: check the ticket's work only on a positive answer, so the common negative path stays cheap.
+      const stepStart = "reading the ticket's recorded start";
+      let recorded: string;
+      try {
+        recorded = await this.git(["config", "--get", `bossman.ticket-${spec.ticketId}.base`], { cwd: repo });
+      } catch (err) {
+        return { head, inDefaultBranch: false, staleBase: `${stepStart}: ${firstLine(err)}`.slice(0, 300), staleScope: "ticket" };
+      }
+      if (!recorded) {
+        return { head, inDefaultBranch: false, staleBase: `${stepStart}: no recorded start commit for this ticket`, staleScope: "ticket" };
+      }
+      if (head === recorded) {
+        return { head, inDefaultBranch: true, mergedInto, clean: false, outstanding: `the branch is still at its recorded starting commit ${recorded.slice(0, 12)}` };
+      }
+      if (existsSync(this.patchFile(spec.ticketId))) {
+        return { head, inDefaultBranch: true, mergedInto, clean: false, outstanding: "the released copy has a saved patch of uncommitted work" };
+      }
+      if (await this.hasCopy(dir)) {
+        let dirty: Uncommitted | null;
+        try {
+          dirty = await this.uncommittedReadOnly(repo, dir);
+        } catch (err) {
+          return { head, inDefaultBranch: false, staleBase: `checking the ticket's copy: ${firstLine(err)}`.slice(0, 300), staleScope: "ticket" };
+        }
+        if (dirty) {
+          const all = [...new Set([...dirty.files, ...(dirty.foreign ?? [])])];
+          const shown = all.slice(0, 5).join(", ");
+          return {
+            head,
+            inDefaultBranch: true,
+            mergedInto,
+            clean: false,
+            outstanding: `the copy has work not on its branch: ${shown || "unlisted files"}${all.length > 5 ? ` and ${all.length - 5} more` : ""}`,
+          };
+        }
+      }
+      return { head, inDefaultBranch: true, mergedInto, clean: true };
     } catch (err) {
       return { head, inDefaultBranch: false, staleBase: `${stepCompare}: ${firstLine(err)}`.slice(0, 300), staleScope: "ticket" };
     }
