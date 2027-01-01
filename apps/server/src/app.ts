@@ -22,7 +22,7 @@ import { workKindSpendFor } from "./services/work-kind-spend.js";
 import { companyFundingSources, fittingSubscriptionForCompany, singleSourceLink, usableFundingSources } from "./services/company-funding.js";
 import { planShareAccuracy } from "./services/plan-share.js";
 import { RUN_SOURCE_REPAIR_DONE, findMisBookedRuns, sourceCounts } from "./services/run-source-repair.js";
-import { AGENT_APPROVALS, AgentError, WIKI_MAINTAINER_HARNESS, agentsService, linkUnpaidDefaultAgents } from "./services/agents.js";
+import { AGENT_APPROVALS, AgentError, WIKI_MAINTAINER_HARNESS, agentsService, currentAgents, linkUnpaidDefaultAgents } from "./services/agents.js";
 import { isClaudeLoginName, linkSameLoginAgents } from "./services/unshared-agents.js";
 import { notesService } from "./services/agent-notes.js";
 import { modelsService } from "./services/models.js";
@@ -153,7 +153,7 @@ import { setStartHoldCounts } from "./services/agent-wip.js";
 import { mergeJamService } from "./services/merge-jam.js";
 import { checkHoldService } from "./services/check-hold.js";
 import { dailyInstallWatch, latestDailyInstall, mainCiService } from "./services/main-ci.js";
-import { githubWriteLimiter, projectCapReader, type GithubWriteLimiter } from "./services/github-write-limiter.js";
+import { companyCapReader, githubWriteLimiter, projectCapReader, type GithubWriteLimiter } from "./services/github-write-limiter.js";
 import { CHANGELOG_PATH, releaseWindowService } from "./services/release-window.js";
 import { releaseResultWatchService } from "./services/release-result-watch.js";
 import { secretScanService } from "./services/secret-scan.js";
@@ -538,7 +538,7 @@ export async function buildApp(opts: AppOptions) {
   let checkWake: ((agentId: string, w: { ticketId: string; reason: string; note: string; priority?: number }) => Promise<unknown>) | undefined;
   let checkHold: ReturnType<typeof checkHoldService> | undefined;
   // BOS-2284: set where the GitHub-CI pre-flight is built (below); the check that ended starts or drops the run that waited for it.
-  let ciPreflightLate: { onQuickEnded: (job: { kind: string; ticketId: string }) => Promise<void>; holdState: (ticketId: string, head: string) => Promise<PreflightHoldState>; retryDeferred: () => Promise<{ started: number }>; isRunning: (ticketId: string) => boolean } | undefined;
+  let ciPreflightLate: { onQuickEnded: (job: { kind: string; ticketId: string }) => Promise<void>; holdState: (ticketId: string, head: string) => Promise<PreflightHoldState>; budgetWait: (ticketId: string) => string | null; retryDeferred: () => Promise<{ started: number }>; isRunning: (ticketId: string) => boolean } | undefined;
   // BOS-1093: a set private-details list that can't be read says so once, in the log and to the owner, and the scan runs its secret rules only.
   const scanListWarning: ScanListWarning = {
     log: (m) => app.log.warn(m),
@@ -1592,6 +1592,7 @@ export async function buildApp(opts: AppOptions) {
     onProject: (companyId) => starterJobs.ensure(companyId),
     // The board's "Approved, merging" cards say where their merge is (BOS-667). `review` is built below; this runs per request.
     runningMerges: () => review.runningMerges(),
+    githubBudgetWait: (ticketId) => ciPreflightLate?.budgetWait(ticketId) ?? null,
     now: opts.now,
   });
   // BOS-3264: the starter regular jobs, made when the role that does each is hired (hooks above and in agentsSvc).
@@ -1881,7 +1882,7 @@ export async function buildApp(opts: AppOptions) {
   // BOS-4241 / BOS-4318: one write limiter shared by gitHosts (re-runs, cancels, API deletes, PR merges), the merge gate, pre-flight CI pushes/deletes, adoptMerge and deploy tags.
   // Enforces both the per-token rolling 1-hour CI write cap (seeded at boot from `github_call_counts`) and the per-repository 4-pushes-per-minute cap across all tokens.
   const defaultPushWindowMs = (globalThis as { __bossmanDefaultGithubPushWindowMs?: number }).__bossmanDefaultGithubPushWindowMs;
-  const githubWrites = githubWriteLimiter({ capForProject: projectCapReader(db), now: opts.now ? () => opts.now!().getTime() : undefined, pushWindowMs: opts.githubPushWindowMs ?? defaultPushWindowMs, log: (m) => app.log.warn(m) });
+  const githubWrites = githubWriteLimiter({ capForProject: projectCapReader(db), capForCompany: companyCapReader(db), now: opts.now ? () => opts.now!().getTime() : undefined, pushWindowMs: opts.githubPushWindowMs ?? defaultPushWindowMs, log: (m) => app.log.warn(m) });
   githubWritesLate = githubWrites;
   await githubWrites.seedFromDb(db).catch((err) => app.log.warn(`github write limiter boot seed failed: ${String(err)}`));
   app.addHook("onClose", async () => githubWrites.close());
@@ -2357,6 +2358,17 @@ export async function buildApp(opts: AppOptions) {
     onContainers: async () => {
       await hostFacts.sync();
     },
+    watchTokenSecret: {
+      save: async (existingId, token) => {
+        if (existingId) {
+          const rotated = await secretsSvc.rotate(existingId, token, { acceptUnusualFormat: true });
+          if (rotated) return existingId;
+        }
+        return (await secretsSvc.create({ name: "watch ntfy alert token", kind: "generic", value: token, acceptUnusualFormat: true })).secret.id;
+      },
+      reveal: (id) => secretsSvc.reveal(id),
+      remove: (id) => secretsSvc.remove(id),
+    },
   });
   imageContainersLate = () => releaseWatch.containerReadings();
   imageContainersLastAtLate = () => releaseWatch.lastContainerReadingsAt();
@@ -2379,7 +2391,7 @@ export async function buildApp(opts: AppOptions) {
   ciSweepEvery.unref();
   app.addHook("onClose", async () => { clearTimeout(ciSweepFirst); clearInterval(ciSweepEvery); });
   // BOS-2627: the roadmap tool lists each milestone's status and CEO plan as the page shows them, so it gets the roadmap's own service.
-  await mcpRoutes(app, db, { decisions: decisionsSvc, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, review, notes, chapters, work, planning: planningService(db, planningHooks), feedback, ticketChat, wiki, skills: skillsSvc, skillProposals, agents: agentsSvc, pa, images, watchdog, alerts, retro, serverStatus, funding, now: opts.now, hostFacts, deviceProfiles, addons: addonFacts, selfDeployCards: () => selfDeploy.cardFacts(), afterHoldRelease: (h) => selfDeploy.afterHoldRelease(h), checkRequests, githubWatch, ownerAnswerEmbedder: (companyId) => semantic.ownerAnswerEmbedder(companyId), ticketEmbedder: (companyId) => semantic.ticketEmbedder(companyId), gitTokenProbe, modelPrices }, { onTicketDone: (ticketId, runId) => Promise.all([scheduler.onTicketDone(ticketId, runId), decisionsSvc.withdrawMergeCardsForTicket(ticketId)]), onTicketReview: async (ticketId, agentId, runId) => ((await review.keptRound(ticketId).catch(() => false)) ? undefined : scheduler.onTicketReview(ticketId, agentId, runId)), nudge: (i) => scheduler.nudge(i), wake: (agentId, i) => scheduler.notify(agentId, i), onRunTicket: (ticketId, runId) => work.attachRun(ticketId, runId), reconsiderPriorityHold: (ticketId) => scheduler.reconsiderPriorityHold(ticketId) });
+  await mcpRoutes(app, db, { decisions: decisionsSvc, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, review, notes, chapters, work, planning: planningService(db, planningHooks), feedback, ticketChat, wiki, skills: skillsSvc, skillProposals, agents: agentsSvc, pa, images, watchdog, alerts, retro, serverStatus, launcher: launch, funding, now: opts.now, hostFacts, deviceProfiles, addons: addonFacts, selfDeployCards: () => selfDeploy.cardFacts(), afterHoldRelease: (h) => selfDeploy.afterHoldRelease(h), checkRequests, githubWatch, ownerAnswerEmbedder: (companyId) => semantic.ownerAnswerEmbedder(companyId), ticketEmbedder: (companyId) => semantic.ticketEmbedder(companyId), gitTokenProbe, modelPrices }, { onTicketDone: (ticketId, runId) => Promise.all([scheduler.onTicketDone(ticketId, runId), decisionsSvc.withdrawMergeCardsForTicket(ticketId)]), onTicketReview: async (ticketId, agentId, runId) => ((await review.keptRound(ticketId).catch(() => false)) ? undefined : scheduler.onTicketReview(ticketId, agentId, runId)), nudge: (i) => scheduler.nudge(i), wake: (agentId, i) => scheduler.notify(agentId, i), onRunTicket: (ticketId, runId) => work.attachRun(ticketId, runId), reconsiderPriorityHold: (ticketId) => scheduler.reconsiderPriorityHold(ticketId) });
   // The feedback portal's public API, on this listener too, so the owner can try it here.
   await portalRoutes(app, { feedback, secureCookies: opts.secureCookies ?? true, limits: opts.portalLimits, now: opts.now ? () => opts.now!().getTime() : undefined, mailer, portalUrl: opts.portalUrl });
 
@@ -2812,12 +2824,13 @@ export async function buildApp(opts: AppOptions) {
 
     owner.get("/api/companies", async () => {
       const rows = await db.select().from(companies).orderBy(companies.name);
-      // Retired agents (R62) only show on the Agents page, so they can't be given new work.
-      const allAgents = await db.select().from(agents).where(isNull(agents.retiredAt));
+      // Retired agents (R62) only show on the Agents page, so they can't be given new work. Each company's
+      // current agents come from the one shared list (BOS-4237), so every screen reads the same set.
+      const teams = await Promise.all(rows.map((c) => currentAgents(db, c.id)));
       const allProjects = await db.select({ id: projects.id, companyId: projects.companyId, name: projects.name, starred: projects.starred }).from(projects).where(isNull(projects.archivedAt)).orderBy(projects.name);
       // BOS-3941: the merge train is one server-wide switch; the Purpose page shows it as the real state of that toggle.
       const mergeTrainOn = await checkQueueSvc.train().catch(() => null);
-      return rows.map((c) => ({ ...c, mergeTrainOn, agents: allAgents.filter((a) => a.companyId === c.id), projects: allProjects.filter((p) => p.companyId === c.id) }));
+      return rows.map((c, i) => ({ ...c, mergeTrainOn, agents: teams[i]!, projects: allProjects.filter((p) => p.companyId === c.id) }));
     });
 
     // What each risk tier means (R61) is served from routes/settings-limits.ts, registered below with the limits.
@@ -3457,7 +3470,7 @@ export async function buildApp(opts: AppOptions) {
     };
 
     // Projects, their review policy, spend, checks and brief, and the setup wizard: routes/projects.ts, on this owner scope.
-    projectRoutes(owner, db, { recommended: recommendedSetupService(db, { setup, agents: agentsSvc, starterJobs }), work, launch, gitHosts, setup, runners, secretsSvc, checkPolicy, teamCheck, githubWatch, githubCi: { releasePreflight: (projectId, reason) => ciPreflight.releaseProject(projectId, reason), startCiWaiters: (projectId) => review.startCiWaiters(projectId), releaseHolds: () => review.releaseHolds(), notify: (n) => notes.notify(n) }, now: opts.now });
+    projectRoutes(owner, db, { recommended: recommendedSetupService(db, { setup, agents: agentsSvc, starterJobs }), work, launch, gitHosts, setup, runners, secretsSvc, checkPolicy, teamCheck, githubWatch, githubCi: { releasePreflight: (projectId, reason) => ciPreflight.releaseProject(projectId, reason), startCiWaiters: (projectId) => review.startCiWaiters(projectId), releaseHolds: () => review.releaseHolds(), notify: (n) => notes.notify(n) }, githubWrites, now: opts.now });
 
     chatgptSigninRoutes(owner, chatgpt);
 
@@ -3558,7 +3571,7 @@ export async function buildApp(opts: AppOptions) {
       const startBlock = needsStart ? await setup.startBlock(row.t.companyId) : null;
       const startHold = startBlock ? ((await ticketStartHolds(db, row.t.companyId, [{ ...row.t, projectName: row.project }], startBlock, startHoldDeps())).get(row.t.id) ?? null) : null;
       // BOS-3953: the CEO's plan is shown read against the live cards and tickets it names ("Out of date: card … closed …").
-      return { ...row.t, ceoPlan: await planShown(db, row.t.companyId, row.t.ceoPlan), workingHoursNote, goLiveNote: liveNote, watchEndsAt: watchEnd?.endsAt?.toISOString() ?? null, watchEndDefault: !!(watchEnd?.endsAt && !watchEnd.explicit), watchStartedAt: (row.t.liveAt ?? row.t.mergedAt)?.toISOString() ?? null, ref: ticketRef(row.prefix, row.t.number), project: row.project, repoUrl: row.repoUrl, defaultBranch: row.defaultBranch, landing: row.landing, verifyCommand: row.verifyCommand, ownerSignoff: ruleFor(await effectivePolicy(db, row.t), row.t.risk).ownerSignoff, assignee: row.assignee, quotaHeldUntil: held?.until?.toISOString() ?? null, quotaHeldReason: held?.reason ?? null, quotaHeldAgent: heldByAgent, quotaHeldSource: heldSource, quotaHeldOther: heldOther, signoffWaiting: signoff, signoff: signoffNow === "none" ? null : signoffNow, reviewStage: lane?.reviewStage ?? null, waitingOnOwner: lane?.waitingOnOwner ?? false, hold: row.t.systemState === "review" ? await holdView(db, id) : null, checkDeferred: row.t.systemState === "review" && row.t.checkHoldAt ? ((await activeDeferredFor(db, [id])).get(id) ?? null) : null, branchOverlaps: await branchOverlapView(db, row.t).catch(() => []), startHold };
+      return { ...row.t, ceoPlan: await planShown(db, row.t.companyId, row.t.ceoPlan), workingHoursNote, goLiveNote: liveNote, watchEndsAt: watchEnd?.endsAt?.toISOString() ?? null, watchEndDefault: !!(watchEnd?.endsAt && !watchEnd.explicit), watchStartedAt: (row.t.liveAt ?? row.t.mergedAt)?.toISOString() ?? null, ref: ticketRef(row.prefix, row.t.number), project: row.project, repoUrl: row.repoUrl, defaultBranch: row.defaultBranch, landing: row.landing, verifyCommand: row.verifyCommand, ownerSignoff: ruleFor(await effectivePolicy(db, row.t), row.t.risk).ownerSignoff, assignee: row.assignee, quotaHeldUntil: held?.until?.toISOString() ?? null, quotaHeldReason: held?.reason ?? null, quotaHeldAgent: heldByAgent, quotaHeldSource: heldSource, quotaHeldOther: heldOther, signoffWaiting: signoff, signoff: signoffNow === "none" ? null : signoffNow, reviewStage: lane?.reviewStage ?? null, waitingOnOwner: lane?.waitingOnOwner ?? false, hold: row.t.systemState === "review" ? await holdView(db, id) : null, githubBudgetWait: row.t.systemState === "review" || row.t.systemState === "in_progress" ? ciPreflight.budgetWait(id) : null, checkDeferred: row.t.systemState === "review" && row.t.checkHoldAt ? ((await activeDeferredFor(db, [id])).get(id) ?? null) : null, branchOverlaps: await branchOverlapView(db, row.t).catch(() => []), startHold };
     });
 
     // Images attached to a ticket (screenshots), oldest first; the bytes are served one at a time.
@@ -4036,12 +4049,9 @@ export async function buildApp(opts: AppOptions) {
       const { id } = IdParam.parse(req.params);
       const to = new Date();
       const from = new Date(to.getTime() - 7 * 86_400_000);
-      const [options, agentRows] = await Promise.all([
-        agentsSvc.modelOptions(id),
-        db.select({ harness: agents.agentKind }).from(agents).where(and(eq(agents.companyId, id), isNull(agents.retiredAt))),
-      ]);
+      const [options, liveAgents] = await Promise.all([agentsSvc.modelOptions(id), currentAgents(db, id)]);
       // The harnesses the company's live agents run on: a stepped-down model is only ever used by an agent whose harness fits it.
-      const harnessesInUse = [...new Set(agentRows.map((a) => a.harness))];
+      const harnessesInUse = [...new Set(liveAgents.map((a) => a.agentKind))];
       const kinds = await wakeModelOverview(db, id, from, to, harnessesInUse);
       return {
         from: from.toISOString(),
@@ -4065,8 +4075,7 @@ export async function buildApp(opts: AppOptions) {
         .parse(req.body);
       const to = new Date();
       const from = new Date(to.getTime() - 7 * 86_400_000);
-      const agentRows = await db.select({ harness: agents.agentKind }).from(agents).where(and(eq(agents.companyId, id), isNull(agents.retiredAt)));
-      const harnesses = [...new Set(agentRows.map((a) => a.harness))];
+      const harnesses = [...new Set((await currentAgents(db, id)).map((a) => a.agentKind))];
       try {
         if (body.choice) {
           const options = await agentsSvc.modelOptions(id);
@@ -4445,5 +4454,5 @@ export async function buildApp(opts: AppOptions) {
   const briefUpkeep = () => refreshBriefs(db, { work, gitHosts, gitToken: async (companyId) => (await secretsSvc.resolveCompanyEnv(companyId, "check")).GIT_TOKEN, log: (m) => app.log.warn(m) });
   /** BOS-2159: removes login rows past their expiry (they are refused already; this stops the table growing). Returns how many. */
   const sweepExpiredSessions = async () => (await db.delete(sessions).where(lte(sessions.expiresAt, new Date())).returning({ h: sessions.tokenHash })).length;
-  return { app, modelPrices, webhooks, linkSameLogin, sweepExpiredSessions, mailer, weeklySummary, launcher: launch, companyDelete, setupReadback, githubWatch, githubCalls, githubWrites, githubRateLimit, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, releaseResultWatch, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chatPush, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, skillsAttention, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
+  return { app, modelPrices, webhooks, linkSameLogin, sweepExpiredSessions, mailer, weeklySummary, ciPreflight, launcher: launch, companyDelete, setupReadback, githubWatch, githubCalls, githubWrites, githubRateLimit, memory, serverHealth, dailyBackup, tokenExpiry, hostWarnings, checks, releaseLog, mainCi, releaseWindow, releaseResultWatch, secretScan, runnerWatch, briefUpkeep, retro, secrets: secretsSvc, funding, refreshSyntheticQuota, runners, decisions: decisionsSvc, selfDeploy, deployWait, maintenance, runnerReport, scheduler, serverStatus, work, sweeps, planning: roadmapPlanning, watchdog, engagements: engagementsSvc, deploys: deploysSvc, runs: runsSvc, recovery, review, loops, alerts, usedUp, disk, rules, notes, chatPush, chapters, feedback, wiki, semantic, bossCosts, ownerAnswerEmbeds, ticketMeaningEmbeds, skills: skillsSvc, skillProposals, skillsAttention, ticketChat, ownerReplies, mergeQueue, ledger, errors: errorBuffer, syncFeatures: (ids: Array<string | null | undefined>) => feedback.syncFeaturesOf(ids) };
 }

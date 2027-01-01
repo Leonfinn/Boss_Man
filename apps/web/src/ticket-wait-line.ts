@@ -19,6 +19,8 @@ export type WaitLineTicket = {
   /** A standing, repeated job: parked (not blocked) while its date is ahead. */
   recurring?: boolean | null;
   checkHoldAt?: string | null;
+  /** BOS-4423: set while the push for GitHub's CI before review waits for GitHub write budget. */
+  githubBudgetWait?: string | null;
   /** BOS-4231: its quick check has passed and GitHub's CI before review is held (a refused push or an open merge-check fix). */
   checkDeferred?: { why: "push" | "fix"; fixes: string[]; hostWords?: string } | null;
   /** The event (WATCH_TRIGGERS) a blocked ticket waits for (BOS-3163). */
@@ -108,6 +110,12 @@ export function waitLine(t: WaitLineTicket, reviewsOpen: boolean, waitsOn: WaitL
     // BOS-3162: a repeating job waiting for its date is parked, not blocked (the Board's "Parked until" lane).
     const parked = !!t.recurring && isParkedByDate(t, now);
     return { kind: "blocked-until", text: blockedUntilWords(t, now), ownerAction: parked ? "Nothing is stuck. This repeating job runs again by itself on that day." : "Nothing for you to do. It carries on by itself after that time." };
+  }
+  // BOS-4423: the quick check is over by now and the push is queued, so "queued or running" would be wrong.
+  if (t.githubBudgetWait && (t.systemState === "review" || t.systemState === "in_progress")) {
+    const checking = t.systemState === "review" && !!t.checkHoldAt && !reviewsOpen;
+    // No stage meaning here: it says the quick check is running.
+    return { kind: "checking", text: `${checking ? "Being checked: " : ""}GitHub's CI before review is ${t.githubBudgetWait}.`, ownerAction: `Nothing for you to do. Boss Man pushes the branch by itself then${checking ? ", and reviewers are woken when GitHub's CI passes" : ""}.` };
   }
   if (t.systemState === "review" && t.checkHoldAt && !reviewsOpen) {
     if (t.checkDeferred) {

@@ -354,7 +354,7 @@ export function githubWatchService(db: Db, deps: GithubWatchDeps) {
 
   /** The agent for secret alerts: the company's security reviewer; the CEO when it has none. */
   async function securityAgent(companyId: string) {
-    const team = await db.select({ id: agents.id, name: agents.name, template: agents.template, paused: agents.paused }).from(agents).where(and(eq(agents.companyId, companyId), currentAgents()));
+    const team = (await currentAgents(db, companyId)).map((a) => ({ id: a.id, name: a.name, template: a.template, paused: a.paused }));
     return team.find((a) => !a.paused && a.template === "security-reviewer") ?? team.find((a) => !a.paused && /^security\b/i.test(a.name)) ?? (await ceoOf(companyId));
   }
 

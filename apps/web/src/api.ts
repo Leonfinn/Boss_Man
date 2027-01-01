@@ -387,6 +387,8 @@ export type Ticket = {
   heldBeforeReview?: string | null;
   /** BOS-1906: with reviewStage "checking", where its quick check stands ("running now", "no. 3 in line"). */
   checkLine?: string | null;
+  /** BOS-4423: the words for a ticket whose push for GitHub's CI before review waits for GitHub write budget. */
+  githubBudgetWait?: string | null;
   /** BOS-4231: with reviewStage "checking", its quick check has passed and GitHub's CI before review is held: on a merge-check fix, or because the git host refused the push or was unreachable. BOS-4621 adds the host's own words for a refused push. */
   checkDeferred?: { why: "push" | "fix"; fixes: string[]; hostWords?: string } | null;
   /** BOS-2435: the git host's build result for a card in Review; null with no git host or no branch. */

@@ -8,7 +8,7 @@ import { failureSignatureFor, KNOWN_FAILURE_TEXT_MAX, KNOWN_FAILURES_MAX, record
 import { toolCallsOfRun } from "./services/run-trace.js";
 import { setKeyResultValue } from "./services/key-result-readings.js";
 import { failedChecksText } from "./services/check-failures.js";
-import { HOW_TO_RUN_CHECK, changedWorkflowFiles, workflowWarningLine, FULL_LOG_RETENTION_DAYS, PLAN_REAL_USE_REFUSAL, planRecommendedWhy, planSummaryCheck, realUseWalkthrough, usabilityGated, settledFactRefusal } from "@boss-man/shared";
+import { GUARD_REFUSAL_RULE, HOW_TO_RUN_CHECK, changedWorkflowFiles, workflowWarningLine, FULL_LOG_RETENTION_DAYS, PLAN_REAL_USE_REFUSAL, planRecommendedWhy, planSummaryCheck, realUseWalkthrough, usabilityGated, settledFactRefusal } from "@boss-man/shared";
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { and, asc, desc, eq, gt, ilike, inArray, isNull, ne, or, sql } from "drizzle-orm";
@@ -70,7 +70,7 @@ import { editLesson } from "./services/project-brief.js";
 import { conversationLines } from "./services/ticket-chat.js";
 import type { skillsService } from "./services/skills.js";
 import { reviewTicketWriteRefusal, type skillProposalsService } from "./services/skill-proposals.js";
-import { AgentError, type agentsService } from "./services/agents.js";
+import { AgentError, currentAgents, type agentsService } from "./services/agents.js";
 import { restoreSignoffCard, signoffHistory, signoffLine, signoffState } from "./services/signoff.js";
 import type { paService } from "./services/pa.js";
 import { SCRUM_MASTER_DUTY, type watchdogService } from "./services/watchdog.js";
@@ -92,6 +92,7 @@ import { registerClearCheck, registerScheduleCheck, registerTicketAdmin, registe
 import { recordFaultPlan } from "./services/stuck-ledger.js";
 import { registerAgentAdminTools } from "./mcp-agent-admin.js";
 import { buildPaServer } from "./mcp-pa.js";
+import type { launcherService } from "./services/launcher.js";
 import { registerRetro, registerWatchdog } from "./mcp-watchdog.js";
 import { traceCalls } from "./mcp-trace.js";
 import { guardSecrets } from "./mcp-secret-guard.js";
@@ -219,6 +220,7 @@ export type Services = {
   alerts: ReturnType<typeof alertLadder>;
   retro: ReturnType<typeof retroService>;
   serverStatus: ReturnType<typeof serverStatusService>;
+  launcher: ReturnType<typeof launcherService>;
   /** The funding service, for figures_reading (BOS-4579). */
   funding: ReturnType<typeof fundingService>;
   /** The server clock, for readings that pin a window (BOS-4579); absent: the real clock. */
@@ -295,7 +297,7 @@ function buildServer(db: Db, services: Services, scope: Scope, hooks: McpHooks, 
   registerRunTools(server, db, services, scope, hooks, undefined, withServerStatus);
   registerRoadmap(server, db, services.work, services.planning, services.decisions, scope);
   registerTicketMoves(server, db, { review: services.review, work: services.work, feedback: services.feedback, skillProposals: services.skillProposals, hostFacts: services.hostFacts, checkRequests: services.checkRequests }, scope, hooks, false);
-  registerSharedTools(server, db, { notes: services.notes, wiki: services.wiki, skills: services.skills, skillProposals: services.skillProposals, review: services.review, agents: services.agents }, scope, hooks.wake);
+  registerSharedTools(server, db, { notes: services.notes, wiki: services.wiki, skills: services.skills, skillProposals: services.skillProposals, review: services.review, agents: services.agents, launcher: services.launcher }, scope, hooks.wake);
   registerViewImage(server, services.images, scope);
   registerNotes(server, db, scope, false, { ticketChat: services.ticketChat });
   registerRequestNote(server, db, scope, hooks);
@@ -1530,7 +1532,16 @@ function registerViewImage(server: McpServer, images: Services["images"], scope:
   );
 }
 
-function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, skillProposals, review, agents: team }: Pick<Services, "notes" | "wiki" | "skills" | "skillProposals" | "review" | "agents">, scope: Scope, wake?: McpHooks["wake"]) {
+function registerSharedTools(server: McpServer, db: Db, { notes, wiki, skills, skillProposals, review, agents: team, launcher }: Pick<Services, "notes" | "wiki" | "skills" | "skillProposals" | "review" | "agents" | "launcher">, scope: Scope, wake?: McpHooks["wake"]) {
+  server.registerTool(
+    "network_guard_addresses",
+    { description: "See the hosts and ports listed in the network guard settings for your company, including server-wide entries, company extras and automatic entries such as tool servers and Git hosts.", inputSchema: {} },
+    async () => {
+      const [global, company] = await Promise.all([launcher.netguardConfig(), launcher.guardAddresses(scope.companyId)]);
+      const serverWide = global?.allow ?? null;
+      return text(JSON.stringify({ serverWide, serverWideNote: serverWide === null ? "The server-wide list is unavailable." : serverWide.length === 0 ? "No server-wide entries are configured." : null, company, extrasNote: company.extras.length === 0 ? "No extra addresses are configured for your company." : null, rule: GUARD_REFUSAL_RULE.slice(2) }));
+    },
+  );
   server.registerTool(
     "tickets",
     {
@@ -1972,7 +1983,7 @@ function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHoo
   if (withRunTools) registerRunTools(server, db, services, scope, hooks, CHAT_SKIP);
   registerListMyWork(server, db, scope);
   registerRequestNote(server, db, scope, hooks);
-  registerSharedTools(server, db, { notes, wiki, skills, skillProposals, review, agents: team }, scope, hooks.wake);
+  registerSharedTools(server, db, { notes, wiki, skills, skillProposals, review, agents: team, launcher: services.launcher }, scope, hooks.wake);
   registerViewImage(server, images, scope);
   registerOwnerAnswers(server, db, scope, services.ownerAnswerEmbedder);
   registerAgentSetup(server, db, scope);
@@ -2023,8 +2034,8 @@ function buildChatServer(db: Db, services: Services, scope: Scope, hooks: McpHoo
       if (!p) return fail(ps.length ? `Name the project: one of ${ps.map((x) => x.name).join(", ")}.` : "The company has no projects yet; the owner creates them on the Board.");
       let assigneeAgentId: string | undefined;
       if (input.assignee) {
-        const [a] = await db.select({ id: agents.id }).from(agents).where(and(eq(agents.companyId, scope.companyId), sql`lower(${agents.name}) = lower(${input.assignee})`));
-        if (!a) return fail(`No agent called ${input.assignee}. Use board to see who there is.`);
+        const a = (await currentAgents(db, scope.companyId)).find((x) => x.name.toLowerCase() === input.assignee!.toLowerCase());
+        if (!a) return fail(`No active agent called ${input.assignee}. Use board to see who there is.`);
         assigneeAgentId = a.id;
       }
       for (const id of input.waitsOn ?? []) if (!(await ownTicket(id))) return fail(`No ticket ${id} in this company.`);

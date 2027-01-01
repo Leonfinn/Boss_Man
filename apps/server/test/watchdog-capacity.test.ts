@@ -70,6 +70,7 @@ describe("idle-capacity rules 3 and 4 (BOS-659)", () => {
   it("rule 3: one slot short of full with only merges left wakes the CEO at once, listing the idle agents", async () => {
     await ctx.switchOn();
     await ctx.busy(8); // 8 busy, 2 free, limit 10: fewer than 9 → rule 3.
+    await ctx.db.insert(agents).values({ companyId: ctx.companyId, name: "Gone Away", role: "worker", agentKind: "claude", paused: true, retiredAt: new Date() } as never);
     const merging = await ctx.ticket({ title: "Shipped work", systemState: "review" });
     await ctx.watchdog.run();
     const [card] = await ctx.cards();
@@ -78,6 +79,7 @@ describe("idle-capacity rules 3 and 4 (BOS-659)", () => {
     expect(card!.question).toContain("only work left is waiting to merge");
     expect(card!.question).toContain("Idle agents");
     expect(card!.question).toContain("Developer");
+    expect(card!.question).not.toContain("Gone Away");
     expect(card!.question).toContain("Waiting to merge");
     void merging;
     expect((await ctx.db.select().from(watchdogActions).where(eq(watchdogActions.kind, "spare_capacity_alert")))).toHaveLength(1);

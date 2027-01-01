@@ -7,9 +7,11 @@ import { UpdaterError } from "./config.js";
 import { runMove, type MoveDeps } from "./move.js";
 import { parseInstruction } from "./schema.js";
 import { RUNNING_STAGES } from "./state.js";
-import { parseAlertRoute } from "./watch.js";
+import { parseAlertRoute, parseWatchConfig } from "./watch.js";
 
 export const MAX_BODY_BYTES = 1024;
+/** BOS-4609: PUT /watch/config carries up to three URLs plus topic and token (each <= 500 chars). */
+export const MAX_WATCH_CONFIG_BYTES = 4096;
 
 const digest = (s: string) => createHash("sha256").update(s).digest();
 
@@ -48,14 +50,15 @@ export function createServer(deps: MoveDeps, key: string, initial: Promise<void>
     };
   };
 
-  async function readBody(req: http.IncomingMessage): Promise<Buffer> {
+  async function readBody(req: http.IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Buffer> {
+    const tooBig = maxBytes === MAX_BODY_BYTES ? "The request is larger than 1 KB." : "The request is too large.";
     const declared = Number(req.headers["content-length"] ?? "0");
-    if (declared > MAX_BODY_BYTES) throw new UpdaterError("bad_request", "The request is larger than 1 KB.");
+    if (declared > maxBytes) throw new UpdaterError("bad_request", tooBig);
     const chunks: Buffer[] = [];
     let total = 0;
     for await (const c of req) {
       total += (c as Buffer).length;
-      if (total > MAX_BODY_BYTES) throw new UpdaterError("bad_request", "The request is larger than 1 KB.");
+      if (total > maxBytes) throw new UpdaterError("bad_request", tooBig);
       chunks.push(c as Buffer);
     }
     return Buffer.concat(chunks);
@@ -71,13 +74,13 @@ export function createServer(deps: MoveDeps, key: string, initial: Promise<void>
       }
       const url = new URL(req.url ?? "/", "http://updater");
       const route = `${url.pathname}`;
-      if (route !== "/move" && route !== "/status" && route !== "/ack" && route !== "/handover" && route !== "/watch/alert-route") return send(res, 404, { error: "not_found" });
-      const want = route === "/status" ? "GET" : route === "/watch/alert-route" ? "PUT" : "POST";
+      if (route !== "/move" && route !== "/status" && route !== "/ack" && route !== "/handover" && route !== "/watch/alert-route" && route !== "/watch/config") return send(res, 404, { error: "not_found" });
+      const want = route === "/status" ? "GET" : route === "/watch/alert-route" || route === "/watch/config" ? "PUT" : "POST";
       if (req.method !== want) return send(res, 405, { error: "method_not_allowed" });
       if (url.search) return send(res, 400, { error: "bad_request", message: "No query string is accepted." });
       if (route === "/status") return send(res, 200, publicState());
       try {
-        const body = await readBody(req);
+        const body = await readBody(req, route === "/watch/config" ? MAX_WATCH_CONFIG_BYTES : MAX_BODY_BYTES);
         if (route === "/ack") {
           if (body.length > 0) throw new UpdaterError("bad_request", "An acknowledgement has no body.");
           deps.state.acknowledge();
@@ -94,6 +97,12 @@ export function createServer(deps: MoveDeps, key: string, initial: Promise<void>
           const alertRoute = parseAlertRoute(parsed);
           deps.watch.setAlertRoute(alertRoute);
           return send(res, 200, { ok: true, alertChannel: deps.watch.status().alertChannel });
+        }
+        if (route === "/watch/config") {
+          if (!deps.watch) return send(res, 404, { error: "not_found" });
+          const watchCfg = parseWatchConfig(parsed);
+          deps.watch.setWatchConfig(watchCfg);
+          return send(res, 200, { ok: true, watch: deps.watch.status() });
         }
         if (route === "/handover") {
           // Only the updater this one created, naming the digest this one is waiting for, is accepted (design section 8).

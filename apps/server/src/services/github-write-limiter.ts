@@ -8,11 +8,11 @@
 // and pushes to main across both tokens (GIT_CI_TOKEN and GIT_TOKEN). Over the cap, pushes wait in
 // FIFO order and are then sent, logging when a push waited and for how long.
 import type { MergeResult, RunnerCommand } from "@boss-man/shared";
-import { and, eq, gte, inArray, lte, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, lte, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { githubCallCounts, projects } from "../db/schema.js";
 import { hourBucket } from "./github-calls.js";
-import { normalizeGithubRepoKey } from "./github-rate-limit.js";
+import { GithubWaitCancelled, normalizeGithubRepoKey } from "./github-rate-limit.js";
 
 /** Default hourly write cap per token (well below GitHub's 500/hour secondary content-generating limit). */
 export const DEFAULT_GITHUB_WRITES_PER_HOUR = 40;
@@ -32,7 +32,7 @@ export const GITHUB_TOKEN_NAMES = ["GIT_CI_TOKEN", "GIT_TOKEN"] as const;
 export type GithubTokenName = (typeof GITHUB_TOKEN_NAMES)[number];
 
 /** BOS-4598: a write dropped while it still waited for its turn, so nothing was sent to GitHub. */
-export class GithubWriteCancelled extends Error {
+export class GithubWriteCancelled extends GithubWaitCancelled {
   constructor() {
     super("Cancelled while waiting for GitHub write budget.");
   }
@@ -124,6 +124,7 @@ type Bucket = {
   draining: boolean;
   timer: unknown | null;
   lastCap: number;
+  companyId?: string;
 };
 
 type PushKind = "push" | "branch_delete";
@@ -171,6 +172,11 @@ export type GithubWriteLimiterOptions = {
   log?: (message: string) => void;
   /** Reads the project's configured hourly cap; null/undefined falls back to defaultCap. */
   capForProject?: (projectId: string) => Promise<number | null | undefined>;
+  /**
+   * BOS-4424: the strictest (lowest) hourly cap any of the company's projects sets; null/undefined when none sets one.
+   * A company's projects share its GitHub token, so its queue is held to this cap whichever project's write is first.
+   */
+  capForCompany?: (companyId: string) => Promise<number | null | undefined>;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -193,6 +199,20 @@ function emptyCounts(): Record<GithubWriteKind, number> {
 export function projectCapReader(db: Db): (projectId: string) => Promise<number | null> {
   return async (projectId: string) => {
     const [row] = await db.select({ cap: projects.githubWritesPerHour }).from(projects).where(eq(projects.id, projectId));
+    return typeof row?.cap === "number" && row.cap > 0 ? row.cap : null;
+  };
+}
+
+/**
+ * BOS-4424: the lowest `projects.github_writes_per_hour` set on any live (not archived) project of the company; null when
+ * no project sets one. A project that leaves it unset has no say, so it does not pull another project's higher cap down.
+ */
+export function companyCapReader(db: Db): (companyId: string) => Promise<number | null> {
+  return async (companyId: string) => {
+    const [row] = await db
+      .select({ cap: sql<number | null>`min(${projects.githubWritesPerHour})::int` })
+      .from(projects)
+      .where(and(eq(projects.companyId, companyId), isNull(projects.archivedAt), gte(projects.githubWritesPerHour, 1)));
     return typeof row?.cap === "number" && row.cap > 0 ? row.cap : null;
   };
 }
@@ -245,9 +265,10 @@ export async function readRecentGithubWriteCounts(db: Db, atMs = Date.now(), win
  */
 export async function readGithubWriteHealth(
   db: Db,
-  opts: { limiter?: Pick<GithubWriteLimiter, "stats24h">; atMs?: number; defaultCap?: number } = {},
+  opts: { limiter?: Pick<GithubWriteLimiter, "stats24h"> & Partial<Pick<GithubWriteLimiter, "refreshCaps" | "capForCompany">>; atMs?: number; defaultCap?: number } = {},
 ): Promise<GithubWriteHealth> {
   const atMs = opts.atMs ?? Date.now();
+  await opts.limiter?.refreshCaps?.().catch(() => undefined);
   const toHour = hourBucket(new Date(atMs));
   const fromHour = new Date(toHour.getTime() - 23 * HOUR_MS);
   const rows = await db
@@ -256,6 +277,7 @@ export async function readGithubWriteHealth(
       kind: githubCallCounts.kind,
       total: sql<number>`coalesce(sum(${githubCallCounts.count}), 0)::int`,
       currentHour: sql<number>`coalesce(sum(case when ${githubCallCounts.hour} = ${toHour} then ${githubCallCounts.count} else 0 end), 0)::int`,
+      companyId: githubCallCounts.companyId,
     })
     .from(githubCallCounts)
     .where(
@@ -266,17 +288,18 @@ export async function readGithubWriteHealth(
         inArray(githubCallCounts.kind, [...GITHUB_WRITE_KINDS]),
       ),
     )
-    .groupBy(githubCallCounts.tokenName, githubCallCounts.kind);
+    .groupBy(githubCallCounts.tokenName, githubCallCounts.kind, githubCallCounts.companyId);
 
   // not state: local per-call aggregation of `github_call_counts` rows.
-  const dbByToken = new Map<GithubTokenName, { counts: Record<GithubWriteKind, number>; currentHour: number }>();
+  const dbByToken = new Map<GithubTokenName, { counts: Record<GithubWriteKind, number>; currentHour: number; companies: string[] }>();
   for (const r of rows) {
     if (!isGithubTokenName(r.tokenName) || !isGithubWriteKind(r.kind)) continue;
     let entry = dbByToken.get(r.tokenName);
     if (!entry) {
-      entry = { counts: emptyCounts(), currentHour: 0 };
+      entry = { counts: emptyCounts(), currentHour: 0, companies: [] };
       dbByToken.set(r.tokenName, entry);
     }
+    if (!entry.companies.includes(r.companyId)) entry.companies.push(r.companyId);
     entry.counts[r.kind] += Math.max(0, Number(r.total) || 0);
     entry.currentHour += Math.max(0, Number(r.currentHour) || 0);
   }
@@ -298,11 +321,14 @@ export async function readGithubWriteHealth(
     const lastHour = live ? (liveEntry?.lastHour ?? 0) : (dbEntry?.currentHour ?? 0);
     const queued = liveEntry?.queued ?? 0;
     if (total === 0 && lastHour === 0 && queued === 0) continue;
+    // BOS-4424: after a restart the limiter holds only the last hour, so a company that wrote earlier is asked for its cap.
+    const caps = await Promise.all((dbEntry?.companies ?? []).map((c) => opts.limiter?.capForCompany?.(c)));
+    const known = [liveEntry?.cap, ...caps].filter((c): c is number => typeof c === "number");
     byToken.push({
       token,
       total,
       lastHour,
-      cap: liveEntry?.cap ?? defaultCap,
+      cap: known.length ? Math.min(...known) : defaultCap,
       queued,
       nextSlotAt: liveEntry?.nextSlotAt ?? null,
       counts,
@@ -359,7 +385,7 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
     const key = bucketKey(token, companyId);
     let b = buckets.get(key);
     if (!b) {
-      b = { token, used: [], reserved: 0, queue: [], draining: false, timer: null, lastCap: defaultCap };
+      b = { token, used: [], reserved: 0, queue: [], draining: false, timer: null, lastCap: defaultCap, ...(companyId ? { companyId } : {}) };
       buckets.set(key, b);
     }
     return b;
@@ -389,17 +415,26 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
     while (pb.used.length && pb.used[0]! <= cutoff) pb.used.shift();
   };
 
+  const validCap = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) && v >= 1 ? Math.floor(v) : null);
+
+  /** BOS-4424: the strictest configured cap of the company's projects, else the project's own, else the default. */
+  const resolveBucketCap = async (companyId?: string, projectId?: string): Promise<number> => {
+    const caps: number[] = [];
+    if (companyId && opts.capForCompany) {
+      const c = validCap(await opts.capForCompany(companyId).catch(() => null));
+      if (c !== null) caps.push(c);
+    }
+    if (projectId && opts.capForProject) {
+      const p = validCap(await opts.capForProject(projectId).catch(() => null));
+      if (p !== null) caps.push(p);
+    }
+    return caps.length ? Math.min(...caps) : defaultCap;
+  };
+
   const resolveCap = async (item: QueueItem): Promise<number> => {
-    if (typeof item.cap === "number" && Number.isFinite(item.cap) && item.cap >= 1) {
-      return Math.floor(item.cap);
-    }
-    if (item.projectId && opts.capForProject) {
-      const configured = await opts.capForProject(item.projectId).catch(() => null);
-      if (typeof configured === "number" && Number.isFinite(configured) && configured >= 1) {
-        return Math.floor(configured);
-      }
-    }
-    return defaultCap;
+    const explicit = validCap(item.cap);
+    if (explicit !== null) return explicit;
+    return resolveBucketCap(item.companyId, item.projectId);
   };
 
   const computeWindowSlotTimes = (used: number[], cap: number, winMs: number, count: number, reserved = 0): number[] => {
@@ -532,7 +567,7 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
   }): Promise<T> {
     if (input.signal?.aborted) {
       input.onRelease?.("abort", now());
-      return Promise.reject(new Error("Cancelled while waiting for GitHub push rate limit."));
+      return Promise.reject(new GithubWaitCancelled("Cancelled while waiting for GitHub push rate limit."));
     }
     const pb = getPushBucket(input.key, input.repo);
     return new Promise<T>((resolve, reject) => {
@@ -566,7 +601,7 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
             clearTimer(pb.timer);
             pb.timer = null;
           }
-          reject(new Error("Cancelled while waiting for GitHub push rate limit."));
+          reject(new GithubWaitCancelled("Cancelled while waiting for GitHub push rate limit."));
         };
         item.onAbort = onAbort;
         input.signal.addEventListener("abort", onAbort, { once: true });
@@ -735,6 +770,24 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
       });
     },
 
+    /** BOS-4424: the hourly cap a company's writes are held to (its strictest project's, else the default). */
+    capForCompany: (companyId: string): Promise<number> => resolveBucketCap(companyId),
+
+    /**
+     * BOS-4424: re-reads every bucket's cap from the projects' current settings (the strictest one for its company), so the
+     * Health card shows a cap changed in Settings at once, and writes waiting under a lower cap are let through.
+     */
+    async refreshCaps(): Promise<void> {
+      if (!opts.capForCompany) return;
+      await Promise.all(
+        [...buckets.values()].map(async (b) => {
+          if (!b.companyId) return;
+          b.lastCap = await resolveBucketCap(b.companyId);
+          if (b.queue.length) await drain(b);
+        }),
+      );
+    },
+
     /**
      * BOS-4318: runs a git push to a GitHub repository (such as a push to main, a PR branch push,
      * a renumbered-branch push or a deploy tag push) through the per-repository 4-pushes-per-minute cap
@@ -756,7 +809,7 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
     /** Last 24 hours' write counts per kind and token, plus any writes waiting for budget right now. */
     stats24h(at = now()): GithubWriteHealth {
       pruneHistory(at);
-      const tokenMap = new Map<GithubTokenName, { counts: Record<GithubWriteKind, number>; total: number; lastHour: number; cap: number; queued: number; nextSlotAt: number | null }>();
+      const tokenMap = new Map<GithubTokenName, { counts: Record<GithubWriteKind, number>; total: number; lastHour: number; cap: number; capSet?: boolean; queued: number; nextSlotAt: number | null }>();
       const ensure = (token: GithubTokenName) => {
         let entry = tokenMap.get(token);
         if (!entry) {
@@ -775,7 +828,9 @@ export function githubWriteLimiter(opts: GithubWriteLimiterOptions = {}) {
         if (b.used.length > 0 || b.reserved > 0 || b.queue.length > 0 || tokenMap.has(b.token)) {
           const entry = ensure(b.token);
           entry.lastHour += b.used.length + b.reserved;
-          entry.cap = b.lastCap;
+          // BOS-4424: companies share a token name here; the card shows the strictest cap any of them is held to.
+          entry.cap = entry.capSet ? Math.min(entry.cap, b.lastCap) : b.lastCap;
+          entry.capSet = true;
           entry.queued += b.queue.length;
           const headSlot = b.queue[0]?.nextSlotAt ?? null;
           if (headSlot !== null && (entry.nextSlotAt === null || headSlot < entry.nextSlotAt)) {

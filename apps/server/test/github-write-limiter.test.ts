@@ -13,6 +13,7 @@ import { dataHealthService } from "../src/services/data-health.js";
 import { gitHostService, type GitHostConfig } from "../src/services/git-hosts.js";
 import {
   ciBudgetWaitWords,
+  companyCapReader,
   DEFAULT_GITHUB_WRITES_PER_HOUR,
   githubWriteLimiter,
   projectCapReader,
@@ -356,6 +357,69 @@ describe("GitHub write hourly limiter (BOS-4241)", () => {
     expect(ran3).toBe(false);
     await clock.advanceTo(Date.UTC(2025, 0, 15, 9, 0, 0));
     expect(await p3).toBe(3);
+  });
+
+  // BOS-4424: a company's projects share its GitHub token, so the queue is held to the strictest cap any live project sets,
+  // whichever project's write is first, and the Health card shows that same cap.
+  it("BOS-4424: holds the company's queue to its strictest project cap and the Health card reports it", async () => {
+    const { db, close } = await openPglite();
+    cleanups.push(close);
+    const [co] = await db.insert(companies).values({ name: "Co", ticketPrefix: "BOS" }).returning();
+    const [loose] = await db.insert(projects).values({ companyId: co!.id, name: "Loose", githubWritesPerHour: 5 }).returning();
+    const [strict] = await db.insert(projects).values({ companyId: co!.id, name: "Strict", githubWritesPerHour: 2 }).returning();
+    const [unset] = await db.insert(projects).values({ companyId: co!.id, name: "Unset" }).returning();
+    // An archived project's setting no longer counts, and another company's never does.
+    await db.insert(projects).values({ companyId: co!.id, name: "Old", githubWritesPerHour: 1, archivedAt: new Date() });
+    const [other] = await db.insert(companies).values({ name: "Other", ticketPrefix: "OTH" }).returning();
+    await db.insert(projects).values({ companyId: other!.id, name: "Elsewhere", githubWritesPerHour: 1 });
+    expect(await companyCapReader(db)(co!.id)).toBe(2);
+    expect(await companyCapReader(db)(other!.id)).toBe(1);
+
+    const clock = fakeClock();
+    const limiter = githubWriteLimiter({ capForProject: projectCapReader(db), capForCompany: companyCapReader(db), windowMs: HOUR_MS, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    cleanups.push(() => limiter.close());
+    // The looser project's writes come first in the queue; the strict project's cap still holds the third one.
+    await limiter.run({ kind: "push", token: "GIT_CI_TOKEN", companyId: co!.id, projectId: loose!.id }, async () => 1);
+    await limiter.run({ kind: "push", token: "GIT_CI_TOKEN", companyId: co!.id, projectId: loose!.id }, async () => 2);
+    let ran3 = false;
+    const p3 = limiter.run({ kind: "push", token: "GIT_CI_TOKEN", companyId: co!.id, projectId: loose!.id }, async () => { ran3 = true; return 3; });
+    await waitFor(() => limiter.stats24h().queued === 1);
+    expect(ran3).toBe(false);
+    // A project with no cap of its own is held to the strictest one too.
+    const p4 = limiter.run({ kind: "push", token: "GIT_CI_TOKEN", companyId: co!.id, projectId: unset!.id }, async () => 4);
+    await waitFor(() => limiter.stats24h().queued === 2);
+
+    const read = async () => (await dataHealthService(db, { now: () => new Date(clock.now()), githubWrites: limiter }).read()).githubWrites.byToken.find((t) => t.token === "GIT_CI_TOKEN")!;
+    expect((await read()).cap).toBe(2);
+    // The owner raises the strict project's cap in Settings: the card follows at once, and the waiting writes go without
+    // waiting for the next slot, under the new strictest (5). The clock does not move.
+    await db.update(projects).set({ githubWritesPerHour: 8 }).where(eq(projects.id, strict!.id));
+    expect((await read()).cap).toBe(5);
+    expect(await p3).toBe(3);
+    expect(await p4).toBe(4);
+  });
+
+  it("BOS-4424: after a restart with only older writes, the Health card still reports the strictest cap", async () => {
+    const { db, close } = await openPglite();
+    cleanups.push(close);
+    const [co] = await db.insert(companies).values({ name: "Co", ticketPrefix: "BOS" }).returning();
+    const [other] = await db.insert(companies).values({ name: "Other", ticketPrefix: "OTH" }).returning();
+    const [proj] = await db.insert(projects).values({ companyId: co!.id, name: "App", githubWritesPerHour: 5 }).returning();
+    const [elsewhere] = await db.insert(projects).values({ companyId: other!.id, name: "Elsewhere", githubWritesPerHour: 7 }).returning();
+
+    const clock = fakeClock();
+    const hour = new Date(hourBucket(new Date(clock.now())).getTime() - 3 * HOUR_MS);
+    const write = { hour, tokenName: "GIT_CI_TOKEN", kind: "push", result: "ok", count: 1 };
+    await db.insert(githubCallCounts).values([
+      { ...write, companyId: co!.id, projectId: proj!.id },
+      { ...write, companyId: other!.id, projectId: elsewhere!.id },
+    ]);
+    const restarted = githubWriteLimiter({ capForProject: projectCapReader(db), capForCompany: companyCapReader(db), windowMs: HOUR_MS, now: clock.now, setTimer: clock.setTimer, clearTimer: clock.clearTimer });
+    cleanups.push(() => restarted.close());
+    await restarted.seedFromDb(db, clock.now());
+
+    const health = await dataHealthService(db, { now: () => new Date(clock.now()), githubWrites: restarted }).read();
+    expect(health.githubWrites.byToken).toMatchObject([{ token: "GIT_CI_TOKEN", lastHour: 0, cap: 5 }]);
   });
 
   it("criterion 3: Health API shows last 24 hours' writes per kind and token, and merge gate reports budget waits plainly", async () => {

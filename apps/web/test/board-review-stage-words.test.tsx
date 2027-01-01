@@ -83,6 +83,14 @@ describe("Review lane stage words (BOS-3742)", () => {
     expect(within(yourReview).getByTestId("owner-asks-lane-stage-words").textContent).toBe(meaning("waiting-for-you"));
   });
 
+  it("BOS-4423: a Being checked card says its GitHub run waits for budget, not that its quick check does", async () => {
+    stub([lane({ tickets: [card({ id: "t2", title: "Checking", reviewStage: "checking", checkLine: "waiting for its check", githubBudgetWait: "waiting for GitHub budget, next slot at 14:05 UTC" })] })]);
+    render(<Board companies={[company]} projectId="p1" go={() => {}} onCompaniesChanged={() => {}} />);
+    const checking = await screen.findByRole("region", { name: "Being checked" });
+    expect(checking.textContent).toContain("GitHub's CI before review is waiting for GitHub budget, next slot at 14:05 UTC. It starts by itself, and reviewers are woken when it passes.");
+    expect(checking.textContent).not.toContain("Quick check:");
+  });
+
   it("BOS-4231: a held-for-CI ticket says its quick check passed and why CI is held, and the lane hint explains it", async () => {
     stub([
       lane({
