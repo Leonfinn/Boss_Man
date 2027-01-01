@@ -121,7 +121,11 @@ describe.skipIf(!browser || !vite)("Roadmap milestone history (BOS-4925)", () =>
         await page.waitForSelector(".rm-obj", { timeout: 15_000 });
         // Before opening, the row points to the expanded list instead of repeating six ticket references.
         const collapsed = await page.evaluate(measure);
-        expect(collapsed.added[0]).toMatch(/^8 tickets \(25 points\) added since its date last changed on \w+ \d+ \(estimated\)\. Open this milestone to see the list\.$/);
+        const scopeDay = await page.evaluate((at: string) => new Date(at).toLocaleDateString(undefined, {
+          year: "numeric", month: "short", day: "numeric", timeZone: "UTC",
+        }), openOne.history.scope.at);
+        const summary = "8 tickets (25 points) added since its date last changed on " + scopeDay + " (estimated).";
+        expect(collapsed.added[0]).toBe(summary + " Open this milestone to see the list.");
         expect(collapsed.added[0]).not.toContain("BOS-101");
         // Open the first milestone to show its full history.
         await page.locator(".rm-rowbtn").first().click();
@@ -134,7 +138,7 @@ describe.skipIf(!browser || !vite)("Roadmap milestone history (BOS-4925)", () =>
         expect(got.outside, "nothing runs out of the card").toEqual([]);
         expect(overlap(got.boxes), "no history or added lines overlap").toEqual([]);
         expect(got.added[0]).toContain("added since its date last changed");
-        expect(got.added[0]).toBe("8 tickets (25 points) added since its date last changed on " + collapsed.added[0]!.match(/on ((?:\w+ \d+) \(estimated\))\./)![1]! + ".");
+        expect(got.added[0]).toBe(summary);
         expect(got.added[0]).not.toContain("Open this milestone to see the list.");
         expect(got.added[0]).not.toContain("BOS-101");
         expect(got.addedHeadings).toEqual(["Added tickets"]);

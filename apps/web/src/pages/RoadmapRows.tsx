@@ -234,14 +234,16 @@ export function ReasonText({ text, tickets }: { text: string; tickets: Array<{ r
 }
 
 const finishedOn = (m: RoadmapMilestone) => (m.finishedAt ? m.finishedAt.slice(0, 10) : null);
-const shortDay = (iso: string) => short(iso.slice(0, 10));
+// History stays readable years later, even when a milestone started and ended in the same year.
+const historyDate = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" });
+const historyDay = (iso: string) => historyDate.format(Date.parse(iso));
 const estimated = (on: boolean) => (on ? " (estimated)" : "");
 const countOf = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 const ADDED_TICKETS_SHOWN = 6;
 
 const addedSincePhrase = (h: NonNullable<RoadmapMilestone["history"]>): string | null => {
   if (!h.scope) return h.addedSince?.partial ? "since tracking began" : null;
-  const when = shortDay(h.scope.at);
+  const when = historyDay(h.scope.at);
   const est = estimated(h.scope.estimated);
   return h.scope.kind === "date_change" ? `since its date last changed on ${when}${est}` : `since its date was set on ${when}${est}`;
 };
@@ -291,8 +293,8 @@ export function historyLines(m: RoadmapMilestone): string[] {
   if (!h) return [];
   const lines: string[] = [];
   if (h.dateSetAt) {
-    const first = h.firstTargetDate ? short(h.firstTargetDate) : "none";
-    lines.push(`First target date ${first}, set on ${shortDay(h.dateSetAt)}${h.dateSetEstimated ? " (both estimated)" : ""}.`);
+    const first = h.firstTargetDate ? historyDay(h.firstTargetDate) : "none";
+    lines.push(`First target date ${first}, set on ${historyDay(h.dateSetAt)}${h.dateSetEstimated ? " (both estimated)" : ""}.`);
   } else if (m.targetDate || h.dateChanges.length > 0) {
     lines.push("When its first target date was set is not recorded.");
   } else {
@@ -301,19 +303,19 @@ export function historyLines(m: RoadmapMilestone): string[] {
   for (const c of h.dateChanges) {
     const what =
       c.oldDate && c.newDate
-        ? `date moved from ${short(c.oldDate)} to ${short(c.newDate)}`
+        ? `date moved from ${historyDay(c.oldDate)} to ${historyDay(c.newDate)}`
         : c.oldDate
-          ? `date ${short(c.oldDate)} removed`
+          ? `date ${historyDay(c.oldDate)} removed`
           : c.newDate
-            ? `date set to ${short(c.newDate)}`
+            ? `date set to ${historyDay(c.newDate)}`
             : "date changed";
-    const base = `${shortDay(c.at)}${estimated(c.estimated)}: ${what}${c.who ? ` by ${c.who}` : ""}`;
+    const base = `${historyDay(c.at)}${estimated(c.estimated)}: ${what}${c.who ? ` by ${c.who}` : ""}`;
     const reason = c.reason?.trim() ?? "";
     if (!reason) lines.push(`${base}.`);
     else lines.push(`${base}. Reason: ${reason}${/[.?!]$/.test(reason) ? "" : "."}`);
   }
   if (h.scope) {
-    const when = `when its date ${h.scope.kind === "date_change" ? "last changed" : "was set"} on ${shortDay(h.scope.at)}${estimated(h.scope.estimated)}`;
+    const when = `when its date ${h.scope.kind === "date_change" ? "last changed" : "was set"} on ${historyDay(h.scope.at)}${estimated(h.scope.estimated)}`;
     if (h.scope.ticketCount === 0) lines.push(`It had no tickets ${when}.`);
     else {
       const count = countOf(h.scope.ticketCount, "ticket", "tickets");
@@ -323,10 +325,10 @@ export function historyLines(m: RoadmapMilestone): string[] {
   }
   if (h.doneAt) {
     if (m.status === "done") {
-      lines.push(`The milestone became Done on ${shortDay(h.doneAt)}${estimated(h.doneEstimated)}.`);
-      if (h.lastFinishedAt && shortDay(h.lastFinishedAt) !== shortDay(h.doneAt))
-        lines.push(`Its last ticket finished on ${shortDay(h.lastFinishedAt)}${estimated(h.doneEstimated)}.`);
-    } else lines.push(`It was done on ${shortDay(h.doneAt)}${estimated(h.doneEstimated)}, but is not done now.`);
+      lines.push(`The milestone became Done on ${historyDay(h.doneAt)}${estimated(h.doneEstimated)}.`);
+      if (h.lastFinishedAt && h.lastFinishedAt.slice(0, 10) !== h.doneAt.slice(0, 10))
+        lines.push(`Its last ticket finished on ${historyDay(h.lastFinishedAt)}${estimated(h.doneEstimated)}.`);
+    } else lines.push(`It was done on ${historyDay(h.doneAt)}${estimated(h.doneEstimated)}, but is not done now.`);
   }
   return lines;
 }

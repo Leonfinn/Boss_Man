@@ -6,10 +6,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Company, MilestoneHistory, MilestoneStatus, RoadmapMilestone } from "../src/api";
 import { Roadmap } from "../src/pages/Roadmap";
 import { addedSinceText, historyLines } from "../src/pages/RoadmapRows";
-import { short } from "../src/short-date";
 import { stubFetchByUrl } from "./stub-fetch";
 
-const s = (day: string) => short(day);
+const s = (day: string) => new Date(day).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" });
 
 afterEach(() => {
   cleanup();
@@ -238,6 +237,26 @@ describe("milestone history on the Roadmap (BOS-4925)", () => {
     fireEvent.click(within(form).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(patches).toEqual([{ title: "Launch", targetDate: day(21), reason: "Waiting on a real install" }]));
     await waitFor(() => expect(screen.getByTestId("rm-history").textContent).toContain(`Reason: Waiting on a real install.`));
+  });
+
+  it("distinguishes the same calendar date a year apart for both moves and finishes", () => {
+    const year = new Date().getUTCFullYear();
+    const first = `${year - 1}-01-01`;
+    const next = `${year}-01-01`;
+    const at = `${first}T10:00:00.000Z`;
+    const lines = histOf({ status: "done", targetDate: next }, {
+      dateSetAt: at, firstTargetDate: first, dateSetEstimated: false,
+      dateChanges: [{ at, oldDate: first, newDate: next, who: "the owner", reason: null, estimated: false }],
+      scope: { at, kind: "date_change", ticketCount: 1, points: 3, estimated: false },
+      lastFinishedAt: `${first}T23:59:00.000Z`, doneAt: `${next}T00:01:00.000Z`,
+    });
+    expect(lines).toEqual([
+      `First target date ${s(first)}, set on ${s(first)}.`,
+      `${s(first)}: date moved from ${s(first)} to ${s(next)} by the owner.`,
+      `It had 1 ticket (3 points) when its date last changed on ${s(first)}.`,
+      `The milestone became Done on ${s(next)}.`,
+      `Its last ticket finished on ${s(first)}.`,
+    ]);
   });
 
   it("reads the history lines in every case: first date, date changes, scope and done", () => {
