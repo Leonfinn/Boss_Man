@@ -359,6 +359,8 @@ export function parseMilestoneReviewEntries(body: string): Array<{ at: Date; tex
 // Reviews sometimes omit punctuation. Keep the words after a colon, including the week number.
 const normaliseTitle = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 const shortTitle = (title: string) => normaliseTitle(title.split(":")[0]!);
+// A qualified successor can still be referred to by the original's bare name.
+const bareTitle = (title: string) => normaliseTitle(title.split(":")[0]!.replace(/\s*\([^)]*\)\s*$/, ""));
 
 // Older reviews omit everything after the colon. Require the whole cell or
 // bullet subject to match, and only when the name is unique in this company.
@@ -413,10 +415,23 @@ export function targetDateFromReviewEntry(entry: { at: Date; text: string }, tit
   for (const line of lines) {
     if (!line.trimStart().startsWith("|")) continue;
     const [, name, target] = line.split("|");
-    if (name && titleMatches(name, title, allowShort)) return datesOnLine(target ?? "", entry.at)[0]?.date ?? null;
+    if (!name) continue;
+    const created = name.match(/^\s*\*\*New:\*\*\s+(.+)$/i);
+    const matches = created
+      ? normaliseTitle(created[1]!) === normaliseTitle(title) || matchesShortTitle(normaliseTitle(created[1]!), title, allowShort)
+      : titleMatches(name, title, allowShort);
+    if (matches) return datesOnLine(target ?? "", entry.at)[0]?.date ?? null;
   }
   for (const line of lines) {
     if (line.trimStart().startsWith("|")) continue;
+    // Creation bullets put the target either immediately after the quoted
+    // title or after the objective and horizon. Ignore dates in later prose.
+    const creation = line.match(/^\s*-\s+(?:New milestone|\*\*New:)\s+"([^"]+)"(?:,\s*([^,]+),|\s*\([^,]+,[^,]+,\s*([^)]+)\))/i);
+    if (creation && normaliseTitle(creation[1]!) === normaliseTitle(title)) {
+      const field = (creation[2] ?? creation[3]!).trim();
+      const [target] = datesOnLine(field, entry.at);
+      if (target?.index === 0 && target.end === field.length) return target.date;
+    }
     // A rule or review can date a whole list. Require the milestone itself
     // to label a parenthesised target or be the subject of a dated move.
     const [first, second] = datesOnLine(line, entry.at);
@@ -583,7 +598,9 @@ async function recoverMilestones(db: Db, live?: { ids: string[]; oldDate?: strin
       if (prior) return false;
       const members = (await currentMilestoneMembers(tx, [m.id])).get(m.id) ?? [];
       const reviews = reviewsByCompany.get(m.companyId) ?? [];
-      const allowShort = !all.some((other) => other.companyId === m.companyId && other.id !== m.id && shortTitle(other.title) === shortTitle(m.title));
+      const short = shortTitle(m.title);
+      const allowShort = !all.some((other) => other.companyId === m.companyId && other.id !== m.id
+        && (shortTitle(other.title) === short || bareTitle(other.title) === short));
       const observations = reviews
         .map((r) => ({ at: r.at, targetDate: targetDateFromReviewEntry(r, m.title, allowShort) }))
         .filter((o): o is { at: Date; targetDate: string } => o.targetDate !== null);

@@ -416,6 +416,32 @@ describe("existing milestone history backfill (BOS-4925)", () => {
     expect(read(`Launch readiness forecast (${target})`)).toBeNull();
     expect(read(`Launch readiness (${target} forecast)`)).toBeNull();
     expect(read(`Launch readiness moved to ${target}`)).toBeNull();
+    expect(read(`| **New:** Launch readiness | ${target} |`, false)).toBeNull();
+    expect(read(`- New milestone "${title} extras", ${target}, Launch, Next.`)).toBeNull();
+    expect(read(`- New milestone "${title}", forecast ${target}, Launch, Next.`)).toBeNull();
+  });
+
+  it("keeps a qualified successor's target out of the original milestone", async () => {
+    const c = await setup();
+    const title = "Launch readiness: installer";
+    const [original, successor] = await c.db.insert(milestones).values([
+      { objectiveId: c.objective.id, title, targetDate: daysFromToday(2) },
+      { objectiveId: c.objective.id, title: "Launch readiness (moved from alpha): installer", targetDate: daysFromToday(9) },
+    ]).returning();
+    await c.db.insert(wikiPages).values({
+      companyId: c.company.id, slug: "product/milestone-review-log", title: "Reviews",
+      body: [
+        `### Review 1: ${reviewHeading(at(-8))}`,
+        `- **New: "${title}" (Alpha, Now, ${dayMonth(daysFromToday(2))}).**`,
+        `### Review 2: ${reviewHeading(at(-5))}`,
+        `| Launch readiness (moved from alpha) | ${daysFromToday(9)} |`,
+        `### Review 3: ${reviewHeading(at(-2))}`,
+        `| Launch readiness | ${daysFromToday(9)} |`,
+      ].join("\n"),
+    });
+    expect((await backfillMilestoneHistory(c.db)).applied).toBe(true);
+    expect(await c.history(original!.id)).toMatchObject([{ at: at(-8), newDate: daysFromToday(2), estimated: true }]);
+    expect(await c.history(successor!.id)).toMatchObject([{ at: at(-5), newDate: daysFromToday(9), estimated: true }]);
   });
 
   it("keeps a confirmed move even if the first observation already shows its destination", () => {

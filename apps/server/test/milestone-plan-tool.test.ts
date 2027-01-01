@@ -160,12 +160,20 @@ describe("the CEO's plan for a milestone (BOS-2627)", () => {
     }
   });
 
-  it("uses the first short bullet before a repeated table target on both reads across restarts", async () => {
+  it.each(["short bullet", "comma", "parentheses", "new row"])("keeps the first target (%s) on both reads across restarts", async (format) => {
     const date = (offset: number) => new Date(daysFromToday(offset) + "T21:05:00Z");
     const heading = (offset: number) => date(offset).toUTCString().slice(5, 16) + ", 21:05 UTC";
     const name = "People find the app in search";
+    const title = name + ": weekly reports";
+    const day = date(10).toUTCString().slice(5, 11);
+    const first = {
+      "short bullet": `- **${name} (${day}): realistic, 14 points left.**`,
+      comma: `- New milestone "${title}", ${day}, Launch public beta, Next.`,
+      parentheses: `- New milestone "${title}" (Launch public beta, Now, ${day}).`,
+      "new row": `| **New:** ${name} | ${day} | (new) | ${daysFromToday(15)} |`,
+    }[format];
     const targetDate = daysFromToday(10);
-    const [ms] = await ctx.db.insert(milestones).values({ objectiveId: ctx.objective.id, title: name + ": weekly reports", targetDate }).returning();
+    const [ms] = await ctx.db.insert(milestones).values({ objectiveId: ctx.objective.id, title, targetDate }).returning();
     const [added] = await ctx.db.insert(ticketsTable).values({
       companyId: ctx.company.id, projectId: ctx.project.id, number: 3, title: "Between reviews",
       milestoneId: ms!.id, size: 3, createdAt: date(-4), stateChangedAt: date(-4), systemState: "in_progress",
@@ -174,7 +182,7 @@ describe("the CEO's plan for a milestone (BOS-2627)", () => {
       companyId: ctx.company.id, slug: "product/milestone-review-log", title: "Milestone review log",
       body: [
         `### Review 5: ${heading(-5)}`,
-        `- **${name} (${date(10).toUTCString().slice(5, 11)}): realistic, 14 points left.**`,
+        first,
         `### Review 6: ${heading(-2)}`,
         `| ${name} | ${targetDate} | On track |`,
       ].join("\n"),
