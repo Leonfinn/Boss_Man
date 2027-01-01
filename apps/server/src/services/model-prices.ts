@@ -640,7 +640,7 @@ export function unreadPricesCard(companyId: string, u: PriceUnread): Record<stri
 }
 
 /** The CEO's card for a held price (one per company, provider and model; a repeat folds into it). */
-export function heldPriceCard(companyId: string, h: PriceHeld): Record<string, unknown> {
+export function heldPriceCard(companyId: string, h: PriceHeld): import("./alert-ladder.js").AlertInput & { dedupeKey: string } {
   const rateText = (rate: number) => rate > 0 && rate < 0.000001
     ? `$${rate.toLocaleString("en-US", { maximumSignificantDigits: 6, useGrouping: false })}`
     : priceText(rate);

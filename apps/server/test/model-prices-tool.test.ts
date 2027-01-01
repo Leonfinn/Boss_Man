@@ -117,7 +117,14 @@ describe("a held price", () => {
     clock.at += 86_400_000;
     await ctx.modelPrices.refreshAll();
     expect((await ctx.db.select().from(modelPrices))[0]).toMatchObject({ inputPerM: 1.1, heldInputPerM: null, rejectedInputPerM: 5 });
-    expect(await heldCards()).toHaveLength(1);
+    const [previousCard] = await heldCards();
+    page = table([["ergo", "$5.00", "$0.01", "$3.30"], ...filler]);
+    clock.at += 86_400_000;
+    await ctx.modelPrices.refreshAll();
+    expect(await heldCards()).toEqual([expect.objectContaining({
+      id: previousCard!.id,
+      question: expect.stringContaining("$5.00 in / $3.30 out / $0.01 cache read / $0 cache write"),
+    })]);
   });
 
   it("says plainly when nothing is held, and refuses a decision with no model", async () => {

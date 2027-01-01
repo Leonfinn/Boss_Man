@@ -597,8 +597,8 @@ export async function pricedCoverage(db: Db, where: ReturnType<typeof and>): Pro
  */
 export function coverageFromRows(rows: ReadonlyArray<{ model: string | null; provider?: string | null; check: string | null; n: number | string; tokens: number | string }>, pending: PendingPrices = []): PricedCoverage {
   const out: PricedCoverage = { runs: 0, pricedRuns: 0, unpricedRuns: 0, unpricedModels: [], unpricedTokens: 0 };
-  const lookingUp = new Set<string>();
-  const unknown = new Set<string>();
+  const lookingUp = new Set<string>(); // not state: coverage for this call
+  const unknown = new Set<string>(); // not state: coverage for this call
   for (const r of rows) {
     const n = Number(r.n);
     out.runs += n;

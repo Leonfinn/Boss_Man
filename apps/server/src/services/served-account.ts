@@ -90,7 +90,7 @@ export async function servedAccounts(db: Db, rows: readonly { id: string; fundin
   }
   const accounts = ids.size ? await db.select({ id: fundingSources.id, name: fundingSources.name, kind: fundingSources.kind, provider: fundingSources.provider }).from(fundingSources).where(inArray(fundingSources.id, [...ids])) : [];
   const byId = new Map(accounts.map((a) => [a.id, a]));
-  const out = new Map<string, (typeof accounts)[number]>();
+  const out = new Map<string, (typeof accounts)[number]>(); // not state: a local built and returned within this call
   for (const [runId, id] of served) {
     const a = byId.get(id);
     if (a) out.set(runId, a);

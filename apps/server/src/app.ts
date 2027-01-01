@@ -1767,8 +1767,16 @@ export async function buildApp(opts: AppOptions) {
     onHeld: async (h) => {
       const companyId = await serverCo();
       if (!companyId) return false;
-      await alerts.raise(heldPriceCard(companyId, h) as Parameters<typeof alerts.raise>[0]);
-      return true;
+      const card = heldPriceCard(companyId, h);
+      const raised = await alerts.raise(card);
+      if (raised) return true;
+      // A new proposal can arrive before the previous card has been cleared.
+      const [updated] = await db.update(decisions).set({
+        question: card.question,
+        context: sql`jsonb_set(${decisions.context}, '{items}', ${JSON.stringify([{ question: card.question, at: (opts.now?.() ?? new Date()).toISOString() }])}::jsonb)`,
+      }).where(and(eq(decisions.companyId, companyId), eq(decisions.dedupeKey, card.dedupeKey), eq(decisions.status, "open")))
+        .returning({ id: decisions.id });
+      return !!updated;
     },
     onUnread: async (u) => {
       const companyIds = await companiesUsingPrice(db, { provider: u.provider });
