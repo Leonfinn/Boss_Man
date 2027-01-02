@@ -409,10 +409,10 @@ describe("the changed-files gate check-quick runs", () => {
     // placeholder put in the block must be reported on a page the block is included in, which proves those pages were built
     // and read (the block feeds the three host install pages, not, say, the FAQ).
     const topRoot = tempRepo("changed-block-");
-    cpSync(path.join(root, "apps", "site"), path.join(topRoot, "apps", "site"), { recursive: true });
-    // The build reads a little from the repo root and docs/ too (CHANGELOG.md, docs/promo/facts.json), so copy those as well.
-    cpSync(path.join(root, "docs"), path.join(topRoot, "docs"), { recursive: true });
-    cpSync(path.join(root, "CHANGELOG.md"), path.join(topRoot, "CHANGELOG.md"));
+    // Match check-quick.sh's archive, including the shared permission wording imported by the site build.
+    for (const input of ["apps/site", "docs", "README.md", "CHANGELOG.md", "packages/shared/src"]) {
+      cpSync(path.join(root, input), path.join(topRoot, input), { recursive: true });
+    }
     const block = path.join(topRoot, "apps", "site", "src", "guides", "_shared", "install", "get-the-files.md");
     writeFileSync(block, readFileSync(block, "utf8") + "\n```sh Run in the boss-man folder\ncurl -fsS http://<my-server>:3100/api/ready\n```\n");
     const problems = await check({ changed: "M\tapps/site/src/guides/_shared/install/get-the-files.md", dist, topRoot });
