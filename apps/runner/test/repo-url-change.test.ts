@@ -229,22 +229,31 @@ describe("changed project repo address (BOS-4840)", () => {
     }
 
     // 9. mergeLineConflicts, carried, signoffCovers, migrations, adoptMerge all fetch from the new upstream.
-    for (const kind of ["mergeLine", "carried", "covers", "migrations", "adoptMerge"] as const) {
-      const { ws, copy, newUp, repo } = await setupJob();
-      const head = git(copy.path, "rev-parse", "HEAD");
-      if (kind === "mergeLine") {
-        await ws.mergeLineConflicts({ projectId: PROJECT_ID, ticketId: TICKET_ID, repoUrl: newUp.bare }, "main", [{ ticketId: TICKET_B_ID, branch: `bossman/${TICKET_B_ID}` }]);
-      } else if (kind === "carried") {
-        await ws.carried({ projectId: PROJECT_ID, ticketId: TICKET_ID, repoUrl: newUp.bare }, "main", [{ ticketId: TICKET_B_ID, branch: `bossman/${TICKET_B_ID}` }]);
-      } else if (kind === "covers") {
-        await ws.signoffCovers({ projectId: PROJECT_ID, ticketId: TICKET_ID, repoUrl: newUp.bare }, "main", head);
-      } else if (kind === "migrations") {
-        await ws.migrations({ projectId: PROJECT_ID, ticketId: TICKET_ID, repoUrl: newUp.bare }, "main", []);
-      } else if (kind === "adoptMerge") {
-        await ws.adoptMerge({ projectId: PROJECT_ID, ticketId: TICKET_ID, repoUrl: newUp.bare }, "main");
+    {
+      // One new upstream serves all five read-only lookups, so each case doesn't fork its own (squeeze speed).
+      const kindsUp = forkBareUpstream(oldUp.bare, "kinds");
+      for (const kind of ["mergeLine", "carried", "covers", "migrations", "adoptMerge"] as const) {
+        const ws = new Workspaces(tempDir("bm-ws-"));
+        const copy = await ws.ensure({ projectId: PROJECT_ID, ticketId: TICKET_ID, repoUrl: oldUp.bare, baseRef: "main" });
+        writeFileSync(path.join(copy.path, "work.txt"), "branch work\n");
+        git(copy.path, "add", "work.txt");
+        git(copy.path, "commit", "-q", "-m", "branch work");
+        const repo = ws.repoDir(PROJECT_ID);
+        const head = git(copy.path, "rev-parse", "HEAD");
+        if (kind === "mergeLine") {
+          await ws.mergeLineConflicts({ projectId: PROJECT_ID, ticketId: TICKET_ID, repoUrl: kindsUp.bare }, "main", [{ ticketId: TICKET_B_ID, branch: `bossman/${TICKET_B_ID}` }]);
+        } else if (kind === "carried") {
+          await ws.carried({ projectId: PROJECT_ID, ticketId: TICKET_ID, repoUrl: kindsUp.bare }, "main", [{ ticketId: TICKET_B_ID, branch: `bossman/${TICKET_B_ID}` }]);
+        } else if (kind === "covers") {
+          await ws.signoffCovers({ projectId: PROJECT_ID, ticketId: TICKET_ID, repoUrl: kindsUp.bare }, "main", head);
+        } else if (kind === "migrations") {
+          await ws.migrations({ projectId: PROJECT_ID, ticketId: TICKET_ID, repoUrl: kindsUp.bare }, "main", []);
+        } else if (kind === "adoptMerge") {
+          await ws.adoptMerge({ projectId: PROJECT_ID, ticketId: TICKET_ID, repoUrl: kindsUp.bare }, "main");
+        }
+        expect(git(repo, "rev-parse", "refs/remotes/origin/main")).toBe(kindsUp.tip);
+        expect(git(repo, "config", "--get-all", "remote.origin.url")).toBe(kindsUp.bare);
       }
-      expect(git(repo, "rev-parse", "refs/remotes/origin/main")).toBe(newUp.tip);
-      expect(git(repo, "config", "--get-all", "remote.origin.url")).toBe(newUp.bare);
     }
 
     // 10. secretScan fetches from the new upstream before scanning.
@@ -262,6 +271,33 @@ describe("changed project repo address (BOS-4840)", () => {
       expect(scan.scanned).toBe(newUp.tip);
       expect(git(ws.repoDir(PROJECT_ID), "config", "--get-all", "remote.origin.url")).toBe(newUp.bare);
     }
+  }, 120_000);
+
+  // BOS-5053: kept out of the multi-job suite above so its own setup stays fast under the default test timeout.
+  it("landed takes up a changed repo address even after a failed fetch cached for the old one", async () => {
+    const oldUp = makeBareUpstream("old-landed");
+    const ws = new Workspaces(tempDir("bm-ws-"));
+    const copy = await ws.ensure({ projectId: PROJECT_ID, ticketId: TICKET_ID, repoUrl: oldUp.bare, baseRef: "main" });
+    writeFileSync(path.join(copy.path, "work.txt"), "branch work\n");
+    git(copy.path, "add", "work.txt");
+    git(copy.path, "commit", "-q", "-m", "branch work");
+    const head = git(copy.path, "rev-parse", "HEAD");
+    const newUp = forkBareUpstream(oldUp.bare, "landed");
+    renameSync(oldUp.bare, `${oldUp.bare}.gone`);
+    const internals = ws as unknown as { lastFetchOkAt: Map<string, number>; landedFetchFailed: Map<string, unknown> };
+    internals.lastFetchOkAt.clear();
+    internals.landedFetchFailed.clear();
+    const failed = await ws.landed({ projectId: PROJECT_ID, ticketId: TICKET_ID, repoUrl: oldUp.bare }, "main");
+    expect(failed.inDefaultBranch).toBe(false);
+    expect(failed.staleBase).toMatch(/fetching origin/);
+    expect(failed.staleScope).toBe("project");
+
+    const out = await ws.landed({ projectId: PROJECT_ID, ticketId: TICKET_ID, repoUrl: newUp.bare }, "main");
+    expect(out.head).toBe(head);
+    expect(out.staleBase).toBeUndefined();
+    expect(out.inDefaultBranch).toBe(false);
+    expect(git(ws.repoDir(PROJECT_ID), "rev-parse", "refs/remotes/origin/main")).toBe(newUp.tip);
+    expect(git(ws.repoDir(PROJECT_ID), "config", "--get-all", "remote.origin.url")).toBe(newUp.bare);
   });
 
   it("self-heals a pre-fix shared repo whose .url already matches but remote.origin.url still holds the old address", async () => {

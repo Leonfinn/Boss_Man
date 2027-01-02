@@ -33,7 +33,7 @@ import { composeReviewDiff, createStageTracker, CHECK_BUNDLE_MAX_HAVES, CHECK_TO
 import { addGitConfig, checkQueueEnv, checkQueueGrant, fencedCommand, fenceProfile, repoGrant, shortTmpName, webkitMediaGrant, type FenceLevel } from "./fence.js";
 import { runFencedCleanup, type MendCopyResult } from "./fenced-cleanup.js";
 import type { SecretScanResult, TrialMergeAhead, TrialMergeItem, TrialMergeResult } from "@boss-man/shared";
-import { realClashFiles, TRIAL_MERGE_BUDGET_MS, TRIAL_MERGE_FETCH_FRESH_MS, TRIAL_MERGE_FILES_MAX, TRIAL_MERGE_PATH_MAX } from "@boss-man/shared";
+import { realClashFiles, TRIAL_MERGE_BUDGET_MS, TRIAL_MERGE_FETCH_FRESH_MS, TRIAL_MERGE_FILES_MAX, TRIAL_MERGE_PATH_MAX, type WorkspaceLanded } from "@boss-man/shared";
 import { damagedCopy, GitConfigGuard, PlainGitError } from "./git-config-guard.js";
 import { clearUnsafeGitConfig, copyNeedsNoMend, isConfigPath, openCopy, openFolder, removeEntrySafe, type ConfigResetResult, type ReviewedEntry, type ReviewedFiles } from "./protected-files.js";
 import { asLeft, onDisk, readSetAside, same, writeSetAside, type SetAside } from "./set-aside.js";
@@ -71,6 +71,10 @@ export const RUN_START_FETCH_TIMEOUT_MS = 60_000;
 export const FETCH_TIMEOUT_MS = 60_000;
 /** A trial merge's fetch (BOS-4470): short, because the server's sweep step waits for the answer and can do without a newer main. */
 export const TRIAL_FETCH_TIMEOUT_MS = 10_000;
+/** BOS-5053: a landed-check fetch is short too, so it fits inside the sweep step's 20 s limit if the remote stalls. */
+export const LANDED_FETCH_TIMEOUT_MS = 5_000;
+/** BOS-5053: reuse a repo fetch this recent across the several tickets one sweep pass checks. */
+export const LANDED_FETCH_FRESH_MS = 10_000;
 
 /** Runs a command in its own process group, killed whole at the timeout; output kept to the last 4 KB. Never rejects on exit. */
 function runGroup(bin: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<{ code: number | null; timedOut: boolean; output: string }> {
@@ -430,6 +434,10 @@ export class Workspaces {
 
   /** When each shared repo last fetched, or a trial merge last tried to, by repo folder (BOS-4470): a trial merge skips a fresh one. In memory: a restart costs one more fetch. */
   private lastFetchAt = new Map<string, number>();
+  /** When each shared repo last fetched successfully (BOS-5053): a landed check reuses any recent fetch, including a merge's or a run start's. */
+  private lastFetchOkAt = new Map<string, number>();
+  /** A landed check's recent failed fetch, cached briefly so a stalled remote isn't retried under the repo lock for every ticket (BOS-5053). */
+  private landedFetchFailed = new Map<string, { at: number; reason: string }>();
 
   /** BOS-4840: last repo address confirmed in both .url and the bare repo's config, keyed by repo folder. */
   private syncedOriginUrl = new Map<string, { url: string; hash: string | null }>();
@@ -544,8 +552,10 @@ export class Workspaces {
     const prev = existsSync(file) ? readFileSync(file, "utf8") : null;
     if (prev !== url) {
       writeFileSync(file, url);
-      // A new upstream invalidates the cached fetch time so the next trial merge fetches from it.
+      // A new upstream invalidates the cached fetch times so the next fetch comes from it.
       if (prev !== null) this.lastFetchAt.delete(repo);
+      this.lastFetchOkAt.delete(repo);
+      this.landedFetchFailed.delete(repo);
     }
     const configPath = path.join(repo, "config");
     const hash = this.configFingerprint(configPath);
@@ -601,7 +611,10 @@ export class Workspaces {
    */
   private async fetchOrigin(repo: string, auth: Record<string, string>, timeoutMs: number, tags = false) {
     await this.git(["fetch", "--quiet", "--prune", await this.remoteUrl(repo), "+refs/heads/*:refs/remotes/origin/*", ...(tags ? ["+refs/tags/*:refs/tags/*"] : [])], { cwd: repo, env: auth, timeoutMs });
-    this.lastFetchAt.set(repo, Date.now());
+    const now = Date.now();
+    this.lastFetchAt.set(repo, now);
+    this.lastFetchOkAt.set(repo, now);
+    this.landedFetchFailed.delete(repo);
     // Every fetch keeps the agents' view current; a failure there never fails the caller (a merge, a check).
     await this.writeOriginView(repo).catch((err: unknown) => console.warn(`[runner] couldn't update ${repo}'s origin view (BOS-853): ${firstLine(err)}`));
   }
@@ -1303,6 +1316,174 @@ export class Workspaces {
     }
   }
 
+  /**
+   * BOS-5053: whether the ticket's branch head is already in the fetched default branch, and if so the commit that
+   * brought it in and the files of a merge commit. Read-only: no reopen, syncBranch, status, add or diff, so it never
+   * rebuilds a released copy or waits on a full diff; a recent successful fetch of the repo (from any operation) is
+   * reused, and a failed fetch is cached briefly so a stalled remote isn't retried for every ticket. The fetch runs
+   * under the repo lock with a short timeout; the comparison and landedOn run outside it. A failure comes back as
+   * staleBase, never as "not landed". `staleScope` separates project-wide fetch/base failures from ticket-local head or
+   * comparison failures, so one old ticket with no branch on this runner cannot skip the rest of the project.
+   * On a positive ancestry answer only, it also requires the branch to have moved past its recorded start and the
+   * ticket's work to be clean (no uncommitted edits in a live copy, no saved patch from a released copy): `clean: true`
+   * is affirmative evidence that recording the merge cannot close a ticket with work outstanding. The head is read after
+   * the fetch and re-read after the clean checks, so a commit or release during the check defers instead of closing at a
+   * stale head.
+   */
+  async landed(spec: Pick<WorkspaceSpec, "projectId" | "ticketId"> & { repoUrl?: string }, baseRef: string, secrets: Record<string, string | undefined> = {}): Promise<WorkspaceLanded> {
+    const repo = this.repoDir(spec.projectId);
+    const stale = (scope: "project" | "ticket", step: string, err: unknown): WorkspaceLanded => ({
+      head: "",
+      inDefaultBranch: false,
+      staleBase: `${step}: ${firstLine(err)}`.slice(0, 300),
+      staleScope: scope,
+    });
+    const dir = this.ticketDir(spec.ticketId);
+    // A missing branch or workspace is ticket-local; fail before fetching so it is never reported as the project's fetch fault.
+    const stepHead = "reading the branch head";
+    try {
+      await this.head(spec);
+    } catch (err) {
+      return stale("ticket", stepHead, err);
+    }
+    const opts = existsSync(path.join(dir, ".git")) ? { cwd: dir, repo } : { cwd: repo };
+    const stepFetch = "fetching origin";
+    const stepSync = "taking up the repo address";
+    const url = spec.repoUrl?.trim();
+    // BOS-4840: take up a changed project repo address before using cached fetch times or fetching. Only take
+    // the repo lock when the address or the shared repo's config actually needs syncing, so a fresh cached
+    // fetch still avoids waiting behind a merge that holds the lock.
+    if (url && !url.startsWith("-") && existsSync(path.join(repo, "HEAD"))) {
+      const file = this.urlFile(repo);
+      const recorded = existsSync(file) ? readFileSync(file, "utf8") : null;
+      const cached = this.syncedOriginUrl.get(repo);
+      const hash = this.configFingerprint(path.join(repo, "config"));
+      const inStep = recorded === url && cached !== undefined && cached.url === url && cached.hash !== null && cached.hash === hash;
+      if (!inStep) {
+        try {
+          await this.withRepoLock(spec.projectId, () => this.syncRepoUrl(repo, url));
+        } catch (err) {
+          return stale("project", stepSync, err);
+        }
+      }
+    }
+    const now = Date.now();
+    const failed = this.landedFetchFailed.get(repo);
+    if (failed && now - failed.at <= LANDED_FETCH_FRESH_MS) return stale("project", stepFetch, failed.reason);
+    let tip: string;
+    if (now - (this.lastFetchOkAt.get(repo) ?? 0) <= LANDED_FETCH_FRESH_MS) {
+      try {
+        tip = await this.git(["rev-parse", "--verify", `refs/remotes/origin/${baseRef}^{commit}`], { cwd: repo });
+      } catch (err) {
+        return stale("project", stepFetch, err);
+      }
+    } else {
+      try {
+        tip = await this.withRepoLock(spec.projectId, async () => {
+          await this.syncRepoUrl(repo, spec.repoUrl);
+          // Re-check under the lock: a merge or run start may have just fetched this repo while we waited.
+          const at = Date.now();
+          const cachedFail = this.landedFetchFailed.get(repo);
+          if (cachedFail && at - cachedFail.at <= LANDED_FETCH_FRESH_MS) throw new Error(cachedFail.reason);
+          const cachedOk = this.lastFetchOkAt.get(repo);
+          if (!(cachedOk !== undefined && at - cachedOk <= LANDED_FETCH_FRESH_MS)) {
+            const attemptAt = Date.now();
+            try {
+              await this.fetchOrigin(repo, gitAuthEnv(secrets), Math.min(this.fetchTimeoutMs, LANDED_FETCH_TIMEOUT_MS));
+            } catch (err) {
+              this.landedFetchFailed.set(repo, { at: attemptAt, reason: firstLine(err) });
+              throw err;
+            }
+          }
+          return this.git(["rev-parse", "--verify", `refs/remotes/origin/${baseRef}^{commit}`], { cwd: repo });
+        });
+      } catch (err) {
+        return stale("project", stepFetch, err);
+      }
+    }
+    // BOS-5053 review: read the branch head after the fetch, so a commit made while the fetch ran is not missed.
+    let head: string;
+    try {
+      head = await this.head(spec);
+    } catch (err) {
+      return stale("ticket", stepHead, err);
+    }
+    const stepCompare = `comparing head with origin/${baseRef}`;
+    try {
+      const ancestor = await this.gitCode(["merge-base", "--is-ancestor", head, tip], opts);
+      if (ancestor.code === 1) return { head, inDefaultBranch: false };
+      if (ancestor.code !== 0) {
+        return {
+          head,
+          inDefaultBranch: false,
+          staleBase: `${stepCompare}: git merge-base failed (exit ${ancestor.code}): ${firstLine(ancestor.stderr)}`.slice(0, 300),
+          staleScope: "ticket",
+        };
+      }
+      const mergedInto = await this.landedOn(repo, dir, head, tip);
+      if (!mergedInto) return { head, inDefaultBranch: true };
+      // BOS-5053 review: check the ticket's work only on a positive answer, so the common negative path stays cheap.
+      const stepStart = "reading the ticket's recorded start";
+      let recorded: string;
+      try {
+        recorded = await this.git(["config", "--get", `bossman.ticket-${spec.ticketId}.base`], { cwd: repo });
+      } catch (err) {
+        return { head, inDefaultBranch: false, staleBase: `${stepStart}: ${firstLine(err)}`.slice(0, 300), staleScope: "ticket" };
+      }
+      if (!recorded) {
+        return { head, inDefaultBranch: false, staleBase: `${stepStart}: no recorded start commit for this ticket`, staleScope: "ticket" };
+      }
+      if (head === recorded) {
+        return { head, inDefaultBranch: true, mergedInto, clean: false, outstanding: `the branch is still at its recorded starting commit ${recorded.slice(0, 12)}` };
+      }
+      if (existsSync(this.patchFile(spec.ticketId))) {
+        return { head, inDefaultBranch: true, mergedInto, clean: false, outstanding: "the released copy has a saved patch of uncommitted work" };
+      }
+      if (await this.hasCopy(dir)) {
+        let dirty: Uncommitted | null;
+        try {
+          dirty = await this.uncommittedReadOnly(repo, dir);
+        } catch (err) {
+          return { head, inDefaultBranch: false, staleBase: `checking the ticket's copy: ${firstLine(err)}`.slice(0, 300), staleScope: "ticket" };
+        }
+        if (dirty) {
+          const all = [...new Set([...dirty.files, ...(dirty.foreign ?? [])])];
+          const shown = all.slice(0, 5).join(", ");
+          return {
+            head,
+            inDefaultBranch: true,
+            mergedInto,
+            clean: false,
+            outstanding: `the copy has work not on its branch: ${shown || "unlisted files"}${all.length > 5 ? ` and ${all.length - 5} more` : ""}`,
+          };
+        }
+      }
+      // BOS-5053 review: the clean checks ran against `head`; if a commit or release landed during them, defer so the
+      // ticket is never closed at a head that moved (or with a patch just saved) while it was being checked.
+      const stepAfter = "rechecking the branch head";
+      let after: string;
+      try {
+        after = await this.head(spec);
+      } catch (err) {
+        return { head, inDefaultBranch: false, staleBase: `${stepAfter}: ${firstLine(err)}`.slice(0, 300), staleScope: "ticket" };
+      }
+      if (after !== head) {
+        return {
+          head: after,
+          inDefaultBranch: false,
+          staleBase: `${stepAfter}: the branch moved from ${head.slice(0, 12)} to ${after.slice(0, 12)} while its landed check ran`,
+          staleScope: "ticket",
+        };
+      }
+      if (existsSync(this.patchFile(spec.ticketId))) {
+        return { head, inDefaultBranch: true, mergedInto, clean: false, outstanding: "the released copy has a saved patch of uncommitted work" };
+      }
+      return { head, inDefaultBranch: true, mergedInto, clean: true };
+    } catch (err) {
+      return { head, inDefaultBranch: false, staleBase: `${stepCompare}: ${firstLine(err)}`.slice(0, 300), staleScope: "ticket" };
+    }
+  }
+
   private async cloneIfMissing(spec: Pick<WorkspaceSpec, "projectId" | "repoUrl">, auth: Record<string, string>) {
     const repo = this.repoDir(spec.projectId);
     if (existsSync(path.join(repo, "HEAD"))) return this.syncRepoUrl(repo, spec.repoUrl);
@@ -1961,15 +2142,16 @@ export class Workspaces {
    */
   private async landedOn(repo: string, dir: string, head: string, tip: string): Promise<{ commit: string; files?: string[] } | null> {
     try {
-      if ((await this.gitCode(["merge-base", "--is-ancestor", head, tip], { cwd: dir, repo })).code !== 0) return null;
+      const opts = existsSync(path.join(dir, ".git")) ? { cwd: dir, repo } : { cwd: repo };
+      if ((await this.gitCode(["merge-base", "--is-ancestor", head, tip], opts)).code !== 0) return null;
       if (head === tip) return { commit: head };
-      const line = (await this.git(["rev-list", "--first-parent", "--ancestry-path", `${head}..${tip}`], { cwd: dir, repo })).split("\n").filter(Boolean);
+      const line = (await this.git(["rev-list", "--first-parent", "--ancestry-path", `${head}..${tip}`], opts)).split("\n").filter(Boolean);
       const first = line[line.length - 1];
       if (!first) return { commit: head };
-      const parents = (await this.git(["rev-list", "--parents", "-n", "1", first], { cwd: dir, repo })).split(" ").slice(1);
+      const parents = (await this.git(["rev-list", "--parents", "-n", "1", first], opts)).split(" ").slice(1);
       // The first commit of the target's own line that holds head: a merge of the branch when head isn't its first parent.
       if (parents[0] === head || parents.length < 2) return { commit: head };
-      const names = await this.git(["diff", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", parents[0]!, first], { cwd: dir, repo });
+      const names = await this.git(["diff", "--name-only", "--no-renames", "--no-ext-diff", "--no-textconv", parents[0]!, first], opts);
       return { commit: first, files: names ? names.split("\n") : [] };
     } catch {
       return null;

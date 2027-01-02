@@ -489,6 +489,13 @@ export const RunnerCommand = z.discriminatedUnion("type", [
    * "branch-state" feature; answered with WorkspaceBranchState.
    */
   z.object({ type: z.literal("workspace.branchState"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, repoUrl: z.string().min(1).optional(), baseRef: z.string().min(1).max(200) }),
+  /**
+   * BOS-5053: whether the ticket's branch head is already in the fetched default branch, and when it is, the commit that
+   * brought it in and (for a merge commit) the files it changed. Read-only: no reopen, sync, status, add or full diff, so
+   * the landed-unrecorded sweep never waits on a ticket copy rebuild or diff. Sent only to runners with the "landed-check"
+   * feature; answered with WorkspaceLanded.
+   */
+  z.object({ type: z.literal("workspace.landed"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, repoUrl: z.string().min(1).optional(), baseRef: z.string().min(1).max(200) }),
   /** Reads one file of a ticket's work: its worktree if it has one here, else its branch (R77). */
   z.object({ type: z.literal("workspace.file"), requestId: z.string(), projectId: Uuid, ticketId: Uuid, path: z.string().min(1).max(500) }),
   /** An image (a screenshot) from the ticket's working folder, to attach to the ticket; the reply carries it as base64. */
@@ -660,6 +667,7 @@ export type RunnerCommand = z.infer<typeof RunnerCommand>;
 export const REPO_URL_COMMAND_TYPES = [
   "workspace.diff",
   "workspace.branchState",
+  "workspace.landed",
   "workspace.migrations",
   "workspace.clash",
   "workspace.mergeLine",
@@ -792,8 +800,8 @@ export type RunSetupStep = Extract<RunnerMessage, { type: "run.setup" }>["step"]
 /** BOS-4404: how often a run still setting up repeats its step. */
 export const RUN_SETUP_REPEAT_MS = 30_000;
 
-/** Runner features (hello.features). "review-copy": run.start's workspace.review gives a reviewer its own copy. "addons": answers addons.check (docs/12). "carried-check": answers workspace.carried (BOS-130). "fence": honours run.start's fence and sends runner.sandbox (BOS-321). "check-jobs": runs server-queued checks (DR-003). "clash-check": answers workspace.clash (BOS-426). "signoff-covers": answers the sign-off covers check. "deploy-tag": answers workspace.resolve and workspace.tag (DR-033). "ci-publish": workspace.merge's "publish" and "unpublish" phases and its expectTree (BOS-1070); an older runner would read an unknown phase as a plain merge, so the server only sends them to a runner that says this. "merge-base": honours workspace.merge's base and expectBase (BOS-1366; an older runner's zod would silently drop them). "merge-conflicts": answers workspace.mergeLine (BOS-1411). "merge-pin": honours workspace.merge's and workspace.push's pin and names the branch commit (branchSha) in its prepared answer (BOS-1413); the server sends no pin to a runner without it. A check worker (BOS-1435) announces WORKER_FEATURES instead. "check-bundle" (BOS-1436): on a runner, answers check.bundle (packs a job's code for a worker); on a worker, fetches it. A worker gets jobs only when both have it. "ci-publish-scan" (BOS-1664): runs the secrets scan, with the owner's private-details list from workspace.merge's scanList, before a "publish" push; the early GitHub run (pre-flight) is offered only to a runner that says this. "main-log": answers workspace.mainLog (BOS-1645). "merge-carry" (BOS-1762): honours workspace.merge's carry on finish; the server sends it only to a runner that says this. "merge-refresh" (BOS-1820): honours prepare's carryFrom and answers prepared.carry; without it the gate never refreshes a queued merge while GitHub CI gates. "secret-scan" (BOS-1932): answers workspace.secretScan. "branch-head" (BOS-3150): answers workspace.head; without it the server reads a head from the full workspace.diff. "branch-state" (BOS-3681): answers workspace.branchState (the branch head against the fetched default branch, without reopening or diffing a copy); without it the server reads "can't tell" (null). "migration-adopt" (BOS-3327): answers workspace.adoptMerge, renumbering a held branch's clashing update before review; without it the release leaves the branch for the author to fix, as before. "diff-path" (BOS-4661): honours workspace.diff's path (and returns a diff with generated files last and capped per file, naming cut files); without it the server names files the runner cut and asks the reviewer to read them another way. "trial-merge" (BOS-4470): answers workspace.trialMerge; without it the same-files hold falls back to workspace.mergeLine's pair test. "opencode-store-usage" (BOS-4508): counts an OpenCode run's tokens from OpenCode's own session store, so the server records since when this runner's OpenCode 1.x runs read low only by the title call. "chatgpt-signin" (BOS-4885): signs in with ChatGPT and keeps the login on the runner. "verify-commit" (BOS-4700): runs workspace.verify in a fresh clone of its commit, fenced where it can; an older runner would run it unfenced in the ticket's own copy, so the server sends it none and says the runner needs updating. */
-export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "branch-state", "migration-adopt", "diff-path", "antigravity", "trial-merge", "opencode-store-usage", "opencode-store-per-run", "chatgpt-signin", "chatgpt-plan-auth", "verify-commit", "claude-pack-watch"] as const;
+/** Runner features (hello.features). "review-copy": run.start's workspace.review gives a reviewer its own copy. "addons": answers addons.check (docs/12). "carried-check": answers workspace.carried (BOS-130). "fence": honours run.start's fence and sends runner.sandbox (BOS-321). "check-jobs": runs server-queued checks (DR-003). "clash-check": answers workspace.clash (BOS-426). "signoff-covers": answers the sign-off covers check. "deploy-tag": answers workspace.resolve and workspace.tag (DR-033). "ci-publish": workspace.merge's "publish" and "unpublish" phases and its expectTree (BOS-1070); an older runner would read an unknown phase as a plain merge, so the server only sends them to a runner that says this. "merge-base": honours workspace.merge's base and expectBase (BOS-1366; an older runner's zod would silently drop them). "merge-conflicts": answers workspace.mergeLine (BOS-1411). "merge-pin": honours workspace.merge's and workspace.push's pin and names the branch commit (branchSha) in its prepared answer (BOS-1413); the server sends no pin to a runner without it. A check worker (BOS-1435) announces WORKER_FEATURES instead. "check-bundle" (BOS-1436): on a runner, answers check.bundle (packs a job's code for a worker); on a worker, fetches it. A worker gets jobs only when both have it. "ci-publish-scan" (BOS-1664): runs the secrets scan, with the owner's private-details list from workspace.merge's scanList, before a "publish" push; the early GitHub run (pre-flight) is offered only to a runner that says this. "main-log": answers workspace.mainLog (BOS-1645). "merge-carry" (BOS-1762): honours workspace.merge's carry on finish; the server sends it only to a runner that says this. "merge-refresh" (BOS-1820): honours prepare's carryFrom and answers prepared.carry; without it the gate never refreshes a queued merge while GitHub CI gates. "secret-scan" (BOS-1932): answers workspace.secretScan. "branch-head" (BOS-3150): answers workspace.head; without it the server reads a head from the full workspace.diff. "branch-state" (BOS-3681): answers workspace.branchState (the branch head against the fetched default branch, without reopening or diffing a copy); without it the server reads "can't tell" (null). "landed-check" (BOS-5053): answers workspace.landed (whether the branch head is already in the fetched default branch, with the merge commit and its files, without reopening, syncing or diffing a copy); without it the sweep falls back to workspace.diff. "migration-adopt" (BOS-3327): answers workspace.adoptMerge, renumbering a held branch's clashing update before review; without it the release leaves the branch for the author to fix, as before. "diff-path" (BOS-4661): honours workspace.diff's path (and returns a diff with generated files last and capped per file, naming cut files); without it the server names files the runner cut and asks the reviewer to read them another way. "trial-merge" (BOS-4470): answers workspace.trialMerge; without it the same-files hold falls back to workspace.mergeLine's pair test. "opencode-store-usage" (BOS-4508): counts an OpenCode run's tokens from OpenCode's own session store, so the server records since when this runner's OpenCode 1.x runs read low only by the title call. "chatgpt-signin" (BOS-4885): signs in with ChatGPT and keeps the login on the runner. "verify-commit" (BOS-4700): runs workspace.verify in a fresh clone of its commit, fenced where it can; an older runner would run it unfenced in the ticket's own copy, so the server sends it none and says the runner needs updating. */
+export const RUNNER_FEATURES = ["review-copy", "addons", "carried-check", "fence", "check-jobs", "clash-check", "signoff-covers", "deploy-tag", "ci-publish", "merge-base", "merge-conflicts", "merge-pin", "check-bundle", "ci-publish-scan", "main-log", "merge-carry", "merge-refresh", "secret-scan", "ci-publish-main-workflows", "branch-head", "branch-state", "landed-check", "migration-adopt", "diff-path", "antigravity", "trial-merge", "opencode-store-usage", "opencode-store-per-run", "chatgpt-signin", "chatgpt-plan-auth", "verify-commit", "claude-pack-watch"] as const;
 /** BOS-5077 (review): the runner re-reads the Claude pack while running, so an install made after it started is used without a restart. */
 export const CLAUDE_PACK_WATCH_FEATURE = "claude-pack-watch";
 /** BOS-4885: the server sends ChatGPT sign-ins and checks only to a runner whose hello lists this. */
@@ -877,6 +885,27 @@ export type WorkspaceBranchState = {
   inDefaultBranch: boolean;
   commits: Array<{ sha: string; subject: string }>;
   staleBase?: string;
+};
+
+/**
+ * BOS-5053: a ticket's branch head checked against the fetched default branch without reopening, syncing or diffing its
+ * copy (workspace.landed). `inDefaultBranch` is true only when the head is an ancestor of the fetched tip; `mergedInto`
+ * then names the commit that brought it in, with the files for a merge commit (as WorkspaceDiff.mergedInto). On a
+ * positive ancestry answer, `clean` is true only with affirmative evidence that the branch has moved past its recorded
+ * start, its live copy has no uncommitted work (read-only) and a released copy has no saved patch; otherwise `clean` is
+ * false with `outstanding` saying why. `staleBase` is set when the fetch, comparison or recorded start couldn't be read,
+ * so a failure is never read as "not landed". `staleScope` says whether the failure is project-wide (fetch or base ref:
+ * skip the project's remaining tickets this pass) or local to this ticket (missing branch/copy, comparison or recorded
+ * start failure: skip only this ticket).
+ */
+export type WorkspaceLanded = {
+  head: string;
+  inDefaultBranch: boolean;
+  mergedInto?: { commit: string; files?: string[] };
+  clean?: boolean;
+  outstanding?: string;
+  staleBase?: string;
+  staleScope?: "project" | "ticket";
 };
 
 /**

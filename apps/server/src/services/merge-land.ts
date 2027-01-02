@@ -522,22 +522,38 @@ export async function releaseHolds(this: ReviewSelf, ctx: ReviewCtx, ticketId?: 
   return started;
 }
 
+/** BOS-5053 review: a landed lookup's answer, which counts as clean only with affirmative evidence (`clean: true`). */
+export type LandedLookup = Pick<WorkspaceDiff, "head" | "mergedInto"> & { files?: string[]; landedLookup: true; clean?: boolean };
+
 /**
  * BOS-1647: the push to the default branch landed but the merge was never recorded (the runner or server was cut off
  * between the two, or the ticket left review before a retry). When the ticket's approved head is already inside the
  * default branch, records the merge with the commit that brought it in, exactly as a merge that finished would: no new
  * merge attempt, no push, no bounce. Null when the ticket isn't in that state (head not on main, not approved on this
- * head, uncommitted work, already done), so the caller carries on as before. `known` is a diff the caller just read.
+ * head, uncommitted work, already done), so the caller carries on as before. `known` is a diff the caller just read, or
+ * a landed lookup's answer (which must say `clean: true`); `timeoutMs` caps the full-diff fallback to the sweep's
+ * remaining budget. A retryable runner failure (timeout or offline) is thrown, not read as "not landed".
  */
-export async function recordLanded(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, causedByRunId?: string | null, known?: WorkspaceDiff | null): Promise<{ outcome: "merged"; delivered: string | null; detail?: unknown } | null> {
+export async function recordLanded(this: ReviewSelf, ctx: ReviewCtx, ticketId: string, causedByRunId?: string | null, known?: Pick<WorkspaceDiff, "head" | "files" | "mergedInto"> | LandedLookup | null, timeoutMs?: number): Promise<{ outcome: "merged"; delivered: string | null; detail?: unknown } | null> {
   const { db, ticketWithRepo, closeAfterMerge } = ctx;
   const { t, repoUrl, landing } = await ticketWithRepo(ticketId);
   if (t.systemState === "done" || !repoUrl || !t.branch || t.noCode || landing === "pull_request") return null;
   const rows = await latestRows(db, ticketId);
   if (!rows.length || evaluate(rows) !== "passed") return null;
-  const changed = known === undefined ? await this.diff(ticketId).catch(() => null) : known;
+  const changed =
+    known === undefined
+      ? await this.diff(ticketId, undefined, "base", undefined, timeoutMs).catch((err) => {
+          if (err instanceof ReviewError && err.retryable) throw err;
+          return null;
+        })
+      : known;
   const into = changed?.mergedInto;
-  if (!changed || !into || changed.files.length) return null;
+  if (!changed || !into) return null;
+  // A landed lookup can't produce a branch diff cheaply, so it must carry affirmative evidence that the copy is clean
+  // (no uncommitted work, no saved patch, branch moved past its recorded start). A full diff proves it with no changes,
+  // and a missing file list is not evidence of a clean diff.
+  const lookup = known != null && "landedLookup" in known && known.landedLookup === true;
+  if (lookup ? (known as LandedLookup).clean !== true : !Array.isArray(changed.files) || changed.files.length > 0) return null;
   // Only the head the reviews passed: a head that merely sits on main (a branch never worked on) is not this ticket's merge.
   const passed = await this.passedHead(t, rows);
   if (passed && passed !== changed.head) return null;
